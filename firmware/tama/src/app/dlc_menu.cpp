@@ -324,7 +324,10 @@ static bool isJpeg(const char *name) {
 
 // The items of a category, sorted: a pierce is a folder, anything else a file (its name kept without ".jpg"). Reads the folder directly:
 // SD's openNextFile opens each file by path, which searches the folder again every time, 9 s for 295 wallpapers.
-static int scanItems(const char *folder) {  // returns the entries passed (the loading bar's count)
+// `pierces`: a pierce put in as one loose file gets a folder of its own name, poopy.jpg -> poopy/poopy.jpg (the owner, 8 December,
+// issue #4: an old VDP is a single destination file).
+constexpr int MAX_LOOSE = 16;  // moved per visit; any more are moved the next time
+static int scanItems(const char *folder, bool pierces) {  // returns the entries passed (the loading bar's count)
   itemCount = 0;
   int seen = 0;
   char path[NAME_CHARS + 8];
@@ -332,6 +335,8 @@ static int scanItems(const char *folder) {  // returns the entries passed (the l
   DIR *dir = opendir(path);
   if (!dir)
     return 0;
+  static char loose[MAX_LOOSE][NAME_CHARS];
+  int looseCount = 0;
   while (itemCount < MAX_ITEMS) {
     const struct dirent *entry = readdir(dir);
     if (!entry)
@@ -340,13 +345,34 @@ static int scanItems(const char *folder) {  // returns the entries passed (the l
     const bool isFolder = entry->d_type == DT_DIR;
     if (isFolder ? entry->d_name[0] != '.' : isJpeg(entry->d_name)) {
       strlcpy(itemNames[itemCount], entry->d_name, NAME_CHARS);
-      if (!isFolder)
+      if (!isFolder) {
         itemNames[itemCount][strlen(itemNames[itemCount]) - 4] = 0;
+        if (pierces && looseCount < MAX_LOOSE && strlen(entry->d_name) < NAME_CHARS)
+          strlcpy(loose[looseCount++], entry->d_name, NAME_CHARS);
+      }
       itemCount++;
     }
   }
-  closedir(dir);
+  closedir(dir);  // moved after the listing: not while the folder is being read
+  for (int i = 0; i < looseCount; i++) {
+    char into[2 * NAME_CHARS + 24], from[2 * NAME_CHARS + 24], to[3 * NAME_CHARS + 24];
+    snprintf(into, sizeof into, "%s/%.*s", folder, (int)strlen(loose[i]) - 4, loose[i]);
+    snprintf(from, sizeof from, "%s/%s", folder, loose[i]);
+    snprintf(to, sizeof to, "%s/%s", into, loose[i]);
+    if (!SD.exists(into))
+      SD.mkdir(into);
+    const bool moved = !SD.exists(to) && SD.rename(from, to);
+    Serial.printf("[dlc] %s -> %s: %s\n", from, to, moved ? "moved" : "left where it is");
+  }
   qsort(itemNames, itemCount, NAME_CHARS, compareNames);
+  if (pierces) {  // a loose file that couldn't be moved beside the folder of its name: listed once
+    int kept = 0;
+    for (int i = 0; i < itemCount; i++) {
+      if (!kept || strcasecmp(itemNames[i], itemNames[kept - 1]))
+        memmove(itemNames[kept++], itemNames[i], NAME_CHARS);
+    }
+    itemCount = kept;
+  }
   return seen;
 }
 
@@ -375,6 +401,11 @@ static int itemFiles(const Category &category, const char *item) {
     qsort(names, count, NAME_CHARS, compareNames);
     for (int i = 0; i < count; i++)
       snprintf(itemPaths[i], sizeof itemPaths[i], "%s/%s", folder, names[i]);
+    if (!count) {  // a loose pierce file scanItems could not move into its folder
+      snprintf(itemPaths[0], sizeof itemPaths[0], "%s/%s%s", category.folder, item, itemExtension());
+      if (SD.exists(itemPaths[0]))
+        count = 1;
+    }
   }
   for (int i = 0; i < count; i++)
     itemPathList[i] = itemPaths[i];
@@ -434,7 +465,7 @@ static void runCategory(uint16_t *canvas, const Category &category) {
   const int index = (int)(&category - categories);
   const bool remembered = index >= 0 && index < 32;
   menuLoadingBegin(canvas, category.label, "Looking for items", "item", "items", remembered ? lastCounts[index] : 0, true);
-  const int seen = scanItems(category.folder);
+  const int seen = scanItems(category.folder, category.secondStore >= 0);
   menuLoadingEnd();
   if (remembered)
     lastCounts[index] = (uint16_t)seen;
