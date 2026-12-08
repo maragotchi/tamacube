@@ -13,6 +13,14 @@ export class SerialLink {
     this.busy = 0;
     this.partialLine = "";
     this.decoder = new TextDecoder("latin1");
+    this.listeners = new Set();
+  }
+
+  // Shows `onBytes` everything that arrives from now on, without taking it from whoever reads the port (the record of a failed transfer,
+  // board.js). Returns the function that ends it.
+  listen(onBytes) {
+    this.listeners.add(onBytes);
+    return () => this.listeners.delete(onBytes);
   }
 
   // plain: false (the default) opens the port in the way that leaves the board alone; it throws (error.refusedWithoutReset) when the browser cannot, and the caller can
@@ -48,6 +56,7 @@ export class SerialLink {
         const { value, done } = await this.reader.read();
         if (done) break;
         if (value && value.length) {
+          for (const onBytes of this.listeners) { try { onBytes(value); } catch (e) { /* a listener never stops the port */ } }
           const joined = new Uint8Array(this.buffer.length + value.length);
           joined.set(this.buffer);
           joined.set(value, this.buffer.length);

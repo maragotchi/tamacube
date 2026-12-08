@@ -44,6 +44,48 @@ export function compareFirmware(a, b) {
   return compareVersions(a.version, b.version);
 }
 
+// What the device printed around one transfer, kept for the browser's console (F12) when the transfer fails, and only then: the page's
+// own message stays one line, and "The device isn't responding" says nothing about what the device was doing (the owner, 8 December).
+// Listens beside whoever reads the port, so it takes nothing from them; it goes on for a while after the failure, as a device that was
+// only busy answers late. `sent`: the request, as it went to the device.
+const RECORD_AFTER_MS = 10000;
+const RECORD_LINES = 200;
+function transferRecord(link, sent) {
+  const start = Date.now();
+  const clean = (text) => text.replace(/[^\x20-\x7e]/g, "").trim();
+  const decoder = new TextDecoder("latin1");
+  const before = clean(decoder.decode(link.buffer.slice(-200)).split("\n").filter((l) => clean(l)).pop() || "");   // (unread when the request went out)
+  const lines = [];   // [ms since the request, text]
+  let pending = "";
+  const stop = link.listen((bytes) => {
+    const parts = (pending + decoder.decode(bytes)).split("\n");
+    pending = parts.pop().slice(-300);
+    for (const part of parts) if (clean(part) && lines.length < RECORD_LINES) lines.push([Date.now() - start, clean(part)]);
+  });
+  const stamp = (ms) => `+${(ms / 1000).toFixed(1)} s`;
+  return {
+    drop: stop,   // it worked: nothing is written
+    failed(error) {
+      const at = Date.now() - start;
+      setTimeout(() => {
+        stop();
+        if (clean(pending)) lines.push([Date.now() - start, clean(pending) + " (no line end)"]);
+        const show = (from, to) => { const some = lines.filter(([ms]) => ms > from && ms <= to); return some.length ? some.map(([ms, text]) => `    ${stamp(ms)}  ${text}`) : ["    (nothing)"]; };
+        console.log([
+          `[tamacube] a transfer failed: ${error && error.message ? error.message : error}`,
+          `  sent: ${sent}`,
+          `  failed ${stamp(at)} after the request`,
+          `  unread from the device when the request went out: ${before || "(nothing)"}`,
+          "  the device printed, until the failure:",
+          ...show(-1, at),
+          `  and in the ${RECORD_AFTER_MS / 1000} s after it:`,
+          ...show(at, Infinity),
+        ].join("\n"));
+      }, RECORD_AFTER_MS);
+    },
+  };
+}
+
 export class Board {
   constructor(link) {
     this.link = link;
@@ -160,7 +202,7 @@ export class Board {
         f.family = (known && families.get(f.path.toLowerCase())) || null;   // "iD L", "ON": its folder of /roms, or null (not told)
       });
       files.sort((a, b) => a.path.localeCompare(b.path));
-      return { nowPlaying, nowPlayingPath, files, answered };
+      return { nowPlaying, nowPlayingPath, files, answered, counted };   // counted null: the device never said how many games the card holds
     });
   }
 
@@ -168,24 +210,31 @@ export class Board {
   async upload(path, data, progress) {
     const link = this.link;
     return link.exclusive(async () => {
-      link.discardInput();
-      await link.write(`F${path},${data.length}\n`);
-      const ready = await link.waitForLine(/^\[sdput\] (ready|.*)$/, 15000);
-      if (!ready) throw new Error("The device did not answer. Is the microSD card in?");
-      if (ready[1] !== "ready") throw new Error("The device said: " + ready[0].replace("[sdput] ", ""));
-      for (let offset = 0; offset < data.length; offset += CHUNK) {
-        await link.write(data.subarray(offset, Math.min(offset + CHUNK, data.length)));
-        const ack = await link.readExact(1, 30000); // one "." per chunk: the board drops bytes if we run ahead of it
-        if (ack[0] !== 0x2e) throw new Error("The device lost track of the transfer at " + offset + " bytes.");
-        if (progress && (offset / CHUNK) % 16 === 0) progress(offset, data.length);
+      const record = transferRecord(link, `F${path},${data.length}`);
+      try {
+        link.discardInput();
+        await link.write(`F${path},${data.length}\n`);
+        const ready = await link.waitForLine(/^\[sdput\] (ready|.*)$/, 15000);
+        if (!ready) throw new Error("The device isn't responding. Press Refresh, then try again.");
+        if (ready[1] !== "ready") throw new Error("The device said: " + ready[0].replace("[sdput] ", ""));
+        for (let offset = 0; offset < data.length; offset += CHUNK) {
+          await link.write(data.subarray(offset, Math.min(offset + CHUNK, data.length)));
+          const ack = await link.readExact(1, 30000); // one "." per chunk: the board drops bytes if we run ahead of it
+          if (ack[0] !== 0x2e) throw new Error("The device lost track of the transfer at " + offset + " bytes.");
+          if (progress && (offset / CHUNK) % 16 === 0) progress(offset, data.length);
+        }
+        const done = await link.waitForLine(/^\[sdput\] (done|FAILED)\b.*$/, 90000);
+        if (!done) throw new Error("The device never said it was finished.");
+        if (done[1] !== "done") throw new Error("The device reports: " + done[0].replace("[sdput] ", ""));
+        const crc = (done[0].match(/crc ([0-9a-f]+)/) || [])[1];
+        const mine = hex32(crc32(data));
+        if (crc !== mine) throw new Error(`Checksum mismatch (device ${crc}, file ${mine}). Try again.`);
+        if (progress) progress(data.length, data.length);
+        record.drop();
+      } catch (error) {
+        record.failed(error);   // (to the console, a few seconds from now; the page's message is the error itself, as before)
+        throw error;
       }
-      const done = await link.waitForLine(/^\[sdput\] (done|FAILED)\b.*$/, 90000);
-      if (!done) throw new Error("The device never said it was finished.");
-      if (done[1] !== "done") throw new Error("The device reports: " + done[0].replace("[sdput] ", ""));
-      const crc = (done[0].match(/crc ([0-9a-f]+)/) || [])[1];
-      const mine = hex32(crc32(data));
-      if (crc !== mine) throw new Error(`Checksum mismatch (device ${crc}, file ${mine}). Try again.`);
-      if (progress) progress(data.length, data.length);
     });
   }
 

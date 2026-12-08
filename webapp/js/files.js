@@ -292,7 +292,7 @@ function folderFor(rom) {
 // ---- the card ---------------------------------------------------------------------------------------------------------------------
 
 async function refresh() {
-  let noCard = false;
+  let noCard = false, cardListed = true;
   try {
     stepBar(undefined, 0.75);
     state.entries = await state.board.listAll();
@@ -300,9 +300,13 @@ async function refresh() {
     if (!state.board.waitingForRom) throw error;
     state.entries = [];   // a board with no game yet: without a card it has nothing to list
     noCard = /no microSD card/.test(error.message);
+    cardListed = false;
   }
   stepBar(0.75, 0.95);
   const listing = await state.board.list();
+  // A device with no game that sent neither the card's files nor how many games it holds did not get through to its card. Until
+  // 8 December the page called that card empty ("No ROMs found"), with the games still on it (the owner: a tester's card "stopped working").
+  state.cardSilent = !cardListed && !noCard && listing.counted === null && !listing.files.length;
   // The device did not send its game list (the card's files came, the list did not): the page says so, and does not call its games
   // "Not recognised" or the card empty (3 December).
   state.listUnanswered = listing.answered === false;
@@ -333,13 +337,14 @@ async function refresh() {
     if (on !== undefined) rom.on = on;
   }
   state.roms.sort((a, b) => familyOrder(a) - familyOrder(b) || baseName(a.path).localeCompare(baseName(b.path), undefined, { sensitivity: "base" }));
-  if (noCard) { say("A microSD card is required. Put one in, then press Refresh."); return; }
+  if (noCard) { say("No microSD card found. Put one in, then press Refresh."); return; }
+  if (state.cardSilent) { say("The microSD card isn't responding. Take it out, put it back in, then press Refresh.", "error"); return; }
   if (state.listUnanswered && place !== "borders" && place !== "dialog") {   // (the borders do not come from the game list)
     say(`The device did not send its game list. ${place === "games" ? "Press Refresh." : "Press Disconnect, then connect again."}`, "error");
     return;
   }
   if (place !== "games") return;   // (read again after a border was put on: the games' own line stays as it was)
-  say(state.roms.length ? "" : "No ROMs found on the microSD card. Upload one to add it.");
+  say(state.roms.length ? "" : "No ROMs on the microSD card yet. Press Upload ROM to add one.");
 }
 
 // Is this the game the board is playing? By its path when the board gives it (firmware of 24 November on), else by its name, which the board
@@ -678,7 +683,7 @@ function emptyRow(body, columns, text) {
 
 function drawGames(body) {
   headings([["Game", true], ["Type", false], ["Size", true], ["Actions", false]]);
-  if (!state.roms.length) emptyRow(body, 4, "No ROMs yet.");
+  if (!state.roms.length) emptyRow(body, 4, state.cardSilent ? "Card not responding." : "No ROMs yet.");
   for (const rom of state.roms) {
     const tr = body.insertRow();
     const playing = isPlaying(rom);
