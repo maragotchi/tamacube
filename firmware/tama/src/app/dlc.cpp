@@ -378,7 +378,7 @@ static bool loadParts(const char *const *paths, int count, Part *parts, char *me
 
 bool dlcInstallFiles(const char *const *paths, int count, char *message, size_t messageSize) {
   if (count < 1 || count > DLC_MAX_PARTS) {
-    snprintf(message, messageSize, "Too many parts");
+    snprintf(message, messageSize, count < 1 ? "No files found for pierce" : "Too many parts");
     return false;
   }
   Part parts[DLC_MAX_PARTS];
