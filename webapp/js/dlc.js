@@ -6,7 +6,7 @@ import { page, cardEntries, refreshCard, runJob, setProgress } from "./files.js"
 import { crc32 } from "./checksums.js";
 
 const $ = (id) => document.getElementById(id);
-const state = { listing: null, game: null, playing: null, picked: false, plan: null };   // picked: the owner chose the Tamagotchi by hand
+const state = { listing: null, game: null, playing: null, picked: false, plan: null, version: null };   // picked: the owner chose the Tamagotchi by hand; version: of the P's, for its English patch ("F1" / "F2")
 
 // ---- which game, and where its downloads go -------------------------------------------------------------------------------------------
 // By the board's profile of the running ROM (the "[device]" of its game list), as the firmware picks the folder (game.cpp gameIsIdl ...).
@@ -142,12 +142,19 @@ function packName(folder) {   // 'aikatsu-dream-academy-vdp-plus' -> 'Aikatsu Dr
   if (name === name.toLowerCase()) name = name.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
   return safe(name) || safe(folder);
 }
+// The P's English patch (and the one that restores Japanese) comes once for each of the toy's two firmware versions; the name inside
+// the record says which: "DL_iDNA_EP001-F1.jpg" (Yumemitchi) or "...-F2.jpg" (Kiraritchi). Null: not such a patch.
+function patchVersion(r) {
+  const m = new TextDecoder("utf-16be").decode(r.subarray(0x06, 0x34)).split("\0")[0].match(/^DL_iDNA_[ER]P\d+-(F[12])\.jpg$/);
+  return m ? m[1] : null;
+}
+const isDestination = (r) => r[0x4e] === 0x94 && r[0x50] === 0x5b && r[0x51] !== 1;   // a P's door-icon download
 const sameRecord = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-// [{file, card}], the names file's lines, and what was left out.
+// [{file, card, kind, version, name: its line of the names file}], and what was left out.
 async function plan(files, game) {
   const g = GAMES[game];
-  const out = [], names = [], seen = new Map(), taken = new Set();
+  const out = [], seen = new Map(), taken = new Set(), items = [];
   const leftOut = { "no known store": 0, damaged: 0, duplicate: 0 };
   const rel = (f) => f.webkitRelativePath || f.name;
   const sorted = [...files].sort((a, b) => rel(a).localeCompare(rel(b)));
@@ -177,6 +184,16 @@ async function plan(files, game) {
     const crc = crc32(record) >>> 0;
     if ((seen.get(crc) || []).some((r) => sameRecord(r, record))) { leftOut.duplicate++; continue; }
     seen.set(crc, (seen.get(crc) || []).concat([record]));
+    items.push({ file, entry, top, record, kind, crc });
+  }
+  // A pierce is one destination with its recipes. A folder that holds several destinations is not one (the P's English patch: four
+  // patches a version, each run from the door icon; as one "pierce" they could not be installed, 8 December): each is a destination
+  // of its own.
+  const destinationsIn = new Map();
+  for (const it of items) if (it.kind === "pierce" && it.top && isDestination(it.record)) destinationsIn.set(it.top, (destinationsIn.get(it.top) || 0) + 1);
+  for (const it of items) {
+    const { file, entry, top, record, crc } = it;
+    const kind = it.kind === "pierce" && isDestination(record) && destinationsIn.get(top) > 1 ? "Destinations" : it.kind;
     let stem = safe(entry.slice(0, -4));
     if (game === "4u") stem = safe(fouruLabel(record, stem));
     let card, label;
@@ -191,10 +208,16 @@ async function plan(files, game) {
       taken.add(`${kind}\n${label.toLowerCase()}`);
       card = `${g.folder}/${kind}/${label}${entry.slice(-4).toLowerCase()}`;
     }
-    out.push({ file, card, kind });
-    names.push(`${crc.toString(16).padStart(8, "0")}\t${label}`);
+    out.push({ file, card, kind, version: game === "ps" ? patchVersion(record) : null, name: `${crc.toString(16).padStart(8, "0")}\t${label}` });
   }
-  return { files: out, names, leftOut };
+  return { files: out, leftOut };
+}
+
+// A patch for both versions of the P's among what was chosen: the page asks which one, and only that version's files go to the card
+// (the other version's patch refuses to run there, so its files would only be in the way on the device; the owner, 8 December).
+const asksVersion = (p) => new Set(p.files.map((f) => f.version).filter(Boolean)).size > 1;
+function toSend(p) {
+  return asksVersion(p) ? p.files.filter((f) => !f.version || f.version === state.version) : p.files;
 }
 
 // ---- the page -------------------------------------------------------------------------------------------------------------------------
@@ -255,17 +278,20 @@ function show() {
 function showPlan() {
   const p = state.plan;
   if (!p) { $("dlc-plan").hidden = true; return; }
+  const ask = asksVersion(p), files = toSend(p);
+  $("dlc-version").hidden = !ask;
+  for (const radio of document.querySelectorAll('input[name="dlc-version"]')) radio.checked = radio.value === state.version;
   const counts = {};
-  for (const f of p.files) {
+  for (const f of files) {
     const where = f.card.split("/")[2] || "";
     counts[where] = (counts[where] || 0) + 1;
   }
   const rows = Object.keys(counts).sort().map((k) => `<tr><td>${k.replace(/\.bin$/i, "")}</td><td>${counts[k]}</td></tr>`).join("");
   const asIs = { figures: "Figures", smart: "TamaSma Cards" }[state.game];
-  $("dlc-counts").innerHTML = asIs ? `<tr><td>${asIs}</td><td>${p.files.length}</td></tr>` : rows;
+  $("dlc-counts").innerHTML = asIs ? `<tr><td>${asIs}</td><td>${files.length}</td></tr>` : rows;
   const skipped = Object.entries(p.leftOut).filter(([, n]) => n).map(([why, n]) => `${n} ${why}`).join(", ");
   $("dlc-left-out").textContent = skipped ? `Left out: ${skipped}.` : "";
-  $("dlc-put").disabled = !p.files.length;
+  $("dlc-put").disabled = !files.length || (ask && !state.version);
   $("dlc-plan").hidden = false;
 }
 
@@ -281,6 +307,7 @@ async function choose(fileList) {
   await whenFree();
   if (!state.game) return;
   state.plan = null;
+  state.version = null;
   showPlan();
   await runJob("Sorting your downloads", async () => {
     state.plan = await plan(files, state.game);
@@ -301,24 +328,25 @@ async function putOnTama() {
     const baseOf = (path) => path.slice(path.lastIndexOf("/") + 1).toLowerCase();
     const figuresOnCard = new Set(game === "figures" ? [...onCard].map(([path, size]) => `${baseOf(path)}\n${size}`) : []);
     const asIs = !!GAMES[game].asIs;
-    const todo = p.files.filter((f) => onCard.get(f.card.toLowerCase()) !== f.file.size && !figuresOnCard.has(`${baseOf(f.card)}\n${f.file.size}`));
+    const files = toSend(p), names = files.map((f) => f.name).filter(Boolean);
+    const todo = files.filter((f) => onCard.get(f.card.toLowerCase()) !== f.file.size && !figuresOnCard.has(`${baseOf(f.card)}\n${f.file.size}`));
     for (let i = 0; i < todo.length; i++) {
       const { file, card } = todo[i];
       setProgress(`Uploading ${i + 1} of ${todo.length}`, 0.02 + 0.9 * (i / Math.max(1, todo.length)), 0.02 + 0.9 * ((i + 1) / todo.length));
       await board.upload(card, new Uint8Array(await file.arrayBuffer()));
     }
-    if (!asIs && p.names.length) {   // the card's names.txt: this game's names, the new ones added to the ones already there
+    if (!asIs && names.length) {   // the card's names.txt: this game's names, the new ones added to the ones already there
       setProgress("Saving the names", 0.93, 0.98);
       const path = `${GAMES[game].folder}/names.txt`;
       let lines = [];
       if (onCard.has(path.toLowerCase())) lines = new TextDecoder().decode(await board.download(path)).split("\n").filter((l) => l.trim());
       const byCrc = new Map(lines.map((l) => [l.split("\t")[0], l]));
-      for (const l of p.names) byCrc.set(l.split("\t")[0], l);
+      for (const l of names) byCrc.set(l.split("\t")[0], l);
       await board.upload(path, new TextEncoder().encode([...byCrc.values()].join("\n") + "\n"));
     }
     setProgress("Reading the card", 0.98, 0.99);
     await refreshCard();   // what is on the card now: a second press skips what this one put there
-    const sent = todo.length, already = p.files.length - todo.length;
+    const sent = todo.length, already = files.length - todo.length;
     say(`Done: ${sent} put on your device${already ? `, ${already} were already there` : ""}.`);
   }, "dlc");
 }
@@ -337,5 +365,6 @@ $("dlc-folder-button").addEventListener("click", () => $("dlc-folder").click());
 $("dlc-files-button").addEventListener("click", () => $("dlc-files").click());
 $("dlc-folder").addEventListener("change", (e) => { choose(e.target.files); e.target.value = ""; });
 $("dlc-files").addEventListener("change", (e) => { choose(e.target.files); e.target.value = ""; });
+for (const radio of document.querySelectorAll('input[name="dlc-version"]')) radio.addEventListener("change", () => { state.version = radio.value; showPlan(); });
 $("dlc-put").addEventListener("click", putOnTama);
 show();

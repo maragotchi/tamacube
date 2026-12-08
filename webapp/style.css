@@ -115,6 +115,7 @@ p:empty {
 .step > * + *,
 #files > * + *,
 .dlc-step > * + *,
+#dlc-version > * + *,
 #linkSection > * + *,
 .gamepanel > * + *,
 details > * + *,
@@ -397,6 +398,10 @@ td.actions button {
 
 .choices label {
   margin-right: 0;
+}
+
+#dlc-counts td:first-child {
+  white-space: nowrap;   /* "VDP Pierces" as the only row broke into two lines */
 }
 
 #dlc-counts td:last-child {
