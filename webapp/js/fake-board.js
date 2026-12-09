@@ -27,7 +27,8 @@ export class FakeBoard {
     this.version = "0.9.0";
     this.built = "Dec  5 2026 12:00:00";
     this.silentCard = new URLSearchParams(location.search).has("silentcard");   // ?fake&silentcard: no game, and the card never answers
-    this.waitingForRom = this.silentCard;
+    this.unreadableCard = new URLSearchParams(location.search).has("unreadable");   // ?fake&unreadable: no game, and a card the device cannot read
+    this.waitingForRom = this.silentCard || this.unreadableCard;
     const want = new URLSearchParams(location.search).get("fake");   // ?fake=tamago: that game is the one playing
     this.playing = want ? `/${want}.bin` : "/plus_color.bin";
     this.files = new Map();
@@ -61,11 +62,13 @@ export class FakeBoard {
   }
 
   async listAll() {
+    if (this.unreadableCard) throw Object.assign(new Error("The device cannot read its microSD card."), { cardUnreadable: true });
     if (this.silentCard) throw new Error("The device did not list its card. It may need an update: see step 1.");
     return [...this.folders].map((path) => ({ type: "dir", path, size: 0 })).concat([...this.files].map(([path, size]) => ({ type: "file", path, size })));
   }
 
   async list() {
+    if (this.unreadableCard) return { nowPlaying: "none", nowPlayingPath: "", files: [], answered: true, counted: 0 };   // (the real device counts 0 games)
     if (this.silentCard) return { nowPlaying: "none", nowPlayingPath: "", files: [], answered: true, counted: null };
     if (new URLSearchParams(location.search).has("nolist")) return { nowPlaying: null, nowPlayingPath: null, files: [], answered: false };   // ?fake&nolist: the game list never comes
     const files = [];

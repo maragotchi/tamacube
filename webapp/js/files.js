@@ -300,7 +300,7 @@ function folderFor(rom) {
 // ---- the card ---------------------------------------------------------------------------------------------------------------------
 
 async function refresh() {
-  let noCard = false, cardListed = true;
+  let noCard = false, cardListed = true, cardUnreadable = false;
   try {
     stepBar(undefined, 0.75);
     state.entries = await state.board.listAll();
@@ -308,13 +308,15 @@ async function refresh() {
     if (!state.board.waitingForRom) throw error;
     state.entries = [];   // a board with no game yet: without a card it has nothing to list
     noCard = /no microSD card/.test(error.message);
+    cardUnreadable = !!error.cardUnreadable;   // a card is there, but not one the device can read (firmware 0.9.5 on)
     cardListed = false;
   }
+  state.cardUnreadable = cardUnreadable;
   stepBar(0.75, 0.95);
   const listing = await state.board.list();
   // A device with no game that sent neither the card's files nor how many games it holds did not get through to its card. Until
   // 8 December the page called that card empty ("No ROMs found"), with the games still on it (the owner: a tester's card "stopped working").
-  state.cardSilent = !cardListed && !noCard && listing.counted === null && !listing.files.length;
+  state.cardSilent = !cardListed && !noCard && !cardUnreadable && listing.counted === null && !listing.files.length;
   // The device did not send its game list (the card's files came, the list did not): the page says so, and does not call its games
   // "Not recognised" or the card empty (3 December).
   state.listUnanswered = listing.answered === false;
@@ -346,6 +348,8 @@ async function refresh() {
   }
   state.roms.sort((a, b) => familyOrder(a) - familyOrder(b) || baseName(a.path).localeCompare(baseName(b.path), undefined, { sensitivity: "base" }));
   if (noCard) { say("No microSD card found. Put one in, then press Refresh."); return; }
+  // Re-seating comes first: a good card can fail to start once, and nobody should format one for that.
+  if (cardUnreadable) { say("The microSD card can't be read. Take it out, put it back in, then press Refresh. If it still can't be read, format it as FAT32 (or MS-DOS (FAT) on a Mac).", "error"); return; }
   if (state.cardSilent) { say("The microSD card isn't responding. Take it out, put it back in, then press Refresh.", "error"); return; }
   if (state.listUnanswered && place !== "borders" && place !== "dialog") {   // (the borders do not come from the game list)
     say(`The device did not send its game list. ${place === "games" ? "Press Refresh." : "Press Disconnect, then connect again."}`, "error");
@@ -697,7 +701,7 @@ function emptyRow(body, columns, text) {
 
 function drawGames(body) {
   headings([["Game", true], ["Type", false], ["Size", true], ["Actions", false]]);
-  if (!state.roms.length) emptyRow(body, 4, state.cardSilent ? "Card not responding." : "No ROMs yet.");
+  if (!state.roms.length) emptyRow(body, 4, state.cardUnreadable ? "Card can't be read." : state.cardSilent ? "Card not responding." : "No ROMs yet.");
   for (const rom of state.roms) {
     const tr = body.insertRow();
     const playing = isPlaying(rom);

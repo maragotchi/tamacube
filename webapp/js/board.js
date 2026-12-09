@@ -329,13 +329,20 @@ export class Board {
       try {
         await link.write("l\n");
         const entries = [];
-        let silent = 0;
+        let silent = 0, unreadable = false;
         while (silent < 4) {
           const line = await link.readLine(5000);
           if (line === null) { silent++; continue; }
           silent = 0;
           let m;
-          if (/^\[ls\] no card/.test(line)) throw new Error("The device has no microSD card in it.");
+          // A card is in the slot but the device cannot read its files (firmware 0.9.5 on: the line before "no card"). error.cardUnreadable
+          // tells the page, which then does not ask for a card that is already there.
+          if (/^\[ls\] card unreadable/.test(line)) { unreadable = true; continue; }
+          if (/^\[ls\] no card/.test(line)) {
+            const error = new Error(unreadable ? "The device cannot read its microSD card." : "The device has no microSD card in it.");
+            error.cardUnreadable = unreadable;
+            throw error;
+          }
           if ((m = line.match(/^\[ls\] dir (.+)$/))) entries.push({ type: "dir", path: m[1], size: 0 });
           else if ((m = line.match(/^\[ls\] (\d+) (.+)$/))) entries.push({ type: "file", path: m[2], size: Number(m[1]) });
           else if ((m = line.match(/^\[ls\] end:(?: (\d+) files)?/))) {
