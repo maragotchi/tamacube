@@ -285,7 +285,9 @@ bool lifecycleDriveFor(uint8_t from) {
 }
 
 bool lifecycleDriveBegin() {
-  if (!usbDriveCardPresent())
+  // No game holds the card (none is loaded, or this app runs the drive for another one): it is started here. With its files if the board
+  // can read them, else without (romcard.h): a card the board cannot read still reaches the PC, to be formatted there (the owner, 9 December).
+  if (!usbDriveCardPresent() && !cardMount() && !cardRawStart())
     return false;
   if (driveFor == BOARD_USB_FROM_NONE) {
     audioSilence();

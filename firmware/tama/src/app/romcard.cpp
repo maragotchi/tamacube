@@ -1,6 +1,8 @@
 #include "romcard.h"
 
 #include <SD.h>
+#include <sd_diskio.h>  // the card library's drive calls: a card started without its file system (cardRawStart)
+#include <diskio.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <SPI.h>
@@ -105,26 +107,79 @@ static bool cardAnswers();
 
 // (While the game's card is known to be gone, a quick look first: whoever else wants the card, a menu's picture or a border, would
 // stop for up to a second at an empty slot.)
+static CardFound found = CARD_FOUND_NONE;
+
+CardFound cardFound() {
+  return found;
+}
+
+// The card could not be started with its files. Is one there all the same? A card answers the reset command by hand (cardAnswers) even
+// when its file system is one the board cannot read; an empty slot does not. Said on the serial port when it changes, not at every look.
+static bool cardNotMounted(bool look) {
+  cardSpi.end();
+  found = look && cardAnswers() ? CARD_FOUND_UNREADABLE : CARD_FOUND_NONE;
+  static uint8_t said = 0xFF;
+  if (said != found) {
+    said = found;
+    Serial.println(found == CARD_FOUND_UNREADABLE ? "[card] a card answers, but its files cannot be read" : "[card] no card answers");
+  }
+  return false;
+}
+
 bool cardMount() {
   if (cardDown && !cardAnswers())
-    return false;
+    return cardNotMounted(false);
   cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-  if (!SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ)) {
-    cardSpi.end();
-    return false;
-  }
+  if (!SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ))
+    return cardNotMounted(true);
   static bool labelLooked = false;
   if (!labelLooked) {
     labelLooked = true;
     if (cardLabelCheck(CARD_LABEL_RENAME)) {  // renamed: mounted again, so nothing keeps the old sectors
       SD.end();
-      if (!SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ)) {
-        cardSpi.end();
-        return false;
-      }
+      if (!SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ))
+        return cardNotMounted(true);
     }
   }
+  found = CARD_FOUND_READABLE;
   return true;
+}
+
+// The card started as the card library does for a mount, but without the mount: the library's own drive calls (sd_diskio.h), so a card
+// with no file system the board can read still gives its sectors. Only the USB drive uses it, and nothing else has the card then.
+static uint8_t rawDrive = 0xFF;
+
+bool cardRawStart() {
+  if (rawDrive != 0xFF)
+    return true;
+  cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  const uint8_t drive = sdcard_init(SD_CS, &cardSpi, CARD_CLOCK_HZ);
+  if (drive == 0xFF) {
+    cardSpi.end();
+    return false;
+  }
+  if ((disk_initialize(drive) & STA_NOINIT) || !sdcard_num_sectors(drive)) {
+    sdcard_uninit(drive);
+    cardSpi.end();
+    Serial.println("[card] the card could not be started without its files either");
+    return false;
+  }
+  rawDrive = drive;
+  Serial.printf("[card] started without its files: %u sectors (%u MB)\n", (unsigned)sdcard_num_sectors(drive),
+                (unsigned)(sdcard_num_sectors(drive) / 2048));
+  return true;
+}
+
+uint32_t cardRawSectors() {
+  return rawDrive == 0xFF ? 0 : sdcard_num_sectors(rawDrive);
+}
+
+bool cardRawRead(uint8_t *buffer, uint32_t sector) {
+  return rawDrive != 0xFF && sd_read_raw(rawDrive, buffer, sector);
+}
+
+bool cardRawWrite(uint8_t *buffer, uint32_t sector) {
+  return rawDrive != 0xFF && sd_write_raw(rawDrive, buffer, sector);
 }
 
 void cardUnmount() {
@@ -1228,6 +1283,10 @@ static void listFolder(const char *dir, int depth, int *entries, int *files, uin
 void cardListAll() {
   const bool alreadyMounted = cardHeldByRom();
   if (!alreadyMounted && !cardMount()) {
+    // A card that answers but cannot be read: said on a line of its own first, which the web app shows as "can't be read". The line
+    // every web app knows follows, so one from before 9 December still ends its wait (it says "no card", as it always did).
+    if (cardFound() == CARD_FOUND_UNREADABLE)
+      Serial.println("[ls] card unreadable");
     Serial.println("[ls] no card");
     return;
   }

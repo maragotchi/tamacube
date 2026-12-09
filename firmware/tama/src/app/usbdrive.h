@@ -10,8 +10,10 @@
 #pragma once
 #include <Arduino.h>
 
-// Is there a card the drive can serve (mounted, 512-byte sectors)?
+// Is there a card the drive can serve: mounted (512-byte sectors), or started without its file system (romcard.h cardRawStart)?
 bool usbDriveCardPresent();
+// The running drive serves a card whose files the board cannot read: the PC is there to format it.
+bool usbDriveRaw();
 
 // Starts the drive. The game must be saved and its card file closed first (lifecycleDriveBegin does both). False: no card.
 bool usbDriveStart();

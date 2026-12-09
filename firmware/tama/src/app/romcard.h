@@ -34,6 +34,17 @@ extern uint8_t cardPixFiles;  // which of the Pix app's game files the last card
 // Mounting. The card is only kept mounted while a game runs from it (the FAT buffers cost internal RAM otherwise).
 bool cardMount();
 void cardUnmount();
+// What the last cardMount() found in the slot. CARD_FOUND_UNREADABLE: a card answers, but the board cannot read its files (exFAT, a
+// partition table that is not a Master Boot Record, a damaged file system). The menus and the web app say so instead of "no card", and
+// "Load files via USB" still shows such a card to a computer, to be formatted there (the owner, 9 December).
+enum CardFound : uint8_t { CARD_FOUND_NONE, CARD_FOUND_READABLE, CARD_FOUND_UNREADABLE };
+CardFound cardFound();
+// The card without its file system, for the USB drive. cardRawStart: false when no card can be started that way. Then its size in
+// 512-byte sectors and one sector read or written. It stays started: the drive's way out is a restart.
+bool cardRawStart();
+uint32_t cardRawSectors();
+bool cardRawRead(uint8_t *buffer, uint32_t sector);
+bool cardRawWrite(uint8_t *buffer, uint32_t sector);
 
 // Fills cardRoms with the flash ROM (if any) and every recognised .bin in "/" and "/roms". False when the card could not be read.
 // What each file is, is remembered (path, size, time written), so only new or changed files are read. `progress`, if given, is

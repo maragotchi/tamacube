@@ -27,7 +27,7 @@ The easiest way is the web app, in Chrome or Edge on a computer:
 
 1. Plug the device in with a USB-C cable.
 2. Open the [web app](https://maragotchi.github.io/tamacube/) and press **Install Tamacube**.
-3. Use **Add your games** to put your ROMs on the microSD card. We recommend an 8-16 GB microSD card, and it must be formatted in FAT32.
+3. Use **Add your games** to put your ROMs on the microSD card. We recommend an 8-16 GB microSD card, and it must be formatted in FAT32 (or MS-DOS (FAT) on a Mac).
 
 To run the web app yourself: `python webapp/serve.py`, then open http://127.0.0.1:8210. More in [`webapp/README.md`](webapp/README.md).
 
@@ -66,6 +66,7 @@ There are three buttons on the device, and they're coded to be as similar to the
 ## Troubleshooting
 
 - **"No microSD card found":** use a FAT32 card, not exFAT, and push it in until it clicks. If this continues, ensure the microSD card isn't corrupted.
+- **"Can't read the microSD card":** the card is in the device but isn't one it can read. Take it out and put it back in. If it still isn't read, format it as FAT32 (or MS-DOS (FAT) on a Mac). *Load files via USB* on the device shows the card on your computer, so no card reader is needed. Formatting erases the card.
 - **A card icon with a red exclamation mark next to the battery icon:** a save hasn't reached the microSD card. If the card has been removed, reinsert it to save the game.
 - **"Can't save" when powering off or switching games:** the microSD card isn't answering. This happens when either the microSD card is removed OR something happened to corrupt the microSD card. If the microSD card has been removed, put the card back in. If the microSD card HASN'T been removed, try reseating it.
 - **The picture is upside down:** menu, *Screen direction*.

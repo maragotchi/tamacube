@@ -410,6 +410,20 @@ static void drawGameList(uint16_t *canvas, int selected, int scroll, bool full) 
   menuLookHints(rowCount ? listKeyWord(selected) : nullptr);
 }
 
+// No card the board can use, on both "no game" screens. A card that answers but whose files cannot be read (exFAT, a partition table
+// that is not a Master Boot Record, a damaged file system) is not called missing: taking it out and putting it back comes first (a
+// good card can fail to start once), then formatting it, which "Load files via USB" makes possible without a card reader (the owner,
+// 9 December).
+static void drawCardMissing() {
+  if (cardFound() == CARD_FOUND_UNREADABLE)
+    // (a Mac's Disk Utility calls FAT32 "MS-DOS (FAT)": named on every screen that asks for the format, the owner, 9 December)
+    // The owner's text, 9 December; the screen with no game adds "Press B to open Load files via USB." (drawNoGame).
+    menuLookEmpty("Can't read the microSD card", "Take it out and put it back in.", "If the error stays, format the card as",
+                  "FAT32 on a PC or MS-DOS (FAT) on a Mac.");
+  else
+    menuLookEmpty("MicroSD card is required", "Put one in to add your ROMs.");
+}
+
 // No games at all: what is missing and what to do about it. It stays until the owner goes back (it was one line, gone after 1.8 s).
 static void drawNoGames(uint16_t *canvas) {
   UiDrawScope again([](uint16_t *c) { drawNoGames(c); });
@@ -419,7 +433,7 @@ static void drawNoGames(uint16_t *canvas) {
   if (listCardSeen)
     menuLookEmpty("No ROMs found", "on the microSD card.", "Add them with the web app", "or Load files via USB.");  // one text on both screens, the tutorial's (the owner, 5 December)
   else
-    menuLookEmpty("MicroSD card is required", "Put one in to add your ROMs.");
+    drawCardMissing();
   menuLookHints(nullptr, false);
 }
 
@@ -721,6 +735,15 @@ static bool runFigureList() {
 enum UsbScreen { USB_INTRO, USB_STARTING, USB_NO_CARD, USB_NO_APP, USB_CABLE, USB_WAITING, USB_CONNECTED, USB_EJECTED };
 static bool usbForOtherApp = false;  // run for another app: its game is saved already
 
+// The running drive serves a card whose files the board cannot read (usbdrive.h): the computer is there to format it.
+static bool usbRawCard() {
+#ifndef TAMA_APP_MEETS
+  return usbDriveRaw();
+#else
+  return false;  // (the Tamagotchi app runs the drive)
+#endif
+}
+
 static void drawUsbScreen(uint16_t *canvas, UsbScreen screen) {
   UiDrawScope again([=](uint16_t *c) { drawUsbScreen(c, screen); });
   uiSetTarget(canvas);
@@ -728,11 +751,20 @@ static void drawUsbScreen(uint16_t *canvas, UsbScreen screen) {
   menuLookTitle("Load files via USB");
   switch (screen) {
     case USB_INTRO:
-      menuLookEmpty("Use the microSD card on a PC", "Plug the device into a computer to copy", "ROMs and DLC onto the microSD card.",
-                    "The game pauses until you finish.");
+      // A card the board cannot read (the owner, 9 December): the drive shows it to a computer all the same, and this screen says what
+      // for, and that formatting takes everything off the card.
+      if (cardFound() == CARD_FOUND_UNREADABLE)
+        menuLookEmpty("Can't read the microSD card", "Plug the device into a computer", "and format the card as FAT32,",
+                      "or MS-DOS (FAT) on a Mac.");
+      else
+        menuLookEmpty("Use the microSD card on a PC", "Plug the device into a computer to copy", "ROMs and DLC onto the microSD card.",
+                      "The game pauses until you finish.");
       // What to do next, where the screens after it say "Hold C when you are done." (the owner, 5 December: without it nothing said
       // that B starts it, and one sat waiting for the device to do something)
-      menuLookHelp("Press B to connect.");
+      if (cardFound() == CARD_FOUND_UNREADABLE)
+        menuLookHelp("Formatting erases the card.", "Press B to connect.");
+      else
+        menuLookHelp("Press B to connect.");
       menuLookHints(MENU_CHOOSE_WORD, false);
       break;
     case USB_STARTING:
@@ -759,12 +791,15 @@ static void drawUsbScreen(uint16_t *canvas, UsbScreen screen) {
       menuLookHints(nullptr, false);
       break;
     case USB_CONNECTED:
-      menuLookEmpty("Connected", "Copy your ROMs and DLC onto the drive,", "then eject it on the computer.");
+      if (usbRawCard())
+        menuLookEmpty("Connected", "Format the drive, then eject it:", "FAT32, or MS-DOS (FAT) on a Mac.", "Formatting erases the card.");
+      else
+        menuLookEmpty("Connected", "Copy your ROMs and DLC onto the drive,", "then eject it on the computer.");
       menuLookHelp("Hold C when you are done.");
       menuLookHints(nullptr, false);
       break;
     case USB_EJECTED:
-      menuLookEmpty("Safe to unplug", "Back to your game in a moment.");
+      menuLookEmpty("Safe to unplug", usbRawCard() ? "The device restarts in a moment." : "Back to your game in a moment.");
       break;
   }
 }
@@ -1418,8 +1453,27 @@ static void drawNoGame(uint16_t *canvas, bool cardReadable) {
   if (cardReadable)
     menuLookEmpty("No ROMs found", "on the microSD card.", "Add them with the web app", "or Load files via USB.");  // one text on both screens, the tutorial's (the owner, 5 December)
   else
-    menuLookEmpty("MicroSD card is required", "Put one in to add your ROMs.");
-  uiTextCentered(UI_FONT_SMALL, MENU_KEY_B_X, MENU_HINT_Y, "menu", MENU_QUIET);
+    drawCardMissing();
+  // A card that cannot be read: B goes straight to "Load files via USB", the way to format it without a card reader (the owner,
+  // 9 December); the menu is behind a held C, as "back" is on every menu screen.
+  if (!cardReadable && cardFound() == CARD_FOUND_UNREADABLE) {
+    menuLookHelp("Press B to open Load files via USB.");
+    uiTextCentered(UI_FONT_SMALL, MENU_KEY_B_X, MENU_HINT_Y, "open", MENU_QUIET);
+    uiTextCentered(UI_FONT_SMALL, MENU_KEY_C_X, MENU_HINT_Y, "hold: menu", MENU_QUIET);
+  } else {
+    uiTextCentered(UI_FONT_SMALL, MENU_KEY_B_X, MENU_HINT_Y, "menu", MENU_QUIET);
+  }
+}
+
+// B on the "no game" screen of a card that cannot be read. Backing out of the USB screens returns; a drive that started ends in a restart.
+static void runUsbFromNoGame() {
+  uint16_t *canvas = uiCanvasAlloc();
+  if (!canvas)
+    return;
+  usbForOtherApp = false;
+  Serial.println("[launcher] no game, a card that cannot be read: B opens Load files via USB");
+  runUsbDrive(canvas);
+  uiCanvasFree(canvas);
 }
 
 bool menuRunNoGame(SwitchRequest *request, bool cardReadable) {
@@ -1431,6 +1485,7 @@ bool menuRunNoGame(SwitchRequest *request, bool cardReadable) {
     keysReady = true;
   }
   listCardSeen = cardReadable;
+  const int state = cardReadable ? 1 : cardFound() == CARD_FOUND_UNREADABLE ? 2 : 0;  // three texts (drawCardMissing)
   auto show = [&]() {
     uint16_t *canvas = uiCanvasAlloc();
     if (canvas) {
@@ -1438,11 +1493,11 @@ bool menuRunNoGame(SwitchRequest *request, bool cardReadable) {
       drawNoGame(canvas, cardReadable);
       uiPush(canvas, 0, UI_H);
       uiCanvasFree(canvas);
-      shown = (int)cardReadable;
-      Serial.printf("[launcher] no game: %s\n", cardReadable ? "no ROM on the card" : "no card");
+      shown = state;
+      Serial.printf("[launcher] no game: %s\n", state == 1 ? "no ROM on the card" : state == 2 ? "a card that cannot be read" : "no card");
     }
   };
-  if (shown != (int)cardReadable)
+  if (shown != state)
     show();
   const uint32_t t0 = millis();
   while (millis() - t0 < LOOK_AGAIN_MS) {
@@ -1450,6 +1505,12 @@ bool menuRunNoGame(SwitchRequest *request, bool cardReadable) {
     const uint8_t events = menuKeysPoll(&keys);
     if (powerMenuPictureLost())  // the panel slept behind the dark screen, and this screen keeps no canvas to push again
       show();
+    if (state == 2 && (events & MENU_CHOOSE)) {
+      runUsbFromNoGame();
+      shown = -1;  // (the USB screens were on the panel)
+      keysReady = false;
+      return false;
+    }
     if (events & (MENU_CHOOSE | MENU_BACK)) {
       const bool picked = menuRun(request);
       shown = -1;

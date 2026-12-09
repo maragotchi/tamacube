@@ -11,11 +11,23 @@
 
 #include "hal/usb_serial_jtag_ll.h"
 
+#include "romcard.h"
+
 constexpr uint32_t SECTOR = 512;
 
 static USBMSC msc;
 static volatile bool hostSeen = false, ejected = false;
 static uint8_t sectorBuffer[SECTOR];
+// The card has no file system the board can read: it was started without one (romcard.h cardRawStart) and the PC gets it to format it.
+static bool rawCard = false;
+
+static bool readSector(uint8_t *buffer, uint32_t sector) {
+  return rawCard ? cardRawRead(buffer, sector) : SD.readRAW(buffer, sector);
+}
+
+static bool writeSector(uint8_t *buffer, uint32_t sector) {
+  return rawCard ? cardRawWrite(buffer, sector) : SD.writeRAW(buffer, sector);
+}
 
 // The memory the drive takes, measured while it runs. The serial port is the drive's then, so the numbers are kept in memory that a restart
 // leaves alone and printed by usbDriveBootReport() once the board is back.
@@ -30,10 +42,10 @@ static int32_t onRead(uint32_t lba, uint32_t offset, void *buffer, uint32_t bufs
   while (done < bufsize) {
     const uint32_t at = offset + done, sector = lba + at / SECTOR, inside = at % SECTOR, n = min(SECTOR - inside, bufsize - done);
     if (inside == 0 && n == SECTOR) {
-      if (!SD.readRAW(out + done, sector))
+      if (!readSector(out + done, sector))
         return -1;
     } else {
-      if (!SD.readRAW(sectorBuffer, sector))
+      if (!readSector(sectorBuffer, sector))
         return -1;
       memcpy(out + done, sectorBuffer + inside, n);
     }
@@ -48,13 +60,13 @@ static int32_t onWrite(uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t 
   while (done < bufsize) {
     const uint32_t at = offset + done, sector = lba + at / SECTOR, inside = at % SECTOR, n = min(SECTOR - inside, bufsize - done);
     if (inside == 0 && n == SECTOR) {
-      if (!SD.writeRAW(buffer + done, sector))
+      if (!writeSector(buffer + done, sector))
         return -1;
     } else {
-      if (!SD.readRAW(sectorBuffer, sector))
+      if (!readSector(sectorBuffer, sector))
         return -1;
       memcpy(sectorBuffer + inside, buffer + done, n);
-      if (!SD.writeRAW(sectorBuffer, sector))
+      if (!writeSector(sectorBuffer, sector))
         return -1;
     }
     done += n;
@@ -69,14 +81,23 @@ static bool onStartStop(uint8_t powerCondition, bool start, bool loadEject) {
   return true;
 }
 
-bool usbDriveCardPresent() {
+static bool mountedCard() {
   return SD.numSectors() > 0 && SD.sectorSize() == SECTOR;
+}
+
+bool usbDriveCardPresent() {
+  return mountedCard() || cardRawSectors() > 0;
+}
+
+bool usbDriveRaw() {
+  return rawCard;
 }
 
 bool usbDriveStart() {
   if (!usbDriveCardPresent())
     return false;
-  const uint32_t sectors = (uint32_t)SD.numSectors();
+  rawCard = !mountedCard();
+  const uint32_t sectors = rawCard ? cardRawSectors() : (uint32_t)SD.numSectors();
   const size_t internalBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
   hostSeen = ejected = false;
   msc.vendorID("Tamacube");
@@ -91,6 +112,8 @@ bool usbDriveStart() {
   reportBefore = internalBefore;
   reportStarted = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
   reportMagic = REPORT_MAGIC;
+  if (rawCard)
+    Serial.println("[usb] the card's files cannot be read: the PC gets it as it is, to format it");
   Serial.printf("[usb] drive on: %u sectors (%u MB), internal RAM free %u -> %u bytes\n", (unsigned)sectors, (unsigned)(sectors / 2048),
                 (unsigned)internalBefore, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
   return true;
