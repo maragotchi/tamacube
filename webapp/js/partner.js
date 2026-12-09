@@ -56,6 +56,11 @@ const PS_NAME_OFFSET = 0x5f;
 // block (friend 1's name at 0xAC). Found 28 November on the PC: CIPT written at 0xAC shows in FRIENDS; a friend made by an earlier link with a
 // pretend iD L (a copy of the board's file) carries that file's own name from 0x59. The game stores a short name centred ("  A  ").
 const IDL_NAME_OFFSET = 0x59;
+// The pretend iD L is a copy of the board's own save, so it can load up hungry, with poop and ill (gloom lines by its face). An ill iD L
+// ignores B on Link and never reaches STAND BY, and the board then waits for an answer that never comes. So the copy (never the card) is
+// made healthy: in the record, 0x01 is hunger (0-4, 4 = full), 0x0D illness (0x81 when ill, 0 when well), 0x18 the number of poops (a bath
+// clears only that). Found 9 December by changing one byte at a time on an ill save and looking at the room and the meter.
+const IDL_HEALTHY = [[0x01, 4], [0x0d, 0], [0x18, 0]];
 function idlNameBytes(name) {
   const letters = String(name).toUpperCase().replace(/[^A-Z]/g, "").slice(0, 5);
   const left = Math.floor((5 - letters.length) / 2);
@@ -161,6 +166,12 @@ export class Partner {
     if (species != null && game === GAME_PLUS_COLOR) {  // the copy in this page only: the card is not touched
       if (rom.length < SAVE_PAGE + 0x1000 || image[SAVE_PAGE] >= CHARACTERS.length) throw new Error("This game file has no saved Tamagotchi where it was expected, so the character cannot be chosen.");
       image[SAVE_PAGE] = species;
+    }
+    if (game === GAME_ID_L && rom.length >= IDL_SAVE_PAGE + 0x1000) {   // fed, cleaned, well: see IDL_HEALTHY
+      for (let copy = 0; copy < 3; copy++) {
+        const record = IDL_SAVE_PAGE + copy * IDL_RECORD;
+        if (image[record] !== 0xff) for (const [offset, value] of IDL_HEALTHY) image[record + offset] = value;
+      }
     }
     if (game === GAME_ID_L && options.name) {   // the name the board keeps this pretend Tamagotchi under in its FRIENDS list
       if (rom.length < IDL_SAVE_PAGE + 0x1000) throw new Error("This game file has no saved Tamagotchi where it was expected, so its name cannot be set.");
