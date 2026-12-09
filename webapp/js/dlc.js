@@ -12,7 +12,7 @@ const state = { listing: null, game: null, playing: null, picked: false, plan: n
 // By the board's profile of the running ROM (the "[device]" of its game list), as the firmware picks the folder (game.cpp gameIsIdl ...).
 // what: the files it takes, for the page; asIs: copied as they are (no record inside to sort by).
 const GAMES = {
-  ps: { name: "P's", folder: "/dlc", ext: ".jpg", what: "P's downloads and VDP pierces (.jpg)" },
+  ps: { name: "P's", folder: "/dlc", ext: ".jpg", chip: ".bin", what: "P's downloads and VDP pierces (.jpg), Deco Pierces (.bin)" },
   idl: { name: "iD L", folder: "/dlc_idl", ext: ".jpg", what: "iD L downloads (.jpg)" },
   id: { name: "iD", folder: "/dlc_id", ext: ".jpg", what: "iD downloads (.jpg)" },
   "4u": { name: "4U", folder: "/dlc_4u", ext: ".bin", what: "4U and 4U+ downloads (.bin)" },
@@ -136,6 +136,17 @@ function kindOf(r, game) {
   if (typ === 0x81 && cat === 0x29) return recordId(r).startsWith("idn_rec") ? null : "pierce";
   return CATEGORY[key2(typ, cat)] || null;
 }
+// A Deco Pierce read out whole (.bin): the pierce's chip, 256 KB, nothing until 0x1000, a header there and from 0x2000 its downloads
+// one after another. It goes to the card as it is: the device plugs it in and the P's links it itself, from PIERCE in its connection
+// menu, which brings the whole pierce (firmware dlc.h; 9 December). The device's own test: a download's record just past 0x2000.
+async function isPierceChip(file) {
+  if (file.size < 0x3000 || file.size > 0x100000) return false;
+  return find(new Uint8Array(await file.slice(0x1000, 0x4000).arrayBuffer()), TAMAGO) >= 0;
+}
+// 'Anniversary_Change!.bin' -> 'Anniversary Change!': the device's list shows plain letters only, and names of up to 55 with the ".bin".
+function pierceChipName(entry) {
+  return safe(entry.replace(/\.[^.]+$/, "").replace(/_/g, " ").replace(/[^ -~]/g, "").replace(/\s+/g, " ").trim()).slice(0, 44).trim() || "Deco Pierce";
+}
 const safe = (name) => name.replace(/[<>:"/\\|?*]/g, "").replace(/^[ .]+|[ .]+$/g, "");
 function packName(folder) {   // 'aikatsu-dream-academy-vdp-plus' -> 'Aikatsu Dream Academy'
   let name = folder.replace(/\(\d+\)$/, "").replace(/[- ]?vdp\+?(-plus)?(-r\d+|-v\d+)?\s*$/i, "");
@@ -162,8 +173,19 @@ async function plan(files, game) {
     const file = sorted[i];
     const parts = rel(file).split("/");
     const entry = parts[parts.length - 1];
-    if (!entry.toLowerCase().endsWith(g.ext) || entry.startsWith("_")) continue;
+    const isChip = !!g.chip && entry.toLowerCase().endsWith(g.chip);
+    if ((!entry.toLowerCase().endsWith(g.ext) && !isChip) || entry.startsWith("_")) continue;
     if (parts.slice(0, -1).some((p) => SKIP_FOLDERS.has(p))) continue;
+    if (isChip) {   // a Deco Pierce's chip is copied as it is
+      if (await isPierceChip(file)) {
+        const stem = pierceChipName(entry);
+        let label = stem;
+        for (let n = 2; taken.has(`Deco Pierces\n${label.toLowerCase()}`); n++) label = `${stem} ${n}`;   // two files with one name
+        taken.add(`Deco Pierces\n${label.toLowerCase()}`);
+        out.push({ file, card: `${g.folder}/Deco Pierces/${label}.bin`, kind: "Deco Pierces" });
+      } else leftOut["not a Deco Pierce"] = (leftOut["not a Deco Pierce"] || 0) + 1;
+      continue;
+    }
     if (i % 25 === 0) setProgress("Sorting your downloads", 0.05 + 0.25 * (i / sorted.length), 0.3);
     if (game === "figures") {   // a figure is copied as it is
       out.push({ file, card: `${g.folder}/${safe(entry)}` });
@@ -272,7 +294,7 @@ function show() {
   $("dlc-game").textContent = state.playing ? "" : playing ? `Your device is playing ${playing}, which has no downloads. You can still add them for another game.` : "";
   $("dlc-pick").disabled = !g;
   $("dlc-what").textContent = g ? `Takes ${g.what}. In a folder, the folders inside it are looked through too.` : "Choose a Tamagotchi first.";
-  $("dlc-files").accept = g ? g.ext : "";
+  $("dlc-files").accept = g ? [g.ext, g.chip].filter(Boolean).join(",") : "";
 }
 
 function showPlan() {
