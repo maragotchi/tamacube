@@ -23,10 +23,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  # Upload and deploy are two jobs: in one job the deploy step looked for the upload half a second after it finished and sometimes found
+  # nothing ("No artifacts named github-pages", four runs in a row on 9 December). The deploy job starts only once this one has finished.
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -42,6 +41,14 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: webapp
+
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
