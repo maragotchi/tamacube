@@ -207,7 +207,17 @@ uint8_t menuKeysPoll(MenuKeys *k) {
 
 // The menus' screen timer (TamaBoard board_menu.h): dim, then dark, at the chosen brightness.
 void menuScreenApply() {
+  const bool lit = menuScreenLevel != MENU_SCREEN_DARK;
+  if (lit)
+    powerMenuPanelBack();  // the panel out of the dark menu's sleep, the picture on it again, before it is lit
   gfx->setBrightness(menuScreenBrightness(displayBrightnessFull()));
+  if (lit)
+    powerMenuAwake();  // the touch and sound chips (both calls do nothing unless the dark menu rested)
+}
+
+// Dark and no key down: the board rests behind the menu (power.cpp).
+void menuScreenRest() {
+  powerMenuRest();
 }
 
 void menuServiceSerial(const uint16_t *canvas) {
@@ -792,8 +802,10 @@ static void runUsbDrive(uint16_t *canvas) {
         lifecycleDriveHandOver();  // saves and restarts into the Tamagotchi app; back here only when that app is missing
         screen = USB_NO_APP;
 #else
-        if (lifecycleDriveBegin())
+        if (lifecycleDriveBegin()) {
           driving = true;
+          powerMenuNoRest();  // this screen goes dark like any menu, but the PC has the card through the chip's USB port now
+        }
         else
           screen = USB_NO_CARD;
 #endif
@@ -1419,7 +1431,7 @@ bool menuRunNoGame(SwitchRequest *request, bool cardReadable) {
     keysReady = true;
   }
   listCardSeen = cardReadable;
-  if (shown != (int)cardReadable) {
+  auto show = [&]() {
     uint16_t *canvas = uiCanvasAlloc();
     if (canvas) {
       boardLoadingForget();
@@ -1429,11 +1441,16 @@ bool menuRunNoGame(SwitchRequest *request, bool cardReadable) {
       shown = (int)cardReadable;
       Serial.printf("[launcher] no game: %s\n", cardReadable ? "no ROM on the card" : "no card");
     }
-  }
+  };
+  if (shown != (int)cardReadable)
+    show();
   const uint32_t t0 = millis();
   while (millis() - t0 < LOOK_AGAIN_MS) {
     consolePollWhileWaitingForRom();
-    if (menuKeysPoll(&keys) & (MENU_CHOOSE | MENU_BACK)) {
+    const uint8_t events = menuKeysPoll(&keys);
+    if (powerMenuPictureLost())  // the panel slept behind the dark screen, and this screen keeps no canvas to push again
+      show();
+    if (events & (MENU_CHOOSE | MENU_BACK)) {
       const bool picked = menuRun(request);
       shown = -1;
       keysReady = false;

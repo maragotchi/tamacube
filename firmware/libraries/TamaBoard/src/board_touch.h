@@ -19,6 +19,9 @@ bool touchTapEvent(int *x, int *y);
 
 void touchSleep();
 void touchWake();
+// The chip is there and awake: from power-on, or since touchWake. For whoever puts it to sleep for a while on top of its user (the
+// Tamagotchi app's dark menu) and has to give it back as it was.
+bool touchScanning();
 
 // ---- calibration ---------------------------------------------------------------------------------------------------------
 // The calibration is an affine map from the chip's raw coordinates to screen coordinates:

@@ -112,9 +112,13 @@ bool touchTapEvent(int *x, int *y) {
   return event;
 }
 
+static bool asleep = false;  // touchSleep had the last word (the chip scans from power-on until then)
+
 void touchSleep() {
-  if (online)
+  if (online) {
     chip.sleep();
+    asleep = true;
+  }
 }
 
 void touchWake() {
@@ -122,6 +126,11 @@ void touchWake() {
     return;
   chip.wakeup();  // a reset pulse: the chip needs about 150 ms before it answers
   pinMode(TP_INT, INPUT_PULLUP);
+  asleep = false;
+}
+
+bool touchScanning() {
+  return online && !asleep;
 }
 
 void touchGetCalibration(float a[6]) {

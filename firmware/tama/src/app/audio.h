@@ -6,6 +6,8 @@
 
 // Starts the codec and the audio task. False when the codec does not come up (the game then runs silent).
 bool audioBegin();
+// The codec is up (audioBegin has run and found it): false on the screens before a game is loaded.
+bool audioStarted();
 
 // Stops a tone that is still sounding (the game was paused in the middle of a note).
 void audioSilence();

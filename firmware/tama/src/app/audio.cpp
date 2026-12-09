@@ -90,6 +90,9 @@ void audioSetClock(double (*clock)()) {
 void audioSilence() {
   toneOn = false;
 }
+bool audioStarted() {
+  return codecOk;
+}
 void audioKeyPressed() {
   keyBeepExpected = true;
 }

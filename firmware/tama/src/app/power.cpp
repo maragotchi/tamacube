@@ -15,7 +15,9 @@
 #include "game.h"
 #include "lifecycle.h"
 #include "link.h"
+#include "meets_ble.h"
 #include "shake.h"
+#include "ui.h"
 
 constexpr uint32_t SLOW_CPU_MHZ = 80, FAST_CPU_MHZ = 240;
 constexpr double GO_SLOW_BELOW_LOAD = 0.20, GO_FAST_ABOVE_LOAD = 0.55;  // busy fraction of the last second
@@ -179,6 +181,7 @@ static bool soundChipStep(bool rest, bool wanted, const char *why) {
 }
 
 void powerWakePanel() {
+  powerMenuPanelBack();  // (a dark menu's own panel sleep, further down: the web page's notice is drawn over a menu too)
   setSleepHardware(false);
 }
 
@@ -615,6 +618,106 @@ void powerMonoStep(bool dark, bool caughtUp) {
     delay(settled ? 5 : 1);
   }
   windowIdleUs += esp_timer_get_time() - before;
+}
+
+// ---- a menu left dark (TamaBoard board_menu.h: menuScreenRest) ----------------------------------------------------------------------
+// The menus run loops of their own with the game paused, and none of the steps above runs under them: a menu left open kept the board
+// awake at 240 MHz behind its dark screen with the sound chip on (found reading the code, 8 December; by the 16 November survey's
+// figures some 25 to 45 mA against about 6 asleep, not measured). So once the menus' screen timer has made the screen dark, the sound
+// chip goes to its standby and, on battery, the chip light-sleeps a quarter of a second at a time. Keys A and C end a sleep at once; B
+// is the power chip's and is read on the next pass (boardReadKeys keeps a tap made in between). The touch chip sleeps too if it was
+// scanning, and the panel sleeps. The game stays paused, and the key that brings the screen back finds the menu as it was: the panel
+// is woken and the menu's picture pushed onto it again before it is lit (powerMenuPanelBack).
+// audioBusy() is not asked: with the game paused its waiting notes never come due, and the menus' own beep (the Volume row) follows a
+// key, a minute before the screen is dark. No rest while a radio is up, the web page is connected or keys come over serial, as in the
+// games.
+constexpr uint32_t MENU_SLEEP_US = 250000;  // as the Pix app's rest
+static bool menuResting = false, menuTouchSlept = false, menuPanelAsleep = false, menuPictureLost = false;
+
+// The USB drive is serving the card to a PC (menus.cpp runUsbDrive; it ends in a restart). Its screen polls the keys like a menu and goes
+// dark like one, and a light sleep there would stop the chip's USB port in the middle of a copy: the "on battery" reading is the power
+// chip's USB flag, and that flag was seen to drop for a moment as a PC opened the drive (27 November). Nothing rests behind that screen.
+static bool menuRestOff = false;
+void powerMenuNoRest() {
+  menuRestOff = true;
+}
+
+void powerMenuRest() {
+  static uint32_t batteryCheckedAt = 0;
+  static bool onBattery = false;
+  if (menuRestOff)
+    return;
+  const uint32_t ms = millis();
+  if (!batteryCheckedAt || ms - batteryCheckedAt > BATTERY_CHECK_MS) {
+    batteryCheckedAt = ms;
+    const uint8_t status = pmuRead(0x00);
+    onBattery = (status & 0x08) && !(status & 0x20);
+  }
+  if (linkRadioUp() || meetsBleBusy() || displayWebSession() || buttonsInjecting() || ms - consoleLastInputMs() <= NO_SLEEP_AFTER_SERIAL_MS)
+    return;
+  if (!menuResting) {
+    menuResting = true;
+    Serial.println("[pwr] menu left dark: the board rests behind it");
+    if (audioStarted())
+      soundChipStep(true, false, "");
+    // No menu reads the touch screen, but the chip may be scanning under it: the 4U's store points and the classics' knock sensor keep
+    // it awake while their game's screen is lit (the menu opened over it), and before a game is loaded nothing has put it to sleep yet.
+    menuTouchSlept = touchScanning();
+    if (menuTouchSlept)
+      touchSleep();
+    // The panel: display-off and sleep-in, as under a game whose screen is off (about 4 mA below "on and black" in the Pix survey).
+    // It is at brightness 0 already, so the 240 ms this takes are not seen. powerMenuPanelBack undoes it.
+    gfx->displayOff();
+    menuPanelAsleep = true;
+  }
+  if (!(onBattery || ms < forceSleepUntilMs) || !digitalRead(PIN_BTN_A) || !digitalRead(PIN_BTN_C))
+    return;
+  const uint64_t before = esp_timer_get_time();
+  esp_sleep_enable_timer_wakeup(MENU_SLEEP_US);
+  gpio_wakeup_enable((gpio_num_t)PIN_BTN_A, GPIO_INTR_LOW_LEVEL);
+  gpio_wakeup_enable((gpio_num_t)PIN_BTN_C, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_light_sleep_start();
+  gpio_wakeup_disable((gpio_num_t)PIN_BTN_A);  // see powerSaveTick: a level interrupt left armed reboots the board on a held key
+  gpio_wakeup_disable((gpio_num_t)PIN_BTN_C);
+  boardKeysNoInterrupt();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+  lightSleepTotalUs += esp_timer_get_time() - before;
+}
+
+// The panel out of the dark menu's sleep, before it is lit again (menus.cpp menuScreenApply sets the brightness next). The menu's
+// picture is pushed onto it again: a whole canvas still holds it, a menu drawn in strips draws itself again (uiShowAgain). A screen
+// that keeps no canvas (the "no game" screen) asks powerMenuPictureLost and draws again by itself.
+void powerMenuPanelBack() {
+  if (!menuPanelAsleep)
+    return;
+  menuPanelAsleep = false;
+  displayPanelWake();
+  gfx->setBrightness(0);  // the panel forgets its brightness asleep: dark until the picture is on it again
+  menuPictureLost = !uiShowAgain();
+}
+
+bool powerMenuPictureLost() {
+  const bool lost = menuPictureLost;
+  menuPictureLost = false;
+  return lost;
+}
+
+void powerMenuAwake() {
+  if (!menuResting)
+    return;
+  menuResting = false;
+  if (menuTouchSlept) {  // back as its user left it (a reset pulse: it answers about 150 ms later, long before the menu is closed)
+    touchWake();
+    menuTouchSlept = false;
+  }
+  if (audioStarted() && soundChipDown) {
+    soundChipStep(false, true, "menu");
+    delay(AMP_AFTER_SOUND_CHIP_MS);  // the amplifier once the chip has settled; the screen is lit already
+    setAmplifier(true);
+    amplifierOff = false;
+  }
+  Serial.println("[pwr] menu awake again");
 }
 
 // ---- automatic power test (serial =1) -------------------------------------------------------------------------------------------

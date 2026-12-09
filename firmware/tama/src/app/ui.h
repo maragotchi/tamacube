@@ -52,6 +52,9 @@ int uiClipBottom();
 
 // Draws rows [y0, y1) of the screen shown again (its UiDrawScope) and pushes them: a part that changes while nothing else does.
 void uiRedrawRows(int y0, int y1);
+// The whole screen shown, pushed to the panel again: after the panel slept behind a dark menu (power.cpp). False when no menu canvas is
+// up (a screen that freed its canvas after drawing: it has to draw itself again).
+bool uiShowAgain();
 
 // Debugging: sends "[ui]#" and the whole 480 x 480 RGB565 canvas over serial.
 void uiDumpCanvas(const uint16_t *canvas);

@@ -174,6 +174,24 @@ void uiRedrawRows(int y0, int y1) {
   uiClipRows(0, UI_H);
 }
 
+// The screen shown, onto the panel again (ui.h): a whole canvas holds the picture as it was pushed, a strip has the screen drawn again
+// into it.
+bool uiShowAgain() {
+  if (!target || replaying)
+    return false;
+  const int rows = stripRows(target);
+  if (!rows)
+    return false;  // not a menu canvas
+  if (rows >= UI_H) {
+    pushRows(target, 0, UI_H);
+    return true;
+  }
+  if (!drawAgain)
+    return false;
+  uiRedrawRows(0, UI_H);
+  return true;
+}
+
 // The C key's hold box (board_menu.h): its corner drawn again on the whole canvas and pushed; in strips, the screen drawn again
 // into each strip (menuLookHints draws the box with it).
 void menuHoldRedraw() {

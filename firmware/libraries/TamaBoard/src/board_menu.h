@@ -59,6 +59,10 @@ inline uint8_t menuScreenBrightness(int full) {
 // the screen simply stays as it is.
 void menuScreenApply();
 void menuScreenWake();  // full brightness again, and the time counted from now: a menu closing, a game starting
+// An app that has one: called by menuKeysPollWith on every pass while the screen is dark and no key is down, so the board can rest behind
+// it (a menu left open kept it wide awake: 8 December). It may sleep for a moment; the keys are read again on the next pass, and
+// menuScreenApply is called as usual when one of them brings the screen back. Without one (a weak default here) nothing rests.
+void menuScreenRest();
 
 // One row up or down in a list of `count` rows, wrapping at the ends.
 inline int menuStep(int selected, uint8_t events, int count) {

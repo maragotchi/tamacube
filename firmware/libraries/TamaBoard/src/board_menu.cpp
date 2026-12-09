@@ -33,6 +33,7 @@ __attribute__((weak)) void menuHoldRedraw() {}
 static uint32_t screenActiveMs = 0;  // the last key, or the screen coming up
 
 __attribute__((weak)) void menuScreenApply() {}
+__attribute__((weak)) void menuScreenRest() {}
 
 static void screenTo(uint8_t level) {
   if (level == menuScreenLevel)
@@ -99,6 +100,8 @@ uint8_t menuKeysPollWith(MenuKeys *k, uint8_t keys) {
   } else if (menuHoldStep(k->upArmed ? ms - k->upSince : 0, MENU_BACK_HOLD_MS, ms)) {
     menuHoldRedraw();
   }
+  if (menuScreenLevel == MENU_SCREEN_DARK && !keys)  // (dark means no key for a minute: there are no events on such a pass)
+    menuScreenRest();
   return events;
 }
 

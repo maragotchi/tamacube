@@ -36,6 +36,22 @@ bool powerSoundChipDown();
 // pass could not keep up with the toy's time) puts it back to full speed for a few seconds.
 void powerMonoStep(bool dark, bool caughtUp);
 
+// For the menus, whose loops pass through none of the steps above. powerMenuRest: on every pass while a menu's screen is dark and no
+// key is down (TamaBoard's menuScreenRest): the sound chip goes to its standby and, on battery, the chip light-sleeps a quarter of a
+// second at a time; A and C end a sleep at once, B is read on the next pass. powerMenuAwake: when the screen comes back, the sound chip
+// and the amplifier again (the menu's Volume row beeps). A touch chip found scanning sleeps for the rest and is woken after it. The
+// menu and its picture stay as they were.
+// The panel sleeps for the rest as well. powerMenuPanelBack, before the brightness is set again: the panel out of that sleep with the
+// menu's picture pushed onto it again. powerMenuPictureLost: true once after a wake that found no menu canvas to push (the screen
+// freed it after drawing): that screen draws itself again.
+// powerMenuNoRest: from here to the next restart nothing rests behind a dark menu ("Load files via USB" once the drive runs: a light
+// sleep stops the chip's USB port, and its screen goes through the menus' timer like any other).
+void powerMenuRest();
+void powerMenuNoRest();
+void powerMenuPanelBack();
+void powerMenuAwake();
+bool powerMenuPictureLost();
+
 // On battery: a "# <seconds> <note>" line in /power.csv (sleep / wake of the toy and the like), so a stopped log shows what came last.
 void powerTestNote(const char *note);
 
