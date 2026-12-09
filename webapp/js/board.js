@@ -44,36 +44,48 @@ export function compareFirmware(a, b) {
   return compareVersions(a.version, b.version);
 }
 
-// What the device printed around one transfer, kept for the browser's console (F12) when the transfer fails, and only then: the page's
+// What the device printed around one request, kept for the browser's console (F12) when the request fails, and only then: the page's
 // own message stays one line, and "The device isn't responding" says nothing about what the device was doing (the owner, 8 December).
 // Listens beside whoever reads the port, so it takes nothing from them; it goes on for a while after the failure, as a device that was
-// only busy answers late. `sent`: the request, as it went to the device.
+// only busy answers late. `sent`: the request, as it went to the device. `what`: what failed, in the record's first line ("a transfer":
+// an upload; "connecting", "the card's file list", "the game list": the same day, when a tester's page called a card that still ran
+// its games not working and the console had nothing to say about it).
+// A list can be thousands of lines: the first and the last RECORD_EDGE are kept, the ones between are counted.
 const RECORD_AFTER_MS = 10000;
-const RECORD_LINES = 200;
-function transferRecord(link, sent) {
+const RECORD_EDGE = 80;
+function requestRecord(link, sent, what = "a transfer") {
   const start = Date.now();
   const clean = (text) => text.replace(/[^\x20-\x7e]/g, "").trim();
   const decoder = new TextDecoder("latin1");
   const before = clean(decoder.decode(link.buffer.slice(-200)).split("\n").filter((l) => clean(l)).pop() || "");   // (unread when the request went out)
-  const lines = [];   // [ms since the request, text]
-  let pending = "";
+  const first = [], last = [];   // [ms since the request, text]
+  let between = 0, pending = "";
+  const keep = (ms, text) => {
+    if (first.length < RECORD_EDGE) { first.push([ms, text]); return; }
+    last.push([ms, text]);
+    if (last.length > RECORD_EDGE) { last.shift(); between++; }
+  };
   const stop = link.listen((bytes) => {
     const parts = (pending + decoder.decode(bytes)).split("\n");
     pending = parts.pop().slice(-300);
-    for (const part of parts) if (clean(part) && lines.length < RECORD_LINES) lines.push([Date.now() - start, clean(part)]);
+    for (const part of parts) if (clean(part)) keep(Date.now() - start, clean(part));
   });
   const stamp = (ms) => `+${(ms / 1000).toFixed(1)} s`;
   return {
     drop: stop,   // it worked: nothing is written
-    failed(error) {
+    // notes: more lines for the record's head (which firmware, what was counted).
+    failed(error, notes = []) {
       const at = Date.now() - start;
       setTimeout(() => {
         stop();
-        if (clean(pending)) lines.push([Date.now() - start, clean(pending) + " (no line end)"]);
+        if (clean(pending)) keep(Date.now() - start, clean(pending) + " (no line end)");
+        const lines = first.concat(between ? [[last[0][0], `(${between} more lines here)`]] : [], last);
         const show = (from, to) => { const some = lines.filter(([ms]) => ms > from && ms <= to); return some.length ? some.map(([ms, text]) => `    ${stamp(ms)}  ${text}`) : ["    (nothing)"]; };
         console.log([
-          `[tamacube] a transfer failed: ${error && error.message ? error.message : error}`,
+          `[tamacube] ${what} failed: ${error && error.message ? error.message : error}`,
           `  sent: ${sent}`,
+          ...notes.map((note) => `  ${note}`),
+          `  browser: ${typeof navigator !== "undefined" ? navigator.userAgent : "(not a browser)"}`,
           `  failed ${stamp(at)} after the request`,
           `  unread from the device when the request went out: ${before || "(nothing)"}`,
           "  the device printed, until the failure:",
@@ -103,37 +115,51 @@ export class Board {
       const start = Date.now();
       let probedList = false, sawRomList = false;
       link.discardInput();
-      while (Date.now() - start < maxSeconds * 1000) {
-        await link.write("v\n");
-        const until = Date.now() + 1200;
-        while (Date.now() < until) {
-          const line = await link.readLine(until - Date.now());
-          if (line === null) break;
-          const match = line.match(versionLine);
-          if (match) {
-            this.version = match[1];
-            this.built = match[2];
-            this.waitingForRom = match[3] === "waiting for a ROM";
-            this.game = this.waitingForRom ? null : match[4];
+      const record = requestRecord(link, "v (again every 1.2 s)", "connecting");
+      try {
+        while (Date.now() - start < maxSeconds * 1000) {
+          await link.write("v\n");
+          const until = Date.now() + 1200;
+          while (Date.now() < until) {
+            const line = await link.readLine(until - Date.now());
+            if (line === null) break;
+            const match = line.match(versionLine);
+            if (match) {
+              this.version = match[1];
+              this.built = match[2];
+              this.waitingForRom = match[3] === "waiting for a ROM";
+              this.game = this.waitingForRom ? null : match[4];
+              record.drop();
+              return true;
+            }
+            if (/^\[roms\] now playing/.test(line)) sawRomList = true;
+            else if (line) link.onLogLine(line);
+          }
+          // Firmware 1.0.0 does not answer "v" while it waits for a ROM, but it does answer "J": ask once, late, so a slow start is not mistaken for that.
+          if (!probedList && Date.now() - start > 12000) {
+            probedList = true;
+            await link.write("J\n");
+          }
+          if (sawRomList && Date.now() - start > 16000) {
+            this.version = "1.0.0";
+            this.built = null;
+            this.waitingForRom = true;
+            record.drop();
             return true;
           }
-          if (/^\[roms\] now playing/.test(line)) sawRomList = true;
-          else if (line) link.onLogLine(line);
         }
-        // Firmware 1.0.0 does not answer "v" while it waits for a ROM, but it does answer "J": ask once, late, so a slow start is not mistaken for that.
-        if (!probedList && Date.now() - start > 12000) {
-          probedList = true;
-          await link.write("J\n");
-        }
-        if (sawRomList && Date.now() - start > 16000) {
-          this.version = "1.0.0";
-          this.built = null;
-          this.waitingForRom = true;
-          return true;
-        }
+      } catch (error) {
+        record.failed(error);
+        throw error;
       }
+      record.failed(new Error(`the device sent no version line in ${maxSeconds} s`));
       return false;
     });
+  }
+
+  // For a failure record: which firmware answered, and what it said it was doing.
+  get recordNote() {
+    return `device: Tamacube firmware ${this.version || "unknown"}${this.built ? `, built ${this.built}` : ""}, ${this.waitingForRom ? "waiting for a ROM" : `game ${this.game || "unknown"}`}`;
   }
 
   get canManageFiles() {
@@ -163,6 +189,8 @@ export class Board {
       const families = new Map();   // the folder of /roms each game belongs in, where the firmware says (30 November on)
       const files = [];
       let nowPlaying = null, nowPlayingPath = null, answered = false, counted = null;
+      const record = requestRecord(link, "J (asked again until every game is named, 6 times at most)", "the game list");
+      try {
       for (let attempt = 0; attempt < 6; attempt++) {
         link.discardInput();
         await link.write("J\n");
@@ -191,6 +219,15 @@ export class Board {
         if (complete && (counted === null || games.size >= counted)) break;
         if (!complete && attempt >= 1) break;   // a board that does not answer: two tries, as before
       }
+      } catch (error) {   // (the cable was pulled)
+        record.failed(error, [this.recordNote]);
+        throw error;
+      }
+      // (The page goes on with what it has, as before; the console gets what the device sent.)
+      const short = !answered ? "the device sent no game list" : counted === null ? "the game list's count line never arrived"
+        : games.size < counted ? `the device counted ${counted} games and named ${games.size}` : "";
+      if (short) record.failed(new Error(short), [this.recordNote]);
+      else record.drop();
       for (const [path, rom] of games) {  // a game the board recognised always shows, even if its file line never arrived
         if (!/not a ROM/i.test(rom.title) && !files.some((f) => f.path.toLowerCase() === path.toLowerCase())) files.push({ path, size: null });
       }
@@ -210,7 +247,7 @@ export class Board {
   async upload(path, data, progress) {
     const link = this.link;
     return link.exclusive(async () => {
-      const record = transferRecord(link, `F${path},${data.length}`);
+      const record = requestRecord(link, `F${path},${data.length}`);
       try {
         link.discardInput();
         await link.write(`F${path},${data.length}\n`);
@@ -288,20 +325,33 @@ export class Board {
     const link = this.link;
     return link.exclusive(async () => {
       link.discardInput();
-      await link.write("l\n");
-      const entries = [];
-      let silent = 0;
-      while (silent < 4) {
-        const line = await link.readLine(5000);
-        if (line === null) { silent++; continue; }
-        silent = 0;
-        let m;
-        if (/^\[ls\] no card/.test(line)) throw new Error("The device has no microSD card in it.");
-        if ((m = line.match(/^\[ls\] dir (.+)$/))) entries.push({ type: "dir", path: m[1], size: 0 });
-        else if ((m = line.match(/^\[ls\] (\d+) (.+)$/))) entries.push({ type: "file", path: m[2], size: Number(m[1]) });
-        else if (/^\[ls\] end:/.test(line)) return entries;
+      const record = requestRecord(link, "l", "the card's file list");
+      try {
+        await link.write("l\n");
+        const entries = [];
+        let silent = 0;
+        while (silent < 4) {
+          const line = await link.readLine(5000);
+          if (line === null) { silent++; continue; }
+          silent = 0;
+          let m;
+          if (/^\[ls\] no card/.test(line)) throw new Error("The device has no microSD card in it.");
+          if ((m = line.match(/^\[ls\] dir (.+)$/))) entries.push({ type: "dir", path: m[1], size: 0 });
+          else if ((m = line.match(/^\[ls\] (\d+) (.+)$/))) entries.push({ type: "file", path: m[2], size: Number(m[1]) });
+          else if ((m = line.match(/^\[ls\] end:(?: (\d+) files)?/))) {
+            // The device says how many files it listed: fewer here means lines were lost on the way. The page goes on with what came,
+            // as before; the console says so.
+            const arrived = entries.filter((e) => e.type === "file").length;
+            if (m[1] !== undefined && Number(m[1]) !== arrived) record.failed(new Error(`the device listed ${m[1]} files and ${arrived} arrived`), [this.recordNote]);
+            else record.drop();
+            return entries;
+          }
+        }
+        throw new Error("The device did not list its card. It may need an update: see step 1.");
+      } catch (error) {
+        record.failed(error, [this.recordNote]);
+        throw error;
       }
-      throw new Error("The device did not list its card. It may need an update: see step 1.");
     });
   }
 
