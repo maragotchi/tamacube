@@ -2,7 +2,7 @@
 // The picture can be moved (drag) and resized (slider, or the mouse wheel) inside the 480 x 480 panel; what lies in the 48 px frame round
 // the game's 384 x 384 square is the border. The file: "TBDR", width 480 and frame 48 (16-bit, little-endian), then the frame's strips in
 // RGB565 (little-endian): top 480x48, bottom 480x48, left 48x384, right 48x384 (firmware/tama/src/app/bezel.h).
-import { page, cardEntries, refreshCard, runJob, connectBoard, setProgress, NO_SERIAL, noSerial } from "./files.js";
+import { page, cardEntries, refreshCard, runJob, connectBoard, setProgress, setBarLabel, NO_SERIAL, noSerial } from "./files.js";
 
 const $ = (id) => document.getElementById(id);
 const SIZE = 480, FRAME = 48, CORNER = 40;
@@ -177,6 +177,7 @@ $("border-save").addEventListener("click", async () => {
   let done = false, problem = "";
   await runJob("Uploading", async () => {
     try {   // (the job's own error line is under the games, behind this window: the reason is shown here)
+      setProgress("", 0);   // the bar is the bytes sent, from the start
       await page.board.upload(path, data, (sent, total) => setProgress("", sent / total * 0.9));   // (the bar under the buttons says how far)
       done = true;
       await refreshCard();
@@ -247,11 +248,13 @@ function deleteBorders(entries) {
   render();
   borderJob("Deleting", async () => {
     for (let i = 0; i < entries.length; i++) {
-      setProgress(`${i + 1} of ${entries.length}`, i / entries.length);
+      if (entries.length > 1) setBarLabel(`Deleting ${i + 1} of ${entries.length}`);
+      setProgress("", i / entries.length * 0.95);   // the borders deleted so far; the rest is reading the card afterwards
       await page.board.remove(entries[i].path);
       await thumbDrop(thumbKey(entries[i]));
       selected.delete(entries[i].path);
     }
+    setProgress("", 0.95);
   }, `Deleted ${entries.length === 1 ? names[0] : `${entries.length} borders`}.`);
 }
 
@@ -750,7 +753,9 @@ async function addThese(names) {
   let added = 0, problem = "";
   await runJob("Adding", async () => {
     try {
+      setProgress("", 0);   // the bar is the bytes sent, from the start
       for (const name of names) {
+        if (names.length > 1) setBarLabel(`Adding ${added + 1} of ${names.length}`);
         const data = await galleryFile(name);
         const path = `/borders/${name}.bdr`;
         await page.board.upload(path, data, (sent, total) => setProgress("", (added + sent / total) / names.length * 0.95));

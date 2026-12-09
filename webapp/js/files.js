@@ -143,11 +143,19 @@ function progressStep(label, fraction, upTo) {
   setProgress(label, fraction, upTo);
   if (!creep) creep = setInterval(() => { if (barValue < barCeiling) barValue += (barCeiling - barValue) * 0.012; showBar(); }, 50);
 }
+// A step that says how far it is and gives no upTo is measured (bytes sent, files done): the bar stands where the work is and does not
+// creep ahead of it. Until 8 December it crept on towards 90 % during an upload, far ahead of the bytes (the owner: "one that's fake").
 export function setProgress(text, fraction, upTo) {
   if (!barRunning) return;   // (the installer has its own bar)
-  if (fraction !== undefined && fraction !== null) barValue = Math.max(barValue, Math.min(99, fraction * 100));
+  const measured = fraction !== undefined && fraction !== null;
+  if (measured) barValue = Math.max(barValue, Math.min(99, fraction * 100));
   if (upTo !== undefined) barCeiling = Math.max(barValue, upTo * 100);
+  else if (measured) barCeiling = barValue;
   showBar();
+}
+// What the bar says in front of its per cent ("Adding 3 of 12"), for a job that counts its files.
+export function setBarLabel(label) {
+  if (barRunning) barLabel = label;
 }
 // done: false when the job did not get there (not connected, an error): the bar stops and goes at once, the red message says why.
 // Returns a promise that resolves when the bar has reached 100 % (at once when it stops): what was loaded is shown then.
@@ -589,23 +597,29 @@ async function uploadFiles(fileList) {
   if (!state.board) return;
   await work("Uploading...", async () => {
     const sent = [];
+    // One bar, and it is the bytes the device has taken, of all the files chosen: 95 % of it; the rest is reading the card afterwards.
+    const total = files.reduce((sum, f) => sum + f.size, 0) || 1;
+    let before = 0;   // the bytes of the files done with
+    setProgress("", 0);
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       // The same game file anywhere the board looks for games is the one to replace: a second copy would show twice in its list.
       const there = state.entries.find((e) => e.type === "file" && isGameFile(e.path) && baseName(e.path).toLowerCase() === file.name.toLowerCase());
       const path = there ? there.path : join("/roms", file.name);
-      if (there && !confirm(`${path} is already on the card. Replace it?`)) continue;
+      if (there && !confirm(`${path} is already on the card. Replace it?`)) { before += file.size; continue; }
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (bytes.length >= MEETS_BUILD_OFFSET + 4) {
         const word = new DataView(bytes.buffer).getUint32(MEETS_BUILD_OFFSET, true);
         state.meetsKind.set(path.toLowerCase(), ON_BUILDS.has(word));
       }
-      const label = files.length > 1 ? ` (${i + 1} of ${files.length})` : "";
-      await state.board.upload(path, bytes, (done, total) => { say(`Uploading ${file.name}${label}: ${Math.round((done / total) * 100)}%`); setProgress(`Uploading ${file.name}${label}`, (i + done / total) / files.length * 0.85); });
+      if (files.length > 1) barLabel = `Uploading ${i + 1} of ${files.length}`;
+      await state.board.upload(path, bytes, (done) => setProgress("", (before + done) / total * 0.95));
+      before += file.size;
       sent.push(path.toLowerCase());
     }
     if (!sent.length) return false;
-    setProgress("Reading your games", 0.85, 0.95);
+    barLabel = "Reading your games";
+    setProgress("", 0.95);
     await refresh();
     if (state.listUnanswered) { say("Uploaded, but the device did not send its game list. Press Refresh.", "error"); return; }   // (what the new files are is not known yet)
     const fresh = state.roms.filter((r) => sent.includes(r.path.toLowerCase()));

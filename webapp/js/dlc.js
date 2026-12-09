@@ -330,13 +330,16 @@ async function putOnTama() {
     const asIs = !!GAMES[game].asIs;
     const files = toSend(p), names = files.map((f) => f.name).filter(Boolean);
     const todo = files.filter((f) => onCard.get(f.card.toLowerCase()) !== f.file.size && !figuresOnCard.has(`${baseOf(f.card)}\n${f.file.size}`));
-    for (let i = 0; i < todo.length; i++) {
-      const { file, card } = todo[i];
-      setProgress(`Uploading ${i + 1} of ${todo.length}`, 0.02 + 0.9 * (i / Math.max(1, todo.length)), 0.02 + 0.9 * ((i + 1) / todo.length));
-      await board.upload(card, new Uint8Array(await file.arrayBuffer()));
+    // The bar is the bytes the device has taken, of all the files to send: 93 % of it; the names and reading the card are the rest.
+    const total = todo.reduce((sum, f) => sum + f.file.size, 0) || 1;
+    let before = 0;   // the bytes of the files done with
+    setProgress("", 0);
+    for (const { file, card } of todo) {
+      await board.upload(card, new Uint8Array(await file.arrayBuffer()), (sent) => setProgress("", 0.93 * (before + sent) / total));
+      before += file.size;
     }
+    setProgress("", 0.93);
     if (!asIs && names.length) {   // the card's names.txt: this game's names, the new ones added to the ones already there
-      setProgress("Saving the names", 0.93, 0.98);
       const path = `${GAMES[game].folder}/names.txt`;
       let lines = [];
       if (onCard.has(path.toLowerCase())) lines = new TextDecoder().decode(await board.download(path)).split("\n").filter((l) => l.trim());
@@ -344,7 +347,7 @@ async function putOnTama() {
       for (const l of names) byCrc.set(l.split("\t")[0], l);
       await board.upload(path, new TextEncoder().encode([...byCrc.values()].join("\n") + "\n"));
     }
-    setProgress("Reading the card", 0.98, 0.99);
+    setProgress("", 0.97);
     await refreshCard();   // what is on the card now: a second press skips what this one put there
     const sent = todo.length, already = files.length - todo.length;
     say(`Done: ${sent} put on your device${already ? `, ${already} were already there` : ""}.`);

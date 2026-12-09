@@ -656,7 +656,7 @@ async function copyGame(listing, board, from) {
   if (gameReady(romFile)) return makeCharacterArt(romFile, isTamagoKind(romFile) ? state.tamagoRom : state.partnerRom);
   let rom = await gameCopy.get(romFile);
   if (!rom) {
-    rom = await board.download(romFile.path, (done, total) => setProgress("", from + (0.98 - from) * done / total, 0.98));
+    rom = await board.download(romFile.path, (done, total) => setProgress("", from + (0.98 - from) * done / total));   // (measured: the bar is the bytes copied)
     await gameCopy.put(romFile, rom);
   }
   await makeCharacterArt(romFile, rom);
