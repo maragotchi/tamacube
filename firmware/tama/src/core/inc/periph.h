@@ -22,6 +22,57 @@
 
 static void ir_tx_byte(Emu *e, uint8_t byte);
 
+/* A Deco Pierce plugged into a P's. The game reads a pierce as a serial flash chip on the byte pipe; chip select is 0x30038C bit 4,
+ * low = selected (the game's routines at 0x025212E6 / 0x025212F0). It reads with 03 + three address bytes, 256 bytes at a time, the
+ * whole chip when it links one, and then puts its own mark into the pierce's first sector: 06, 20 (sector erase) + address, 06,
+ * 02 (program) + address + data, asking 05 (status: bit 1 = writing allowed) in between. Each visit starts with 9F (the chip's ID),
+ * sent before the port is switched on and with the select line still low from the last visit's end; the ID has to come back the
+ * same when it links as when it first looked, or the link fails. The ID here is the one the PC test linked with. The P's infrared
+ * links never send on this port (PC runs, 9 December), so with a pierce in, every byte sent while selected is the pierce's. The
+ * contents are the app's buffer; the mark goes into that buffer and nowhere else. Kept out of Emu: a saved state must not carry the
+ * pointer, and Emu's size is what tells saved states apart. */
+#define PIERCE_SELECT 0x30038Cu
+static const uint8_t PIERCE_ID[3] = {0xBF, 0x25, 0x8C};
+uint8_t *periph_pierce; uint32_t periph_pierce_len, periph_pierce_reads;
+static uint32_t pierce_addr; static uint16_t pierce_n; static uint8_t pierce_sel, pierce_cmd, pierce_wel;
+
+void periph_pierce_plug(Emu *e, uint8_t *image, uint32_t len)
+{
+    periph_pierce = image; periph_pierce_len = image ? len : 0; periph_pierce_reads = 0;
+    pierce_n = 0; pierce_cmd = 0; pierce_wel = 0;
+    pierce_sel = !(IOB(PIERCE_SELECT) & 0x10);   /* the line as the game left it */
+}
+
+static __attribute__((noinline)) void pierce_select(uint8_t v)
+{
+    const uint8_t sel = !(v & 0x10);
+    if (sel && !pierce_sel) pierce_n = 0;                                                    /* a new command */
+    if (!sel && pierce_sel && (pierce_cmd == 0x02 || pierce_cmd == 0x20)) pierce_wel = 0;    /* a write ends its permission */
+    pierce_sel = sel;
+}
+
+static __attribute__((noinline)) uint8_t pierce_byte(uint8_t out)
+{
+    const uint16_t n = pierce_n; if (pierce_n < 0xFFFF) pierce_n++;
+    if (n == 0) { pierce_cmd = out; pierce_addr = 0; if (out == 0x06) pierce_wel = 1; else if (out == 0x04) pierce_wel = 0; return 0xFF; }
+    if (pierce_cmd == 0x05) return pierce_wel ? 0x02 : 0x00;
+    if (pierce_cmd == 0x9F) return n <= 3 ? PIERCE_ID[n - 1] : 0xFF;
+    if (pierce_cmd != 0x03 && pierce_cmd != 0x02 && pierce_cmd != 0x20) return 0xFF;
+    if (n <= 3) {
+        pierce_addr = (pierce_addr << 8) | out;
+        if (n == 3 && pierce_cmd == 0x20 && pierce_wel && pierce_addr < periph_pierce_len) {
+            const uint32_t from = pierce_addr & ~0xFFFu, left = periph_pierce_len - from;
+            memset(periph_pierce + from, 0xFF, left < 0x1000u ? left : 0x1000u);
+        }
+        return 0xFF;
+    }
+    uint8_t in = 0xFF;
+    if (pierce_cmd == 0x03) { if (pierce_addr < periph_pierce_len) in = periph_pierce[pierce_addr]; periph_pierce_reads++; }
+    else if (pierce_cmd == 0x02 && pierce_wel && pierce_addr < periph_pierce_len) periph_pierce[pierce_addr] &= out;
+    pierce_addr++;
+    return in;
+}
+
 static void watch_read(Emu *e, uint32_t a, int size);
 static void watch_write(Emu *e, uint32_t a, uint32_t v, int size);
 
@@ -94,6 +145,11 @@ void IRAM_ATTR periph_write32(Emu *e, uint32_t a, uint32_t v)
     if (e->ir_log && a >= 0x301700u && a <= 0x30171Fu)
         fprintf(stderr, "[ir%c] wr32 %08x = %08x pc=%08x\n",
                 e->core_id ? 'B' : 'A', a, v, e->pc);
+    if (a == SIO_TX && periph_pierce && pierce_sel) {   /* to the pierce; its answer is there at once */
+        ioram_w32(e, a, v);
+        ioram_w32(e, SIO_RX, pierce_byte((uint8_t)v));
+        return;
+    }
     if (a == SIO_TX) {
         ioram_w32(e, a, v);
         ir_tx_byte(e, (uint8_t)v);
@@ -334,6 +390,7 @@ void IRAM_ATTR periph_write8(Emu *e, uint32_t a, uint8_t v)
 {
     if (e->watch_hi) watch_write(e, a, v, 1);
     mem_io_log_touch(e, a, 1, v, 1);
+    if (a == PIERCE_SELECT && periph_pierce) pierce_select(v);   /* the plugged-in pierce's chip select; the write itself goes on as ever */
     if (a - CMU_BASE <= 0x27) {   /* merge byte writes into the 32-bit CMU model */
         uint32_t word = a & ~3u;
         uint32_t cur = ioram_r32(e, word);

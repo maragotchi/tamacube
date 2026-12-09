@@ -562,6 +562,9 @@ void periph_write32(Emu *e, uint32_t a, uint32_t v);
 uint32_t periph_read32(Emu *e, uint32_t a);
 void periph_tick(Emu *e, uint32_t cycles);
 void periph_buttons(Emu *e, uint8_t mask);  /* update pressed-button mask (bit0-2 = A/B/C) */
+/* A Deco Pierce plugged into a P's (inc/periph.h): `image` is the pierce chip's contents and stays the caller's; NULL takes it out. */
+extern uint8_t *periph_pierce; extern uint32_t periph_pierce_len, periph_pierce_reads;
+void periph_pierce_plug(Emu *e, uint8_t *image, uint32_t len);
 uint32_t periph_idle_cycles(Emu *e, uint32_t cap); /* cycles until the next timer/IR event, at most cap */
 int periph_speed_step(int cur, int dir);  /* game-clock ladder: next stop up (+) or down (-) */
 

@@ -506,6 +506,61 @@ void dlcInstallFile(const char *path) {
   Serial.printf("[dlc] %s: %s\n", ok ? "ok" : "refused", message);
 }
 
+// ---- a Deco Pierce plugged in ------------------------------------------------------------------------------------------------
+// The pierce's chip is 256 KB: nothing until 0x1000 (where a P's writes its mark when it links the pierce), a header there, and from
+// 0x2000 its downloads one after another. The game reads it through core/inc/periph.h. The first sector is blanked in the copy, so a
+// pierce dumped after someone linked it is a new pierce again; what the game writes stays in the copy.
+constexpr size_t PIERCE_MIN_BYTES = 0x3000, PIERCE_MAX_BYTES = 0x100000, PIERCE_MARK_BYTES = 0x1000, PIERCE_RECORDS_UNTIL = 0x4000;
+static uint8_t *pierceImage = NULL;
+static char piercePath[160] = "";
+
+void dlcPierceTakeOut() {
+  if (!pierceImage)
+    return;
+  periph_pierce_plug(E, NULL, 0);
+  free(pierceImage);
+  pierceImage = NULL;
+  Serial.printf("[dlc] Deco Pierce taken out: %s\n", piercePath);
+  piercePath[0] = 0;
+}
+
+bool dlcPierceIsPluggedIn(const char *path) {
+  return pierceImage && (!path || !strcasecmp(path, piercePath));
+}
+
+bool dlcPiercePlugIn(const char *path, char *message, size_t messageSize) {
+  if (!gameIsPs() || !runningFromCard()) {
+    snprintf(message, messageSize, "Only for a P's on the card");
+    return false;
+  }
+  File f = SD.open(path, FILE_READ);
+  if (!f) {
+    snprintf(message, messageSize, "Can't read that file");
+    return false;
+  }
+  const size_t size = f.size();
+  const bool sized = size >= PIERCE_MIN_BYTES && size <= PIERCE_MAX_BYTES;
+  uint8_t *image = sized ? (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM) : NULL;
+  const bool read = image && f.read(image, size) == size;
+  f.close();
+  bool pierce = false;  // its first download, just past 0x2000
+  for (size_t at = PIERCE_MARK_BYTES; read && !pierce && at + 6 <= PIERCE_RECORDS_UNTIL; at++)
+    pierce = !memcmp(image + at, "TAMAGO", 6);
+  if (!pierce) {
+    free(image);
+    snprintf(message, messageSize, !sized ? "Not a Deco Pierce file" : !image ? "Out of memory" : !read ? "Can't read that file" : "Not a Deco Pierce file");
+    return false;
+  }
+  memset(image, 0xFF, PIERCE_MARK_BYTES);
+  dlcPierceTakeOut();
+  pierceImage = image;
+  strlcpy(piercePath, path, sizeof piercePath);
+  periph_pierce_plug(E, image, (uint32_t)size);
+  Serial.printf("[dlc] Deco Pierce plugged in: %s, %u bytes\n", path, (unsigned)size);
+  snprintf(message, messageSize, "Plugged in");
+  return true;
+}
+
 void dlcPrintStores() {
   if (!runningFromCard()) {
     Serial.println("[dlc] a ROM with downloads must be running from the card");
@@ -523,5 +578,7 @@ void dlcPrintStores() {
       Serial.printf("[dlc]   %d: %s%s\n", slot, name, known ? "" : " (not from the card)");
     }
   }
+  if (pierceImage)
+    Serial.printf("[dlc] Deco Pierce plugged in: %s, the game has read %u bytes of it\n", piercePath, (unsigned)periph_pierce_reads);
   dlcForgetNames();
 }

@@ -24,6 +24,7 @@ struct ItemLayout {
   int pictureY, pictureScale, listTop, rowH, rows;  // items: below the picture
 };
 constexpr ItemLayout ITEM_LAYOUT = {112, 1, 216, ROW_H, 4};  // room for a 32 x 30 picture at three times its size
+constexpr ItemLayout PIERCE_LAYOUT = {112, 2, 216, ROW_H, 4};  // a Deco Pierce's 128 x 28 name banner at twice its size
 constexpr ItemLayout BIG_PICTURE_LAYOUT = {104, 3, 320, ROW_H, 1};  // the picture is the point: the sheet's whole width, and under it the one name
 constexpr int THUMB_MAX_W = 128, THUMB_MAX_H = 72, SMALL_THUMB = 32, SMALL_THUMB_SCALE = 3;
 constexpr int MEDIUM_THUMB = 46, MEDIUM_THUMB_SCALE = 2;  // the 4U's taller characters, in the room above the list
@@ -61,12 +62,16 @@ constexpr int QUIET_SAMPLES_TO_REARM = 20;            // after the menu closes i
 
 struct Category {
   const char *label, *folder;
-  int store, secondStore;  // the stores it fills: a VDP pierce takes a destination and recipes
+  int store, secondStore;  // the stores it fills: a VDP pierce takes a destination and recipes. No store: Deco Pierces (dlc.h)
   const ItemLayout *layout;
 };
+static bool isDeco(const Category &category) {  // .bin files that are plugged in, not installed
+  return category.store < 0;
+}
 static const Category PS_CATEGORIES[] = {
     {"Games", "/dlc/Games", DLC_GAMES, -1, &ITEM_LAYOUT},
     {"VDP Pierces", "/dlc/VDP Pierces", DLC_DESTINATIONS, DLC_RECIPES, &ITEM_LAYOUT},
+    {"Deco Pierces", "/dlc/Deco Pierces", -1, -1, &PIERCE_LAYOUT},
     {"Meals", "/dlc/Meals", DLC_MEALS, -1, &ITEM_LAYOUT},
     {"Snacks", "/dlc/Snacks", DLC_SNACKS, -1, &ITEM_LAYOUT},
     {"Clothing", "/dlc/Clothing", DLC_CLOTHING, -1, &ITEM_LAYOUT},
@@ -260,6 +265,24 @@ static void decodeSprite(const uint8_t *p, size_t n) {
   thumbH = h;
 }
 
+// A Deco Pierce's picture is its name banner: the sprite of the chip's one record of type 0x81, category 0x29.
+static void decodePierceBanner(const uint8_t *p, size_t n) {
+  for (size_t at = 0; at + 0x60 <= n; at++) {
+    if (p[at] != 'T' || memcmp(p + at, "TAMAGO", 6))
+      continue;
+    const size_t length = (size_t)p[at + 0x48] << 24 | (size_t)p[at + 0x49] << 16 | (size_t)p[at + 0x4A] << 8 | p[at + 0x4B];
+    if (length < 0x60 || length > n - at)
+      continue;
+    if (p[at + 0x4E] == 0x81 && p[at + 0x50] == 0x29) {
+      decodeSprite(p + at, length);
+      return;
+    }
+    at += length - 1;
+  }
+}
+
+constexpr size_t PICTURE_FILE_MAX = 0x100000;
+
 static void loadThumb(const char *path) {
   thumbW = thumbH = 0;
   if (!thumb)
@@ -267,10 +290,14 @@ static void loadThumb(const char *path) {
   File f = SD.open(path, FILE_READ);
   if (!f)
     return;
-  const size_t size = f.size();
-  uint8_t *data = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+  const size_t size = f.size(), nameLength = strlen(path);
+  const bool pierceChip = nameLength > 4 && !strcasecmp(path + nameLength - 4, ".bin") && !gameIs4U();
+  uint8_t *data = size && size <= PICTURE_FILE_MAX ? (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM) : NULL;
   uint8_t *work = (uint8_t *)heap_caps_malloc(JPEG_WORK_BYTES, MALLOC_CAP_SPIRAM);
-  if (data && gameIs4U()) {
+  if (data && pierceChip) {
+    if (f.read(data, size) == size)
+      decodePierceBanner(data, size);
+  } else if (data && gameIs4U()) {
     if (f.read(data, size) == size)
       decodeSprite(data, size);
   } else if (data && work && f.read(data, size) == size) {
@@ -317,9 +344,13 @@ static const char *itemExtension() {
   return gameIs4U() ? ".bin" : ".jpg";
 }
 
-static bool isJpeg(const char *name) {
+static bool hasExtension(const char *name, const char *extension) {
   const size_t n = strlen(name);
-  return n > 4 && !strcasecmp(name + n - 4, itemExtension()) && name[0] != '.';
+  return n > 4 && !strcasecmp(name + n - 4, extension) && name[0] != '.';
+}
+
+static bool isJpeg(const char *name) {
+  return hasExtension(name, itemExtension());
 }
 
 // The items of a category, sorted: a pierce is a folder, anything else a file (its name kept without ".jpg"). Reads the folder directly:
@@ -327,7 +358,8 @@ static bool isJpeg(const char *name) {
 // `pierces`: a pierce put in as one loose file gets a folder of its own name, poopy.jpg -> poopy/poopy.jpg (the owner, 8 December,
 // issue #4: an old VDP is a single destination file).
 constexpr int MAX_LOOSE = 16;  // moved per visit; any more are moved the next time
-static int scanItems(const char *folder, bool pierces) {  // returns the entries passed (the loading bar's count)
+// `extension`, `folders`: Deco Pierces are .bin files, and a folder there is not an item.
+static int scanItems(const char *folder, bool pierces, const char *extension, bool folders) {  // returns the entries passed (the loading bar's count)
   itemCount = 0;
   int seen = 0;
   char path[NAME_CHARS + 8];
@@ -343,7 +375,7 @@ static int scanItems(const char *folder, bool pierces) {  // returns the entries
       break;
     menuLoadingStep(++seen, itemCount);
     const bool isFolder = entry->d_type == DT_DIR;
-    if (isFolder ? entry->d_name[0] != '.' : isJpeg(entry->d_name)) {
+    if (isFolder ? folders && entry->d_name[0] != '.' : hasExtension(entry->d_name, extension)) {
       strlcpy(itemNames[itemCount], entry->d_name, NAME_CHARS);
       if (!isFolder) {
         itemNames[itemCount][strlen(itemNames[itemCount]) - 4] = 0;
@@ -383,7 +415,7 @@ static const char *itemPathList[DLC_MAX_PARTS];
 static int itemFiles(const Category &category, const char *item) {
   int count = 0;
   if (category.secondStore < 0) {
-    snprintf(itemPaths[0], sizeof itemPaths[0], "%s/%s%s", category.folder, item, itemExtension());
+    snprintf(itemPaths[0], sizeof itemPaths[0], "%s/%s%s", category.folder, item, isDeco(category) ? ".bin" : itemExtension());
     count = 1;
   } else {
     char folder[2 * NAME_CHARS + 24];
@@ -415,7 +447,9 @@ static int itemFiles(const Category &category, const char *item) {
 // ---- one category ------------------------------------------------------------------------------------------------------------
 
 static void usageText(const Category &category, char *out, size_t size) {
-  if (category.secondStore < 0)
+  if (isDeco(category))
+    snprintf(out, size, "%s", dlcPierceIsPluggedIn(NULL) ? "Plugged in" : "");
+  else if (category.secondStore < 0)
     snprintf(out, size, "%d/%d", dlcStoreUsed(category.store), dlcStoreSlots(category.store));
   else
     snprintf(out, size, "%d/%d + %d/%d", dlcStoreUsed(category.store), dlcStoreSlots(category.store), dlcStoreUsed(category.secondStore), dlcStoreSlots(category.secondStore));
@@ -442,12 +476,15 @@ static void drawItems(uint16_t *canvas, const Category &category, int selected, 
   menuLookScrollBar(layout.listTop, layout.rows * layout.rowH, layout.rows, itemCount, scroll);
   for (int r = 0; r < layout.rows && scroll + r < itemCount; r++) {
     const int i = scroll + r;
-    menuLookRow(layout.listTop + r * layout.rowH, layout.rowH, i == selected, itemNames[i], i == selected && installed ? "Installed" : "");
+    menuLookRow(layout.listTop + r * layout.rowH, layout.rowH, i == selected, itemNames[i],
+                i == selected && installed ? (isDeco(category) ? "Plugged in" : "Installed") : "");
   }
   char status[64];
   if (note) {  // what installing it came to, or that the card is being read
     menuLookFit(UI_FONT_SMALL, note, MENU_RIGHT - MENU_LEFT, status, sizeof status);
     uiText(UI_FONT_SMALL, MENU_LEFT, MENU_HELP_Y, status, noteFailed ? MENU_DANGER : MENU_TEXT);
+  } else if (isDeco(category)) {  // plugged in is half of it: the game links the pierce
+    menuLookHelp(dlcPierceIsPluggedIn(NULL) ? "Now choose PIERCE in the game." : "");
   } else {
     usageText(category, status, sizeof status);  // how many of this type are in the game, of how many fit: the count alone
     menuLookHelp(status);
@@ -465,7 +502,10 @@ static void runCategory(uint16_t *canvas, const Category &category) {
   const int index = (int)(&category - categories);
   const bool remembered = index >= 0 && index < 32;
   menuLoadingBegin(canvas, category.label, "Looking for items", "item", "items", remembered ? lastCounts[index] : 0, true);
-  const int seen = scanItems(category.folder, category.secondStore >= 0);
+  const bool deco = isDeco(category);
+  if (deco)
+    makeFolder(category.folder);  // cards from before this folder existed
+  const int seen = scanItems(category.folder, category.secondStore >= 0, deco ? ".bin" : itemExtension(), !deco);
   menuLoadingEnd();
   if (remembered)
     lastCounts[index] = (uint16_t)seen;
@@ -493,9 +533,17 @@ static void runCategory(uint16_t *canvas, const Category &category) {
     }
     if (itemCount && (pressed & MENU_CHOOSE)) {
       const int parts = itemFiles(category, itemNames[selected]);
-      noteFailed = !dlcInstallFiles(itemPathList, parts, note, sizeof note);
+      if (deco && dlcPierceIsPluggedIn(itemPathList[0])) {  // B on the one that is in takes it out
+        dlcPierceTakeOut();
+        strlcpy(note, "Taken out", sizeof note);
+        noteFailed = false;
+      } else if (deco) {
+        noteFailed = !dlcPiercePlugIn(itemPathList[0], note, sizeof note);
+      } else {
+        noteFailed = !dlcInstallFiles(itemPathList, parts, note, sizeof note);
+      }
       Serial.printf("[dlc] %s: %s\n", itemNames[selected], note);
-      installed = dlcFilesInstalled(itemPathList, parts);
+      installed = deco ? dlcPierceIsPluggedIn(itemPathList[0]) : dlcFilesInstalled(itemPathList, parts);
       noteText = note;
       noteAt = millis();
       redraw = true;
@@ -509,7 +557,7 @@ static void runCategory(uint16_t *canvas, const Category &category) {
       const int parts = itemFiles(category, itemNames[selected]);
       if (parts)
         loadThumb(itemPathList[0]);
-      installed = parts && dlcFilesInstalled(itemPathList, parts);
+      installed = parts && (deco ? dlcPierceIsPluggedIn(itemPathList[0]) : dlcFilesInstalled(itemPathList, parts));
       redraw = true;
     }
     if (redraw) {

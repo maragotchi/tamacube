@@ -5,7 +5,8 @@
 // seen in the game's Mailbox on 2026-11-01.
 //
 // On the card: /dlc (P's), /dlc_idl (iD L), /dlc_id (iD) or /dlc_4u (4U and 4U+: the record alone, as .bin, so no picture), holding <category>/<item>.jpg, a VDP pierce as VDP Pierces/<pack>/<parts>.jpg, and names.txt
-// ("<crc32>\t<name>" per record) to name what is already installed. tools/dlc_card.py writes all of it.
+// ("<crc32>\t<name>" per record) to name what is already installed. tools/dlc_card.py writes all of it. A P's Deco Pierce is a
+// .bin in /dlc/Deco Pierces: not installed here but plugged in (below).
 #pragma once
 #include <Arduino.h>
 
@@ -22,6 +23,13 @@ bool dlcSlotUsed(int store, int slot);
 bool dlcInstallFiles(const char *const *paths, int count, char *message, size_t messageSize);
 bool dlcFilesInstalled(const char *const *paths, int count);  // every one of these is already in its store
 bool dlcRemoveSlot(int store, int slot);                      // erases one slot
+
+// A Deco Pierce (P's): a .bin is a pierce's whole chip, in /dlc/Deco Pierces. Plugging one in holds its contents in memory for the
+// game to read the way it reads a real pierce; the game then links it itself, from PIERCE in its connection menu, and keeps its own
+// copy from there on. One at a time, until it is taken out or the device restarts. The file on the card is never written to.
+bool dlcPiercePlugIn(const char *path, char *message, size_t messageSize);  // false with the reason in `message`
+void dlcPierceTakeOut();
+bool dlcPierceIsPluggedIn(const char *path);  // this file; NULL: any
 
 // The name of what is in a slot, from /dlc/names.txt. False when it did not come from the card: `out` then has the record's own name.
 bool dlcSlotName(int store, int slot, char *out, size_t size);
