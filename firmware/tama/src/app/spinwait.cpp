@@ -10,7 +10,9 @@ enum LoopKind : uint8_t {
   LOOP_FLAG = 1,      // ld.w r4,[rN] ; cmp r4,0 ; jreq head           (Plus Color link code)
   LOOP_COUNTER = 2,   // ld.w r5,[r4] ; cmp r5,r6 ; jrule head         (timer-counter wait; the ISR bumps the counter)
   LOOP_RAM_COPY = 3,  // the link code copies its timing helper into RAM: the same loop as LOOP_FLAG, checked when hit
-  LOOP_KEY_OR_TIMER = 4  // minigame wait "until a key ([r0]) or the timer-done bit 5 of [r0+1]" (Card Nigatchi reveal)
+  LOOP_KEY_OR_TIMER = 4,  // minigame wait "until a key ([r0]) or the timer-done bit 5 of [r0+1]" (Card Nigatchi reveal)
+  LOOP_MIX_KEYS = 5,      // m!x start-up: waits for the key flags [K], [K+1], [K+2] or bit 5 of [K+3] (`helper` = K)
+  LOOP_MIX_FLAG = 6       // m!x 3-second wait: until [F] or bit 5 of [F+1] (`helper` = F; Dream 0x215f208, Sanrio)
 };
 
 struct SpinLoop {
@@ -37,6 +39,9 @@ constexpr uint32_t HEAD_IDL_15 = 0x024D0CD6, HEAD_SPACEY = 0x024D5AF0, HEAD_MELO
 constexpr uint32_t PLUS_COLOR_LINK_CODE_LO = 0x00c30000, PLUS_COLOR_LINK_CODE_HI = 0x00c40000;
 constexpr uint32_t HEXAGONTCHI_LINK_CODE_LO = 0x00c40000, HEXAGONTCHI_LINK_CODE_HI = 0x00c50000;
 constexpr uint32_t RAM_HELPER_A = 0x1e, RAM_HELPER_B = 0x28;
+constexpr uint32_t MIX_LOOP_LO = 0x02100000, MIX_LOOP_HI = 0x02160000;  // where the six m!x versions have them
+constexpr int MIX_KEY_LOOP_BYTES = 0x5c;
+constexpr int MIX_FLAG_LOOP_BYTES = 0x1a;
 constexpr uint32_t IDLE_CYCLES_FLAG = 1020;          // 340 iterations of 3 cycles
 constexpr uint32_t IDLE_CYCLES_KEY_OR_TIMER = 1008;  // 56 iterations of 18 cycles
 // The delay loop of nops that holds the iD L 15th's title screen (core/delayloop.h) sits 0x96 bytes after its main loop.
@@ -95,6 +100,49 @@ static void findPlusColorLoops(const uint32_t *heads, int headCount, uint32_t li
 void spinwaitInit() {
   const uint32_t vector = mem_read32(E, E->ttbr);
   loopCount = 0;
+  if (E->l27.on) {  // the m!x: one such loop in each version (0x2137300 in the 20th), where its start-up waits for an interrupt
+    static const uint8_t mainLoop[8] = {0x54, 0x30, 0x04, 0x68, 0xfe, 0x18, 0x40, 0x06};
+    for (uint32_t a = MIX_LOOP_LO; a < MIX_LOOP_HI && loopCount < MAX_LOOPS; a += 2) {
+      if (mem_read8(E, a) == 0x54 && matches(a, mainLoop, 8))
+        add(a, LOOP_FLAG_R5);
+    }
+    // ... and the one at start-up that watches the three key flags and a timer bit (a held-key check), 46 bytes of code
+    // the same in all six once its four data addresses and one call are masked out (-1)
+    static const int16_t keyLoop[MIX_KEY_LOOP_BYTES] = {
+        -1, -1, -1, -1, 0x44, 0x24, 0x00, 0xc0, 0x04, 0x72, 0x04, 0x68, 0x0a, 0x18, -1, -1, -1, -1, 0x46, 0x2c, -1, -1, -1,
+        0x1d, 0x12, 0x60, 0x52, 0x68, 0x29, 0x09, 0x04, 0x6c, -1, -1, -1, -1, 0x54, 0x24, 0x44, 0xa5, 0x04, 0x68, 0x08, 0x18,
+        0x51, 0x34, 0x00, 0x68, 0x04, 0x19, 0x20, 0x68, 0x1d, 0x1b, 0x04, 0x6c, 0x10, 0x60, -1, -1, -1, -1, 0x54, 0x24, 0x44,
+        0xa5, 0x04, 0x68, 0x06, 0x18, 0x51, 0x34, 0x30, 0x68, 0x12, 0x1b, 0x04, 0x6c, 0x40, 0x6c, -1, -1, -1, -1, 0x54, 0x24,
+        0x44, 0xa5, 0x04, 0x68, 0xd3, 0x18};
+    for (uint32_t a = MIX_LOOP_LO; a < MIX_LOOP_HI && loopCount < MAX_LOOPS; a += 2) {
+      if (mem_read8(E, a + 4) != 0x44 || mem_read8(E, a + 5) != 0x24)
+        continue;
+      bool same = true;
+      for (int k = 0; k < MIX_KEY_LOOP_BYTES && same; k++)
+        same = keyLoop[k] < 0 || mem_read8(E, a + k) == keyLoop[k];
+      if (same) {  // "xld.w %r5, K" at +0x20: the first key flag
+        const uint32_t ext = mem_read8(E, a + 0x20) | mem_read8(E, a + 0x21) << 8, ld = mem_read8(E, a + 0x22) | mem_read8(E, a + 0x23) << 8;
+        add(a, LOOP_MIX_KEYS, ((ext & 0x1FFF) << 6) | ((ld >> 4) & 0x3F));
+      }
+    }
+    // ... and a wait of a few seconds (timer 0xbb8 = 3000 ms, then "until [F] or bit 5 of [F+1]"): at 0.38x on the board for
+    // 10 s of play (2026-12-13). Only Dream and Sanrio have it in this form; the two flag addresses and the exit are masked.
+    static const int16_t flagLoop[MIX_FLAG_LOOP_BYTES] = {-1, -1, -1, -1, 0x44, 0x24, 0x44, 0xa5, 0x04, 0x68, -1, 0x1a, -1, -1,
+                                                          -1, -1, 0x44, 0x24, 0x00, 0xc0, 0x04, 0x72, 0x04, 0x68, 0xf4, 0x18};
+    for (uint32_t a = MIX_LOOP_LO; a < MIX_LOOP_HI && loopCount < MAX_LOOPS; a += 2) {
+      if (mem_read8(E, a + 4) != 0x44 || mem_read8(E, a + 5) != 0x24 || mem_read8(E, a + 24) != 0xf4)
+        continue;
+      bool same = true;
+      for (int k = 0; k < MIX_FLAG_LOOP_BYTES && same; k++)
+        same = flagLoop[k] < 0 || mem_read8(E, a + k) == flagLoop[k];
+      const uint32_t f = ((uint32_t)(mem_read16(E, a) & 0x1FFF) << 6) | ((mem_read16(E, a + 2) >> 4) & 0x3F);
+      const uint32_t g = ((uint32_t)(mem_read16(E, a + 12) & 0x1FFF) << 6) | ((mem_read16(E, a + 14) >> 4) & 0x3F);
+      if (same && g == f + 1)
+        add(a, LOOP_MIX_FLAG, f);
+    }
+    Serial.printf("[spin] m!x: %d wait loop(s)\n", loopCount);
+    return;
+  }
   if (vector == VECTOR_IDL_JP) {
     for (uint32_t head : IDL_JP)
       add(head, LOOP_FLAG_R5);
@@ -135,6 +183,33 @@ static bool skipKeyOrTimer(const SpinLoop &loop) {
   return true;
 }
 
+// LOOP_MIX_KEYS: run to the loop head; while no key flag is set and the timer bit is not, the rest of the tick passes.
+static bool skipMixKeys(const SpinLoop &loop) {
+  if (E->pc < loop.head || E->pc >= loop.head + MIX_KEY_LOOP_BYTES)
+    return false;
+  for (int k = 0; k < 40 && E->pc != loop.head; k++)
+    cpu_step(E);
+  if (E->pc != loop.head || (E->pending_irq && E->f_ie))
+    return true;
+  const uint32_t key = loop.helper;
+  if (!mem_read8(E, key) && !mem_read8(E, key + 1) && !mem_read8(E, key + 2) && !(mem_read8(E, key + 3) & 0x20))
+    E->cycles += IDLE_CYCLES_FLAG;
+  return true;
+}
+
+// LOOP_MIX_FLAG: run to the loop head; while [F] is 0 and bit 5 of [F+1] is clear, the rest of the tick passes.
+static bool skipMixFlag(const SpinLoop &loop) {
+  if (E->pc < loop.head || E->pc >= loop.head + MIX_FLAG_LOOP_BYTES)
+    return false;
+  for (int k = 0; k < 14 && E->pc != loop.head; k++)
+    cpu_step(E);
+  if (E->pc != loop.head || (E->pending_irq && E->f_ie))
+    return true;
+  if (!mem_read8(E, loop.helper) && !(mem_read8(E, loop.helper + 1) & 0x20))
+    E->cycles += IDLE_CYCLES_FLAG;
+  return true;
+}
+
 void spinwaitSkip(bool linkFast) {
   if (!loopCount || disabled)
     return;
@@ -147,6 +222,16 @@ void spinwaitSkip(bool linkFast) {
       continue;  // linkff handles those while data moves
     if (kind == LOOP_KEY_OR_TIMER) {
       if (!skipKeyOrTimer(loop))
+        continue;
+      return;
+    }
+    if (kind == LOOP_MIX_KEYS) {
+      if (!skipMixKeys(loop))
+        continue;
+      return;
+    }
+    if (kind == LOOP_MIX_FLAG) {
+      if (!skipMixFlag(loop))
         continue;
       return;
     }

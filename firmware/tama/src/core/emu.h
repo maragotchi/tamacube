@@ -42,6 +42,7 @@ typedef struct DeviceProfile {
     /* At accelerated clocks, keep sleep off if waking consumes the button press. */
     bool     wake_press_lost;
     bool     nfc_pn512;         /* B10 UART carries the PN512 host protocol */
+    bool     l27;               /* the Tamagotchi m!x's S1C33L27 (inc/l27.h); fills padding, the struct's size is unchanged */
     /* PCs that raise the bingo/gashapon NFC field and count the play. */
     uint32_t bingo_open_pc;
     uint32_t bingo_play_pc;
@@ -77,6 +78,10 @@ typedef struct DeviceProfile {
 #define PS_LCD_DATA_ADDR 0x00600001u
 #define PS_IR_BASE       0x00300B10u
 #define PS_OSC3_HZ       18432000.0
+
+/* The m!x's second RAM block: the L27's 32 KB IVRAM, which its firmware moves to 0x8000 (Emu.l27.iram). */
+#define L27_IRAM_BASE   0x00008000u
+#define L27_IRAM_SIZE   0x00008000u
 
 /* Session-state offset used with ir_ctx_ptr. */
 #define IR_CTX_STATE     0x4E4u
@@ -291,6 +296,22 @@ typedef struct Link {
 void link_nfc_tx(Link *l, const uint8_t *frame, int len);
 int  link_nfc_rx(Link *l, uint8_t *out, int max);   /* 0 = nothing waiting */
 
+/* The S1C33L27's own peripherals for the Tamagotchi m!x (core/inc/l27.h). Its registers live in ioram like every
+ * other device's; this is only what the chip keeps outside them. */
+typedef struct L27State {
+    uint8_t  on;               /* this Emu runs an m!x (set by l27_begin) */
+    uint8_t  pins;             /* FPT0-3 input levels last seen (1 = high; the keys pull low) */
+    uint8_t  tone_on;
+    uint8_t  spare;
+    float    tone_freq;
+    uint32_t t8f_acc[6];       /* T8F: cycles into the current count */
+    uint32_t t16_acc[4];       /* T16A6: cycles not yet turned into counter clocks */
+    uint32_t adc_acc;          /* ADC10: cycles into the conversion in flight */
+    double   rtc_irq_frac;     /* seconds toward the next cyclic RTC interrupt */
+    double   rtc_sec_frac;     /* seconds toward the next calendar second */
+    uint8_t  iram[0x8000];     /* 0x8000-0xFFFF: the 32 KB IVRAM, which the firmware moves there (MISC_RAMCFG) */
+} L27State;
+
 typedef struct Emu {
     /* CPU */
     uint32_t r[16];
@@ -468,6 +489,10 @@ typedef struct Emu {
     int      call_depth;       /* frames currently inside a traced call */
     int      call_budget;      /* remaining lines to print (runaway guard) */
     Link     auto_link_storage;
+    /* The Tamagotchi m!x (Epson S1C33L27, core/inc/l27.h). Kept LAST: the snapshots every other game saved before it was
+     * added are exactly the part of Emu in front of it, so they still load (snapshot.cpp fills this part with zeros, and
+     * on = 0 is "not an m!x"). */
+    L27State l27;
 } Emu;
 
 typedef enum StateResult {

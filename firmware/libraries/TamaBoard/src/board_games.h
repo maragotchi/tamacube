@@ -25,6 +25,7 @@ enum BoardGroup : uint8_t {
   BOARD_GROUP_PS,
   BOARD_GROUP_MEETS,       // the Japanese Meets: Fairy, Magic, Pastel, Sanrio, Fantasy, Sweets (and builds not known by name)
   BOARD_GROUP_ON,          // the English On: Fairy, Magic, Wonder Garden (the Meets' hardware and core)
+  BOARD_GROUP_MIX,         // the m!x: 20th Anniversary, Dream, Gift, Melody, Sanrio, Spacy
   BOARD_GROUP_CLASSIC,     // the first-generation handhelds: P1, P2, Yasashii, Angel ...
   BOARD_GROUP_SMART,       // the Smart app
   BOARD_GROUP_PIX,         // the Pix app's games: Pix Party, Pix

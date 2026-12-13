@@ -56,13 +56,27 @@ static const Store FOURU_STORES[DLC_STORE_COUNT] = {  // the firmware's own geom
     {"Gashapon", 0x760000, 0x8000, 1},     {"Characters", 0x780000, 0x8000, 8},
 };
 
+// The m!x (found 2026-12-13 on the PC core): what a Tamagotchi owns is a 2-bit state per item number (0-0x5B) in RAM, and each number
+// has a fixed place in flash for its record: foods are numbers 0-21 at 0x630000 + n * 0x800, tools (the treasure box's first page)
+// 37-52 at 0x640000 + (n - 37) * 0x2000. The same in all six m!x ROMs. Foods 0 and 1 are the starter milk and snack, so downloads
+// start at 2. Installing writes the record and marks the number as owned; the game shows it from then on and saves it itself.
+// Accessories, wallpapers, outings, games and characters are not routed: where they go was not found.
+static const Store MIX_STORES[DLC_STORE_COUNT] = {
+    {"Food", 0x631000, 0x0800, 20}, {"", 0, 0, 0}, {"", 0, 0, 0}, {"", 0, 0, 0}, {"Items", 0x640000, 0x2000, 16}, {"", 0, 0, 0},
+    {"", 0, 0, 0},                  {"", 0, 0, 0}, {"", 0, 0, 0}, {"", 0, 0, 0}, {"", 0, 0, 0},                   {"", 0, 0, 0},
+    {"", 0, 0, 0},                  {"", 0, 0, 0}, {"", 0, 0, 0}, {"", 0, 0, 0}, {"", 0, 0, 0},
+};
+static int mixFirstItem(int store) {  // the item number of the store's first slot
+  return store == DLC_MEALS ? 2 : store == DLC_ITEMS ? 37 : -1;
+}
+
 static const Store *storesOfGame() {
-  return gameIsIdl() ? IDL_STORES : gameIsId() ? ID_STORES : gameIs4U() ? FOURU_STORES : PS_STORES;
+  return gameIsMix() ? MIX_STORES : gameIsIdl() ? IDL_STORES : gameIsId() ? ID_STORES : gameIs4U() ? FOURU_STORES : PS_STORES;
 }
 #define STORES storesOfGame()
 
 static const char *cardFolder() {
-  return gameIsIdl() ? "/dlc_idl" : gameIsId() ? "/dlc_id" : gameIs4U() ? "/dlc_4u" : "/dlc";
+  return gameIsMix() ? "/dlc_mix" : gameIsIdl() ? "/dlc_idl" : gameIsId() ? "/dlc_id" : gameIs4U() ? "/dlc_4u" : "/dlc";
 }
 
 static const char *namesPath() {
@@ -72,7 +86,7 @@ static const char *namesPath() {
 }
 
 static bool runningFromCard() {
-  return (gameIsPs() || gameIsIdl() || gameIsId() || gameIs4U()) && strcmp(game.path, FLASH_ROM_PATH) != 0;
+  return (gameIsPs() || gameIsIdl() || gameIsId() || gameIs4U() || gameIsMix()) && strcmp(game.path, FLASH_ROM_PATH) != 0;
 }
 
 bool dlcAvailable() {
@@ -90,7 +104,10 @@ static uint32_t slotOffset(const Store &store, int slot) {
   return store.base + (uint32_t)slot * store.slotBytes;
 }
 
+static bool mixOwned(int store, int slot);
 bool dlcSlotUsed(int store, int slot) {
+  if (gameIsMix() && mixOwned(store, slot))
+    return true;  // the game's own item there (one bought, say), whatever the flash holds
   return !memcmp(rom_ptr(E, slotOffset(STORES[store], slot)), "TAMAGO", 6);
 }
 
@@ -232,8 +249,70 @@ static int fourUStoreFor(const uint8_t *record, const char **refusal) {
   return NO_STORE;
 }
 
+// Where the m!x keeps its owned-item states: the firmware's state reader (Dream 0x2009070) is the same code in every m!x but for the
+// address it loads ("ext; ld.w %r5,imm" in the middle). The states start 3 bytes past that address. 0 when the code isn't there.
+static uint32_t mixOwnedStates() {
+  static const uint8_t BEFORE[] = {0xb6, 0x69, 0x0f, 0x11, 0x04, 0x6c, 0x64, 0x2e, 0x24, 0x88};
+  static const uint8_t AFTER[] = {0x54, 0x22, 0x03, 0xc0, 0x45, 0x24, 0x64, 0x2e, 0x34, 0x70, 0x14, 0x8c, 0x45, 0x91, 0x54, 0x2e, 0x34, 0x70};
+  static uint32_t cachedFor = 0, cached = 0;
+  if (cachedFor == game.hash)
+    return cached;
+  cachedFor = game.hash;
+  cached = 0;
+  for (uint32_t at = 0x8000; at < 0x20000 && !cached; at += 2) {
+    bool same = true;
+    for (size_t i = 0; i < sizeof BEFORE && same; i++)
+      same = *rom_ptr(E, at + i) == BEFORE[i];
+    for (size_t i = 0; i < sizeof AFTER && same; i++)
+      same = *rom_ptr(E, at + sizeof BEFORE + 4 + i) == AFTER[i];
+    if (!same)
+      continue;
+    const uint32_t ext = *rom_ptr(E, at + 10) | (uint32_t)*rom_ptr(E, at + 11) << 8, ld = *rom_ptr(E, at + 12) | (uint32_t)*rom_ptr(E, at + 13) << 8;
+    const uint32_t address = ((ext & 0x1FFF) << 6 | ((ld >> 4) & 0x3F)) + 3;
+    if ((ext >> 13) == 6 && address + 0x5C / 4 < E->dev.a0ram_size)
+      cached = address;
+  }
+  Serial.printf("[dlc] m!x owned states %s 0x%x\n", cached ? "at" : "not found, was looking for them for", (unsigned)cached);
+  return cached;
+}
+
+static bool mixSetOwned(int store, int slot, bool owned) {
+  const uint32_t states = mixOwnedStates();
+  const int item = mixFirstItem(store) + slot;
+  if (!states || mixFirstItem(store) < 0)
+    return false;
+  uint8_t &b = E->a0ram[states + (uint32_t)item / 4];
+  const int shift = (item & 3) * 2;
+  b = (uint8_t)((b & ~(3 << shift)) | ((owned ? 1 : 0) << shift));
+  return true;
+}
+
+static bool mixOwned(int store, int slot) {
+  const uint32_t states = mixOwnedStates();
+  const int item = mixFirstItem(store) + slot;
+  return states && mixFirstItem(store) >= 0 && ((E->a0ram[states + (uint32_t)item / 4] >> ((item & 3) * 2)) & 3) != 0;
+}
+
+static int mixStoreFor(const uint8_t *record, const char **refusal) {
+  const int kind = record[TYPE_OFFSET + 1], category = record[CATEGORY_OFFSET];
+  *refusal = "Not m!x DLC";
+  if (record[TYPE_OFFSET] != 0x81) {
+    if (record[TYPE_OFFSET] == 0x94)
+      *refusal = "Games and characters: not yet";
+    return NO_STORE;
+  }
+  if (kind == 0x01)
+    return DLC_MEALS;  // meals and snacks alike
+  if (kind == 0x02 && (category == 0x34 || category == 0x35))
+    return DLC_ITEMS;
+  *refusal = kind == 0x04 ? "Accessories: not yet" : kind == 0x07 ? "Wallpapers: not yet" : kind == 0x08 ? "Outings: not yet" : "Not m!x DLC";
+  return NO_STORE;
+}
+
 // Which store a record belongs in. *refusal says why when there is none.
 static int storeFor(const uint8_t *record, size_t length, const char **refusal) {
+  if (gameIsMix())
+    return mixStoreFor(record, refusal);
   if (gameIsIdl())
     return idlStoreFor(record, refusal);
   if (gameIsId())
@@ -381,6 +460,10 @@ bool dlcInstallFiles(const char *const *paths, int count, char *message, size_t 
     snprintf(message, messageSize, count < 1 ? "No files found for pierce" : "Too many parts");
     return false;
   }
+  if (gameIsMix() && !mixOwnedStates()) {
+    snprintf(message, messageSize, "This m!x is not known");
+    return false;
+  }
   Part parts[DLC_MAX_PARTS];
   if (!loadParts(paths, count, parts, message, messageSize))
     return false;
@@ -391,8 +474,13 @@ bool dlcInstallFiles(const char *const *paths, int count, char *message, size_t 
   for (int i = 0; i < count && ok; i++) {
     const Store &store = STORES[parts[i].store];
     parts[i].slot = -1;
-    if (recordInStore(store, parts[i].record, parts[i].length))
+    if (recordInStore(store, parts[i].record, parts[i].length)) {
+      if (gameIsMix())  // the record is there: make sure the game owns it too
+        for (int slot = 0; slot < store.slots; slot++)
+          if (slotHolds(store, slot, parts[i].record, parts[i].length))
+            mixSetOwned(parts[i].store, slot, true);
       continue;
+    }
     for (int slot = 0; slot < store.slots && parts[i].slot < 0; slot++) {
       if (!(taken[parts[i].store] & (1u << slot)) && !dlcSlotUsed(parts[i].store, slot) && slotErased(store, slot, parts[i].length))
         parts[i].slot = slot;
@@ -409,6 +497,8 @@ bool dlcInstallFiles(const char *const *paths, int count, char *message, size_t 
     if (parts[i].slot >= 0 && !writeToRom(slotOffset(STORES[parts[i].store], parts[i].slot), parts[i].record, parts[i].length, false)) {
       snprintf(message, messageSize, "Out of memory");
       ok = false;
+    } else if (parts[i].slot >= 0 && gameIsMix()) {
+      mixSetOwned(parts[i].store, parts[i].slot, true);
     }
   }
   if (ok)
@@ -432,6 +522,8 @@ bool dlcFilesInstalled(const char *const *paths, int count) {
 bool dlcRemoveSlot(int store, int slot) {
   if (store < 0 || store >= DLC_STORE_COUNT || slot < 0 || slot >= STORES[store].slots)
     return false;
+  if (gameIsMix())
+    mixSetOwned(store, slot, false);
   return writeToRom(slotOffset(STORES[store], slot), NULL, STORES[store].slotBytes, true);
 }
 

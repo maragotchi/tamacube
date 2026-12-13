@@ -318,7 +318,7 @@ static void cmdSpinToggle(int) {
   emulationPsSpinToggle();
 }
 static void cmdHleToggle(int) {
-  E->hle = E->hle ? 0 : (game.isIdlFamily ? 1 : 2);
+  E->hle = E->hle ? 0 : (game.isIdlFamily ? 1 : E->l27.on ? 3 : 2);
   Serial.print("[hle] ");
   Serial.println(E->hle);
 }
@@ -373,8 +373,10 @@ static void cmdRtc(int) {
     return;
   }
   auto reg = [&](uint32_t a) { return (unsigned)E->ioram[a - E->dev.io_base]; };
-  Serial.printf("[rtc] %02x:%02x:%02x  20%02x-%02x-%02x   emu=%.3f wall=%.3f  lcd_on=%d halted=%d\n", reg(0x301918),
-                reg(0x301914), reg(0x301910), reg(0x301924), reg(0x301920), reg(0x30191C), E->emu_secs,
+  // second, minute, hour, day, month, year: a word apart on the S1C33E07, a byte apart on the m!x's S1C33L27
+  auto at = [&](uint32_t i) { return E->l27.on ? 0x300A04u + i : 0x301910u + 4u * i; };
+  Serial.printf("[rtc] %02x:%02x:%02x  20%02x-%02x-%02x   emu=%.3f wall=%.3f  lcd_on=%d halted=%d\n", reg(at(2)),
+                reg(at(1)), reg(at(0)), reg(at(5)), reg(at(4)), reg(at(3)), E->emu_secs,
                 esp_timer_get_time() / 1e6, (int)(E->lcd.sleep_out && E->lcd.disp_on), (int)E->halted);
 }
 

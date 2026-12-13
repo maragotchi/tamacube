@@ -16,6 +16,10 @@
 #include "emu.h"
 
 #define IDLE_KEYPORT 0x300380u
+#define IDLE_KEYPORT_MIX 0x300302u        /* the m!x (S1C33L27): its keys are P1 bits 2-4, read a byte at a time */
+/* the key port this chip's game polls, and its value */
+static inline uint32_t idle_keyport(const Emu *e) { return e->l27.on ? IDLE_KEYPORT_MIX : IDLE_KEYPORT; }
+static inline uint32_t idle_keys(Emu *e) { return e->l27.on ? mem_read8(e, IDLE_KEYPORT_MIX) : mem_read32(e, IDLE_KEYPORT); }
 #define IDLE_OTHER_VISITS 16      /* visits with other registers before a candidate is given up (the maze's inner loop has 8 rounds) */
 
 typedef struct IdleDet {
@@ -48,6 +52,10 @@ static inline uint32_t idle_hash(Emu *e)
     for (int i = 0; i < 0x1000 / 4; i++) h = (h ^ p[i]) * 16777619u;
     p = (const uint32_t *)e->ivram;
     for (int i = 0; i < 0x3000 / 4; i++) h = (h ^ p[i]) * 16777619u;
+    if (e->l27.on) {                          /* the m!x: its chip's own RAM too (2026-12-13) */
+        p = (const uint32_t *)e->l27.iram;
+        for (int i = 0; i < (int)(sizeof e->l27.iram / 4); i++) h = (h ^ p[i]) * 16777619u;
+    }
     for (int i = 0; i < 16; i++) h = (h ^ e->r[i]) * 16777619u;
     h = (h ^ e->sp) * 16777619u; h = (h ^ e->alr) * 16777619u; h = (h ^ e->ahr) * 16777619u;
     h = (h ^ (uint32_t)(e->f_n | (e->f_z << 1) | (e->f_v << 2) | (e->f_c << 3) | (e->f_ie << 4) | (e->il << 8))) * 16777619u;
@@ -87,10 +95,10 @@ static inline void idle_visit(Emu *e, IdleDet *d)
     }
     uint32_t h = idle_hash(e);
     d->visits++;
-    int quiet = e->f_ie && (e->io_rd_n == 0 || (e->io_rd_n == 1 && e->io_rd[0] == IDLE_KEYPORT));
+    int quiet = e->f_ie && (e->io_rd_n == 0 || (e->io_rd_n == 1 && e->io_rd[0] == idle_keyport(e)));
     if (h == d->cand_hash && quiet) {
         d->hits++;
-        d->mode = 1; d->key = mem_read32(e, IDLE_KEYPORT); d->misses = 0;
+        d->mode = 1; d->key = idle_keys(e); d->misses = 0;
         idle_disarm(e, d, 0);
     } else {                                  /* not idle: back off before sampling again, longer each time. A long busy loop (the iD L
                                                * 15th's 64 KB flash rewrites) otherwise had the hashes take most of the time: a freeze of seconds */
@@ -104,7 +112,7 @@ static inline void idle_tick(Emu *e, IdleDet *d)
 {
     if (d->mode) {
         d->ticks_idle++;
-        if ((e->pending_irq && e->f_ie) || mem_read32(e, IDLE_KEYPORT) != d->key) {
+        if ((e->pending_irq && e->f_ie) || idle_keys(e) != d->key) {
             d->mode = 0; d->wait = 0;
         }
         return;

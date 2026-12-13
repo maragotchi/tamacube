@@ -742,6 +742,7 @@ void IRAM_ATTR cpu_reset(Emu *e)
     e->halted = false; e->halt_hard = false;
     e->stopped = false;
     if (e->dev.nfc_pn512) pn512_power_on(e);
+    if (e->dev.l27) l27_begin(e);
     e->pc = fr32(e, e->ttbr);   /* reset vector */
 }
 
@@ -825,7 +826,12 @@ void IRAM_ATTR cpu_step(Emu *e)
         TMC(e, tm.irq);                     /* interrupt entry: push pc/psr, vector fetch */
     }
     if (hle_stall && e->il <= hle_stall_il) {   /* a native renderer's time passing (see hle_charge) */
-        uint32_t n = hle_stall > 256 ? 256 : (uint32_t)hle_stall;
+        /* up to the next peripheral tick (every 1024 cycles, board and PC): interrupts only turn up there, so a longer step
+         * changes no timing; 256-cycle steps made the board go round its loop 4x as often, 30-45% of all steps on the m!x's
+         * awake screens (2026-12-13). The m!x only: the others keep 256, their IR link ticks faster than 1024. */
+        const uint32_t since = (uint32_t)(e->cycles - e->last_tick);
+        uint32_t n = !e->l27.on ? 256 : since < 1024 ? 1024 - since : 16;
+        if (n > hle_stall) n = (uint32_t)hle_stall;
         e->cycles += n; hle_stall -= n;
         e->hle_stalled = 1;
         return;
