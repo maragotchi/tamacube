@@ -104,6 +104,19 @@ static bool cardHeldByRom() {
 constexpr bool CARD_LABEL_RENAME = true;
 
 static bool cardAnswers();
+static bool cardBeginSlower();
+// The speed the card is talked to at: CARD_CLOCK_HZ, or the first slower one it started at (cardBeginSlower).
+static uint32_t cardHz = CARD_CLOCK_HZ;
+static char cardCheckLine[64] = "", cardCheckMore[48] = "";  // (the second line: cardCheckMoreText)
+static int strictFail = -1, tolerantFail = -1;  // where the card library's start gave up (sdStartFail), plain and tolerant; -1 not tried  // what the step-by-step look found on a card that would not start (cardProbe), for the screen and the web app
+
+const char *cardCheckText() {
+  return cardCheckLine;
+}
+
+const char *cardCheckMoreText() {
+  return cardCheckMore;
+}
 
 // (While the game's card is known to be gone, a quick look first: whoever else wants the card, a menu's picture or a border, would
 // stop for up to a second at an empty slot.)
@@ -130,14 +143,14 @@ bool cardMount() {
   if (cardDown && !cardAnswers())
     return cardNotMounted(false);
   cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-  if (!SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ))
+  if (!SD.begin(SD_CS, cardSpi, cardHz) && !cardBeginSlower())
     return cardNotMounted(true);
   static bool labelLooked = false;
   if (!labelLooked) {
     labelLooked = true;
     if (cardLabelCheck(CARD_LABEL_RENAME)) {  // renamed: mounted again, so nothing keeps the old sectors
       SD.end();
-      if (!SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ))
+      if (!SD.begin(SD_CS, cardSpi, cardHz))
         return cardNotMounted(true);
     }
   }
@@ -152,15 +165,26 @@ static uint8_t rawDrive = 0xFF;
 bool cardRawStart() {
   if (rawDrive != 0xFF)
     return true;
-  cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-  const uint8_t drive = sdcard_init(SD_CS, &cardSpi, CARD_CLOCK_HZ);
-  if (drive == 0xFF) {
+  uint8_t drive = 0xFF;
+  static const uint32_t SPEEDS[] = {0, 10000000, 4000000, 1000000};  // (0: the speed in use) slower ones for a card that will not start
+  for (uint32_t hz : SPEEDS) {
+    if (hz >= cardHz)
+      continue;
+    const uint32_t speed = hz ? hz : cardHz;
+    cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+    drive = sdcard_init(SD_CS, &cardSpi, speed);
+    if (drive != 0xFF && !(disk_initialize(drive) & STA_NOINIT) && sdcard_num_sectors(drive)) {
+      if (speed != cardHz)
+        Serial.printf("[card] started at %u MHz, not at %u\n", (unsigned)(speed / 1000000), (unsigned)(cardHz / 1000000));
+      cardHz = speed;
+      break;
+    }
+    if (drive != 0xFF)
+      sdcard_uninit(drive);
+    drive = 0xFF;
     cardSpi.end();
-    return false;
   }
-  if ((disk_initialize(drive) & STA_NOINIT) || !sdcard_num_sectors(drive)) {
-    sdcard_uninit(drive);
-    cardSpi.end();
+  if (drive == 0xFF) {
     Serial.println("[card] the card could not be started without its files either");
     return false;
   }
@@ -250,6 +274,177 @@ static bool cardAnswers() {
   cardSpi.endTransaction();
   cardSpi.end();
   return answer == 0x01;
+}
+
+// One command of the step-by-step look (cardProbe), with its real checksum: the card's answer byte, and `more` bytes that follow it.
+static uint8_t probeCommand(uint8_t command, uint32_t argument, uint8_t *more = nullptr, int moreCount = 0, bool keepSelected = false) {
+  uint8_t frame[6] = {(uint8_t)(0x40 | command), (uint8_t)(argument >> 24), (uint8_t)(argument >> 16), (uint8_t)(argument >> 8), (uint8_t)argument, 0};
+  uint8_t crc = 0;
+  for (int i = 0; i < 5; i++) {
+    uint8_t d = frame[i];
+    for (int bit = 0; bit < 8; bit++, d <<= 1) {
+      crc <<= 1;
+      if ((d ^ crc) & 0x80)
+        crc ^= 0x09;
+    }
+  }
+  frame[5] = (uint8_t)((crc << 1) | 1);
+  digitalWrite(SD_CS, LOW);
+  for (int i = 0; i < 3000 && cardSpi.transfer(0xFF) != 0xFF; i++) {}  // until the card is not busy (at most about 60 ms)
+  cardSpi.writeBytes(frame, sizeof frame);
+  uint8_t answer = 0xFF;
+  for (int i = 0; i < 10 && (answer & 0x80); i++)
+    answer = cardSpi.transfer(0xFF);
+  for (int i = 0; i < moreCount; i++)
+    more[i] = cardSpi.transfer(0xFF);
+  if (!keepSelected) {
+    digitalWrite(SD_CS, HIGH);
+    cardSpi.transfer(0xFF);
+  }
+  return answer;
+}
+
+// The data block a read command is followed by (the card still selected).
+static bool probeData(uint8_t *out, int count) {
+  uint8_t token = 0xFF;
+  for (int i = 0; i < 20000 && token == 0xFF; i++)
+    token = cardSpi.transfer(0xFF);
+  const bool ok = token == 0xFE;
+  if (ok) {
+    for (int i = 0; i < count; i++)
+      out[i] = cardSpi.transfer(0xFF);
+    cardSpi.transfer(0xFF);
+    cardSpi.transfer(0xFF);
+  }
+  digitalWrite(SD_CS, HIGH);
+  cardSpi.transfer(0xFF);
+  return ok;
+}
+
+static bool probeRead(uint8_t command, uint8_t *out, int count) {
+  if (probeCommand(command, 0, nullptr, 0, true) == 0x00)
+    return probeData(out, count);
+  digitalWrite(SD_CS, HIGH);
+  cardSpi.transfer(0xFF);
+  return false;
+}
+
+// A card that answers but would not start at any speed: its start-up by hand, slowly (400 kHz), one step at a time, to say which step
+// fails (testers' cards that TamaNest reads over the native SD bus, 12 December). Unlike the card library it goes on whatever a step
+// answers. cardCheckLine, after "2" (this second version): the answers to reset, to "checksums on", to the voltage question (/ its echo),
+// to the first capacity question (/ its voltage byte), to the start command (/ how long it took, ms), to the second capacity question
+// (/ its first byte), then y or n: the card's own data read, sector 0 read slowly, sector 0 read at 20 MHz.
+static void cardProbe() {
+  cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
+  cardSpi.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+  for (int i = 0; i < 20; i++)
+    cardSpi.transfer(0xFF);
+  uint8_t reset = 0xFF;
+  for (int attempt = 0; attempt < 3 && reset != 0x01; attempt++) {
+    reset = probeCommand(0, 0);
+    delay(20);
+  }
+  const uint8_t checksums = probeCommand(59, 1);
+  uint8_t echo[4] = {0, 0, 0, 0};
+  const uint8_t voltage = probeCommand(8, 0x1AA, echo, 4);
+  uint8_t ocr[4] = {0, 0, 0, 0};
+  const uint8_t first = probeCommand(58, 0, ocr, 4);
+  const uint8_t volts = ocr[1];
+  uint8_t start = 0xFF;
+  const uint32_t from = millis();
+  do {
+    probeCommand(55, 0);
+    start = probeCommand(41, voltage <= 0x01 && echo[3] == 0xAA ? 0x40000000u : 0);
+    if (start == 0x01)
+      delay(10);
+  } while (start == 0x01 && millis() - from < 3000);
+  const uint32_t took = millis() - from;
+  const uint8_t second = probeCommand(58, 0, ocr, 4);
+  const bool blocks = (ocr[0] & 0x40) != 0;  // a high-capacity card: sectors are addressed by number, not by byte
+  uint8_t own[16];
+  const bool ownRead = probeRead(9, own, 16);
+  uint8_t *const sector = pageScratch, *const boot = pageScratch + 512, *const again = pageScratch + 1024;
+  const bool slowRead = probeRead(17, sector, 512);
+  // The file system, as the mount would find it: sector 0's end mark and first partition, and that partition's first sector.
+  auto kind = [](const uint8_t *s) -> char {
+    return !memcmp(s + 0x52, "FAT32", 5) ? 'F' : !memcmp(s + 0x36, "FAT1", 4) ? '6' : !memcmp(s + 3, "EXFAT", 5) ? 'X' : !memcmp(s + 3, "NTFS", 4) ? 'N' : 0;
+  };
+  char files = '-';  // F FAT32, 6 FAT12/16, X exFAT, N NTFS, G a GPT table, ? unknown, - not read; lower case: sector 0 is the file system itself
+  if (slowRead) {
+    const uint32_t first = sector[0x1C6] | sector[0x1C7] << 8 | sector[0x1C8] << 16 | (uint32_t)sector[0x1C9] << 24;
+    if (kind(sector))
+      files = (char)(kind(sector) | 0x20);
+    else if (sector[0x1C2] == 0xEE)
+      files = 'G';
+    else if (first && probeCommand(17, blocks ? first : first * 512u, nullptr, 0, true) == 0x00 && probeData(boot, 512))
+      files = kind(boot) ? kind(boot) : '?';
+    else {
+      digitalWrite(SD_CS, HIGH);
+      cardSpi.transfer(0xFF);
+    }
+  }
+  cardSpi.endTransaction();
+  cardSpi.beginTransaction(SPISettings(CARD_CLOCK_HZ, MSBFIRST, SPI_MODE0));
+  const bool fastRead = probeRead(17, again, 512) && (!slowRead || !memcmp(again, sector, 512));
+  cardSpi.endTransaction();
+  cardSpi.end();
+  snprintf(cardCheckLine, sizeof cardCheckLine, "2 %02X %02X %02X/%02X %02X/%02X %02X/%u %02X/%02X %c%c%c", reset, checksums, voltage, echo[3], first, volts,
+           start, (unsigned)took, second, ocr[0], ownRead ? 'y' : 'n', slowRead ? 'y' : 'n', fastRead ? 'y' : 'n');
+  char size[12] = "?";
+  if (ownRead && (own[0] >> 6) == 1)
+    snprintf(size, sizeof size, "%uG", (unsigned)(((((uint32_t)own[7] & 0x3F) << 16 | own[8] << 8 | own[9]) + 1) * 512u / 1000000u));
+  else if (ownRead)
+    snprintf(size, sizeof size, "v%u", (unsigned)(own[0] >> 6) + 1);
+  // (the card library's exits, plain then tolerant: 0 the start went through and the mount failed; -1 not tried)
+  if (slowRead)
+    snprintf(cardCheckMore, sizeof cardCheckMore, "S%d T%d %s %02X%02X %02X %c", strictFail, tolerantFail, size, sector[510], sector[511], sector[0x1C2], files);
+  else
+    snprintf(cardCheckMore, sizeof cardCheckMore, "S%d T%d %s", strictFail, tolerantFail, size);
+  Serial.printf("[card] check: %s | %s\n", cardCheckLine, cardCheckMore);
+}
+
+// The card did not start at the speed in use. Does a card answer at all? Then, once per card (each try can take seconds): slower
+// speeds, the card library's tolerant start (firmware/libraries/SD), and if nothing starts it the step-by-step look. True: mounted,
+// at the speed kept in cardHz and with the start kept in sdStartTolerant from now on.
+static bool cardBeginSlower() {
+  static bool tried = false;
+  const int failedAt = sdStartFail;
+  SD.end();
+  cardSpi.end();
+  if (!cardAnswers()) {
+    tried = false;  // an empty slot: the next card gets its tries
+    cardCheckLine[0] = cardCheckMore[0] = 0;
+    return false;
+  }
+  if (tried)
+    return false;
+  tried = true;
+  strictFail = failedAt;
+  tolerantFail = -1;
+  static const uint32_t SPEEDS[] = {10000000, 4000000, 1000000, 20000000, 4000000};  // the last two: with the tolerant start
+  for (int i = 0; i < 5; i++) {
+    const uint32_t hz = SPEEDS[i];
+    const bool tolerant = i >= 3;
+    if ((!tolerant && hz >= cardHz) || (tolerant && sdStartTolerant))
+      continue;
+    sdStartTolerant = tolerant;
+    cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+    if (SD.begin(SD_CS, cardSpi, hz)) {
+      Serial.printf("[card] started at %u MHz%s, not as usual\n", (unsigned)(hz / 1000000), tolerant ? " with the tolerant start" : "");
+      cardHz = hz;
+      cardCheckLine[0] = cardCheckMore[0] = 0;
+      return true;
+    }
+    if (tolerant)
+      tolerantFail = sdStartFail;
+    SD.end();
+    cardSpi.end();
+  }
+  sdStartTolerant = false;
+  cardProbe();
+  return false;
 }
 
 // Starts the card again and opens the running game's file on it. False (and nothing mounted) when the card cannot be started, or
@@ -1285,8 +1480,11 @@ void cardListAll() {
   if (!alreadyMounted && !cardMount()) {
     // A card that answers but cannot be read: said on a line of its own first, which the web app shows as "can't be read". The line
     // every web app knows follows, so one from before 9 December still ends its wait (it says "no card", as it always did).
-    if (cardFound() == CARD_FOUND_UNREADABLE)
+    if (cardFound() == CARD_FOUND_UNREADABLE) {
+      if (cardCheckLine[0])
+        Serial.printf("[ls] card check: %s | %s\n", cardCheckLine, cardCheckMore);  // (a web app that does not know the line skips it)
       Serial.println("[ls] card unreadable");
+    }
     Serial.println("[ls] no card");
     return;
   }

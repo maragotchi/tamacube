@@ -39,6 +39,9 @@ void cardUnmount();
 // "Load files via USB" still shows such a card to a computer, to be formatted there (the owner, 9 December).
 enum CardFound : uint8_t { CARD_FOUND_NONE, CARD_FOUND_READABLE, CARD_FOUND_UNREADABLE };
 CardFound cardFound();
+// What the step-by-step look found on a card that would not start at any speed ("" when there is nothing to say): romcard.cpp cardProbe.
+const char *cardCheckText();
+const char *cardCheckMoreText();  // its second line
 // The card without its file system, for the USB drive. cardRawStart: false when no card can be started that way. Then its size in
 // 512-byte sectors and one sector read or written. It stays started: the drive's way out is a restart.
 bool cardRawStart();

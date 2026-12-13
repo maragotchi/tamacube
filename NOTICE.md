@@ -17,6 +17,7 @@ contains TamaLIB, which is licensed GPL-2.0-or-later and is used here under vers
 | esptool-js 0.7.0 | `webapp/vendor/esptool-js.js` | Espressif, Apache-2.0 (`webapp/vendor/LICENSE-esptool-js.txt`): the web app installs the firmware with it |
 | web-serial-polyfill 1.0.15 | `webapp/vendor/web-serial-polyfill.js` | Google, Apache-2.0 (`webapp/vendor/LICENSE-web-serial-polyfill.txt`): on Android the web app reaches the device through it (Web Serial over WebUSB); changed so that empty USB packets are skipped |
 | ES8311 audio codec driver | `firmware/libraries/TamaBoard/src/es8311/` | Espressif, Apache-2.0 |
+| SD card library (from the Arduino-ESP32 core 3.3.12) | `firmware/libraries/SD/` | Espressif, Apache-2.0 (`firmware/libraries/SD/LICENSE`; the checksum code by Neil Thiessen, Apache-2.0); changed so that it records where a card's start failed and can start cards that answer "ready" where "idle" is expected |
 | SensorLib (CST9220 touch driver, trimmed copy) | `firmware/libraries/SensorLib/` | Lewis He, MIT |
 | GFX Library for Arduino 1.6.6 | installed by `tools/build.py --setup` | Moon On Our Nation, BSD |
 | Arduino-ESP32 core 3.3.12 | installed by `tools/build.py --setup` | Espressif, LGPL-2.1 |

@@ -1457,7 +1457,13 @@ static void drawNoGame(uint16_t *canvas, bool cardReadable) {
   // A card that cannot be read: B goes straight to "Load files via USB", the way to format it without a card reader (the owner,
   // 9 December); the menu is behind a held C, as "back" is on every menu screen.
   if (!cardReadable && cardFound() == CARD_FOUND_UNREADABLE) {
-    menuLookHelp("Press B to open Load files via USB.");
+    if (cardCheckText()[0]) {  // the card test build: which step of the card's start failed, for the tester to send
+      static char check[80];
+      snprintf(check, sizeof check, "Check: %s", cardCheckText());
+      menuLookHelp(check, cardCheckMoreText());  // (both help lines: B still opens Load files via USB, as its key hint says)
+    } else {
+      menuLookHelp("Press B to open Load files via USB.");
+    }
     uiTextCentered(UI_FONT_SMALL, MENU_KEY_B_X, MENU_HINT_Y, "open", MENU_QUIET);
     uiTextCentered(UI_FONT_SMALL, MENU_KEY_C_X, MENU_HINT_Y, "hold: menu", MENU_QUIET);
   } else {
