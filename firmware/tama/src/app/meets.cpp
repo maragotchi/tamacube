@@ -460,6 +460,9 @@ static void runDueTicks(uint64_t *nextTickUs) {
     // The keys go through a small buffer (meets/meets_keys.h): a press lasts at least 45 ticks from when it started (a longer one ends
     // when the key is let go), and one made while the firmware is still redrawing for the press before is given when that is over,
     // instead of being thrown away by the firmware.
+    // A download that runs its own screen (a destination's own code, from the save area) gets the keys as they are: no wait dropped,
+    // no press held back. The Magic Hut's item screen took no press at all otherwise.
+    meets_keys_download(&keyBuffer, core->dl_code, (uint32_t)core->tick_n);
     const uint8_t pressed = meets_keys_tick(&keyBuffer, buttonsForGame(), budget < 200, endedAtGate, (uint32_t)core->tick_n);
     // The sound stays close to the keys while they keep coming, and a tune that plays by itself keeps its rests (meets/meets_sound.h).
     static uint8_t pressedBefore = 0;
@@ -472,6 +475,9 @@ static void runDueTicks(uint64_t *nextTickUs) {
       core->debt = 0;
       budget = meets_budget(core);
     }
+    // A press given to a download's own loop while it stands still paying for a picture: it stays there until the press is counted.
+    else if (keyBuffer.hold_wait && budget < 200 && !core->debt)
+      core->debt = 1;
     core->keys = (uint8_t)(pressed << 5) | core->time_keys;  // (time_keys: the time-setting screen's virtual B presses, meets_time_prefill)
     uint64_t executed = 0;
     endedAtGate = false;
@@ -563,6 +569,14 @@ static void printStats(uint32_t ms) {
     Serial.printf(", keys held back %u (late %u)", (unsigned)(keyBuffer.held_back - heldBackSeen), (unsigned)keyBuffer.late);
   heldBackSeen = keyBuffer.held_back;
   static uint32_t stillSeen = 0;      // presses in a row that did not wait out the toy's drawing time (a still screen: menus, lists)
+  static uint32_t directSeen = 0;     // presses given straight to a download that runs its own screen (a destination's own code)
+  if (keyBuffer.passed_direct != directSeen)
+    Serial.printf(", presses straight to a download %u", (unsigned)(keyBuffer.passed_direct - directSeen));
+  directSeen = keyBuffer.passed_direct;
+  static uint32_t directSkipSeen = 0; // ... of them to a loop of long redraws: its drawing was not waited out
+  if (keyBuffer.direct_skips != directSkipSeen)
+    Serial.printf(" (%u without the drawing wait)", (unsigned)(keyBuffer.direct_skips - directSkipSeen));
+  directSkipSeen = keyBuffer.direct_skips;
   if (keyBuffer.fresh_still != stillSeen)
     Serial.printf(", quick presses at once %u", (unsigned)(keyBuffer.fresh_still - stillSeen));
   stillSeen = keyBuffer.fresh_still;

@@ -113,7 +113,7 @@ MEETS_IRAM static void spi_erase_do(MeetsCore *c)
         const uint32_t gi = (o >> MEETS_GRAN_SHIFT) & (MEETS_NGRAN - 1);
         if (c->rom_sub[gi]) {                                        /* held page by page: an erased page gives its memory back */
             uint8_t **const s = c->rom_sub[gi]; const uint32_t pg = (o >> 12) & 15;
-            if (s[pg]) { MEETS_FREE(s[pg]); s[pg] = NULL; c->rom_pages_held--; c->rom_dirty[gi] |= (uint16_t)(1u << pg); }
+            if (s[pg]) { MEETS_FREE(s[pg]); s[pg] = NULL; c->rom_pages_held--; c->rom_dirty[gi] |= (uint16_t)(1u << pg); c->inval = 1; c->win_len = 0; }   /* (it may be the page code is being fetched from) */
             continue;
         }
         if (rom_blank(c, o)) continue;          /* never written since it was erased: already all 0xFF. The On erases its whole blank save area at every start; giving each of those 41 granules memory ran PSRAM out, and the failed erases kept its flash driver retrying */
@@ -1282,6 +1282,8 @@ static inline uint32_t ipt_now(const MeetsCore *c) { return c->clock_model && c-
  * place, always with the last pass left to it. Passes are only skipped from the state every pass leaves behind (checked each time), so the
  * registers, flags and memory afterwards are the ones the interpreter would have reached; at the toy's own speed (22,000 a tick) a run
  * with and without this is the same tick for tick. `room`: what is left of the tick. Returns what to count, 0 = nothing done. */
+#define MEETS_DL_FLASH_X 16u
+#define MEETS_DL_FLASH_TICKS 1500u
 enum { LOOP_LCD, LOOP_FILL, LOOP_DELAY, LOOP_WAIT, LOOP_SAVE_FF, LOOP_SAVE_COPY, LOOP_SAVE_HW, LOOP_CMP, LOOP_BLANK, LOOP_SETTLE, LOOP_DELAY2 };
 static inline int plain_memory(uint32_t a) { return !((a >> 28) == 0xC || (a >> 28) == 0xD || a >= 0xFF000000u); }   /* not a register: reading it does nothing */
 MEETS_COLD static uint32_t native_loop(MeetsCore *c, uint32_t pc, uint32_t room)
@@ -1330,6 +1332,10 @@ MEETS_COLD static uint32_t native_loop(MeetsCore *c, uint32_t pc, uint32_t room)
             || c->r[12] != 0xFFA90000u || nzcv != 2 || c->r[5] >= c->r[9] || (c->r[4] & 1) || c->flash_mode || !flash_hle_ready(c)) return 0;
         if (!plain_memory(c->r[7] + c->r[4]) || c->r[13] - MEETS_SRAM_BASE >= MEETS_SRAM_SIZE - 16u || c->r[13] - MEETS_SRAM_BASE < 16u) return 0;
         kind = LOOP_SAVE_HW; left = c->r[9] - c->r[5]; per = 1133;
+        /* Called for by a download (its code ran within MEETS_DL_FLASH_TICKS, or this loop last ran so within them): at 1 / MEETS_DL_FLASH_X of the chip's
+         * time. The Moon Terrace (a fan-made destination) has the firmware build its egg's pictures in the flash this way, 580,000
+         * halfwords: a minute with interrupts off on the toy, its sound dragging ("the egg hatching took a while", 2026-12-10). */
+        if (c->dl_gate && (uint32_t)c->tick_n + 1u - c->dl_gate <= MEETS_DL_FLASH_TICKS && !c->dl_flash_off) { per = (1133u + MEETS_DL_FLASH_X - 1) / MEETS_DL_FLASH_X; c->dl_gate = (uint32_t)c->tick_n + 1u; }
     } else if ((pc == f->lp_cmp[0] || pc == f->lp_cmp[1]) && pc && !thumb) {  /* cmp r3,r0; beq out; ldrsb lr,[r3],#1; ldrsb ip,[r1,#1]!; cmp lr,ip; beq head */
         if (nzcv != 6 || c->r[14] != c->r[12] || c->r[3] >= c->r[0] || c->r[0] - c->r[3] > 0x100000u || !plain_memory(c->r[3]) || !plain_memory(c->r[0])
             || !plain_memory(c->r[1]) || !plain_memory(c->r[1] + (c->r[0] - c->r[3]) + 1)) return 0;
@@ -1401,7 +1407,105 @@ MEETS_COLD static uint32_t native_loop(MeetsCore *c, uint32_t pc, uint32_t room)
     default: break;                                                             /* LOOP_CMP, LOOP_BLANK: done above */
     }
     c->loop_passes[kind] += k;
+    if (kind == LOOP_SAVE_HW && per != 1133) c->dl_flash += k;
     return NAT_SHARE((uint64_t)k * per);
+}
+
+/* ---- a download's pattern search, done natively (the Moon Terrace, a fan-made destination for the On, 2026-12-10) ----
+ * Its LOADING screen looks for 29 byte patterns (the first bytes of firmware functions it wants to call) at every address of 1 MB of
+ * the game's program (0x20100000 to 0x20200000), and before each pattern at each address it asks the firmware whether its timer has
+ * run out (then it draws the next frame of the screen): about 760 million instructions, 49 seconds on the toy and over half an hour
+ * interpreted at the device's pace ("moon terrace also is experiencing the slowness"). The loop, as compiled (CODE below, from
+ * `mov r7,r6` to the `bne` back to it), with r4 = patterns found, r5 = the address, r6 = the 29 results, r7 / r8 = this pattern's
+ * result and its (bytes, length) pair, r9 = the firmware's timer question, sl = the results' end:
+ *   head: r7 = r6; r8 = table; sl = r6 + 0x74
+ *   next: if (r9()) draw();
+ *         if (*r7++ == 0) { compare the pattern with the bytes at r5; all the same: store r5, r4++, (29 found: out), go to step }
+ *         r8 += 8; if (r7 != sl) goto next
+ *   step: if (++r5 != end) goto head
+ * The program counter is where the timer question returns to, with "no" for an answer. The timer's flag is set by the tick interrupt
+ * only, so it stays "no" for the rest of this tick, and until then a pass changes nothing but the registers. Passes are done here,
+ * each counted as the instructions the toy runs for it (a whole address at once where that can be told from its first byte), and
+ * the interpreter carries on from the place a pass starts at (after the `cmp r0,#0; beq`) with the registers and flags it would have
+ * there. A pass that finds its pattern, and the last address, are left to the interpreter.
+ * How many fit a tick: the toy's instructions for a tick, less what has run in this one (the plain loops' NAT_SHARE would give this
+ * search only what the 1 ms interrupt's handler leaves of the device's tick: 70 s for the toy's 49), times MEETS_DL_SEARCH_X: nothing
+ * in the game waits for this search but the player ("is it possible to make the search...faster?"), so it runs ahead of the toy.
+ * With dl_search_x = 1 it keeps the toy's pace, and at the toy's own speed a run is then the same tick for tick with and without.
+ * `room`: what is left of the tick. Returns what to count, 0 = nothing done. */
+#define MEETS_DL_SEARCH_X 64u
+MEETS_COLD static __attribute__((noinline)) uint32_t native_dl_search(MeetsCore *c, uint32_t pc, uint32_t room)   /* (noinline: meets_run stays as it was) */
+{
+    static const uint32_t CODE[39] = {
+        0xE1A07006u, 0xE59F80C4u, 0xE286A074u, 0xE1A0E00Fu, 0xE12FFF19u, 0xE3500000u, 0x0A000004u, 0xE28D3008u, 0xE28D2005u, 0xE28D1007u,
+        0xE28D0006u, 0xEBFFFF02u, 0xE1A01007u, 0xE5913000u, 0xE3530000u, 0xE2877004u, 0x1A00000Eu, 0xE1A00005u, 0xE5983000u, 0xE5982004u,
+        0xE0832002u, 0xE1530002u, 0x1A000004u, 0xE2844001u, 0xE354001Du, 0xE5815000u, 0x1A000007u, 0xEA00000Au, 0xE4D0E001u, 0xE4D3C001u,
+        0xE15E000Cu, 0x0AFFFFF4u, 0xE157000Au, 0xE2888008u, 0x1AFFFFDFu, 0xE59F3040u, 0xE2855001u, 0xE1550003u, 0x1AFFFFD8u };
+    static const uint16_t ASK[5] = { 0x4B02u, 0x7818u, 0x0680u, 0x0FC0u, 0x4770u };   /* ldr r3,=flags; ldrb r0,[r3]; lsls r0,#26; lsrs r0,#31; bx lr */
+    for (unsigned k = 0; k < 39; k++) if (RD32(pc - 0x14u + 4u * k) != CODE[k]) return 0;
+    const uint32_t ask = c->r[9] & ~1u;
+    if (!(c->r[9] & 1) || (ask >> 24) != 0x20) return 0;
+    for (unsigned k = 0; k < 5; k++) if (RD16(ask + 2u * k) != ASK[k]) return 0;
+    const uint32_t flags = RD32(((ask + 4u) & ~3u) + 8u), table = RD32(pc + 0xBCu), end = RD32(pc + 0xC0u), out = c->r[6];
+    if (flags - MEETS_SRAM_BASE >= MEETS_SRAM_SIZE || (RD8(flags) & 0x20u)) return 0;
+    if ((out & 3) || out - MEETS_SRAM_BASE >= MEETS_SRAM_SIZE - 0x74u || c->r[10] != out + 0x74u) return 0;
+    uint32_t i = (c->r[7] - out) / 4u, at = c->r[5];
+    if (c->r[7] != out + 4u * i || i > 28 || c->r[8] != table + 8u * i || c->r[4] > 28 || (table >> 24) != 0x20) return 0;
+    if ((at >> 24) != 0x20 || (end >> 24) != 0x20 || at >= end || (end & 0xFFFFFFu) > MEETS_ROM_SIZE - 0x100u) return 0;
+    const int shared = c->ipt && c->run_cap && c->run_cap < ipt_now(c) && room <= c->run_cap;
+    const uint64_t fit = (shared ? (uint64_t)ipt_now(c) - (c->run_cap - room) : room) * (c->dl_search_x ? c->dl_search_x : MEETS_DL_SEARCH_X);   /* the toy's instructions that still fit, times the speed */
+    if (fit < 64u) return 0;
+    /* the patterns still looked for, by their first byte; and what an address costs at which none of them gets past that byte */
+    uint32_t pat[29], len[29], first[256], open = 0, last = 0, plain = 7;      /* 7: the step to the next address */
+    memset(first, 0, sizeof first);
+    for (unsigned k = 0; k < 29; k++) {
+        if (RD32(out + 4u * k)) { plain += 17; continue; }                     /* found already: 5 + 3 + 9 (below) */
+        pat[k] = RD32(table + 8u * k); len[k] = RD32(table + 8u * k + 4u);
+        if (len[k] - 1u >= 64u || (pat[k] >> 24) != 0x20) return 0;
+        first[(uint8_t)RD8(pat[k])] |= 1u << k; open |= 1u << k; last = k; plain += 27;   /* 5 + 4 + 6 + 3 + 9 */
+    }
+    if (!open) return 0;
+#define DL_BYTE(a) rom_rd8(c, (a) & (MEETS_ROM_SIZE - 1u))                      /* a byte of the program being searched */
+    uint64_t cost = 2;                                                         /* cmp r0,#0; beq */
+    uint32_t passes = 0, r1 = c->r[1], r2 = c->r[2], ip = c->r[12];
+    for (;;) {
+        if (i == 0 && at + 1u != end) {                                        /* a whole address at once: its 29 passes */
+            uint32_t per = plain, same_last = 0; int found = 0;
+            for (uint32_t m = first[DL_BYTE(at)]; m; m &= m - 1u) {            /* the patterns that start with this byte */
+                const unsigned k = (unsigned)__builtin_ctz(m); uint32_t same = 1;
+                while (same < len[k] && DL_BYTE(at + same) == (uint8_t)RD8(pat[k] + same)) same++;
+                if (same == len[k]) { found = 1; break; }
+                per += 6u * same; if (k == last) same_last = same;
+            }
+            if (!found && cost + per <= fit) {
+                cost += per; passes += 29; at++;
+                r1 = out + 4u * 28u; r2 = pat[last] + len[last]; ip = (uint8_t)RD8(pat[last] + same_last);
+                continue;
+            }
+        }
+        uint32_t per = 5, n_r2 = r2, n_ip = ip;                                /* one pass: mov r1,r7; ldr r3,[r1]; cmp r3,#0; add r7,#4; bne */
+        if (open >> i & 1u) {                                                  /* not found yet: mov r0,r5; ldr; ldr; add; then 6 a byte */
+            uint32_t same = 0;
+            while (same < len[i] && DL_BYTE(at + same) == (uint8_t)RD8(pat[i] + same)) same++;
+            if (same == len[i]) break;                                         /* found: the interpreter's */
+            n_r2 = pat[i] + len[i]; n_ip = (uint8_t)RD8(pat[i] + same); per += 4u + 6u * (same + 1u);
+        }
+        per += 3;                                                              /* cmp r7,sl; add r8,#8; bne */
+        if (i == 28) { if (at + 1u == end) break; per += 7; }                  /* ldr r3,=end; add r5,#1; cmp; bne; mov r7,r6; ldr r8,=table; add sl,r6,#0x74 */
+        per += 9;                                                              /* mov lr,pc; bx r9; the question's five; cmp r0,#0; beq */
+        if (cost + per > fit) break;
+        cost += per; passes++; r1 = out + 4u * i; r2 = n_r2; ip = n_ip;
+        if (i == 28) { at++; i = 0; } else i++;
+    }
+#undef DL_BYTE
+    if (!passes) return 0;
+    c->r[0] = 0; c->r[1] = r1; c->r[2] = r2; c->r[3] = flags; c->r[12] = ip; c->r[14] = pc;
+    c->r[5] = at; c->r[7] = out + 4u * i; c->r[8] = table + 8u * i;
+    c->cpsr = (c->cpsr & 0x0FFFFFFFu) | 0x60000000u;                           /* cmp r0,#0 with r0 = 0: Z and C */
+    c->r[15] = pc + 0x1Cu;
+    c->dl_search += passes;
+    const uint64_t count = (cost * room + fit - 1u) / fit;                     /* using all that fits uses all that is left of the tick */
+    return count ? (uint32_t)count : 1u;
 }
 
 /* Speed test (serial M in app/meets.cpp): the step functions alone, n times on one instruction, to tell their cost from the run loop's. */
@@ -1463,7 +1567,18 @@ MEETS_IRAM uint64_t meets_run(MeetsCore *c, uint32_t count)
                 if (__builtin_expect(!c->fw_found.sram_scanned, 0)) { meets_fw_scan_sram(c); set_hooks(c); }   /* the first jump into SRAM: the start-up code has copied the firmware's routines there */
                 flo = MEETS_SRAM_BASE; flen = MEETS_SRAM_SIZE - 4; fp = c->sram;
             }
-            else if ((pc >> 24) == 0x20 && (pc & 0xFFFFFFu) < MEETS_ROM_SIZE) { const uint8_t *g = c->rom[(pc >> MEETS_GRAN_SHIFT) & (MEETS_NGRAN - 1)]; if (g) { flo = pc & ~(MEETS_GRAN_SIZE - 1); flen = MEETS_GRAN_SIZE - 4; fp = g; } }
+            else if ((pc >> 24) == 0x20 && (pc & 0xFFFFFFu) < MEETS_ROM_SIZE) {
+                const uint32_t gi = (pc >> MEETS_GRAN_SHIFT) & (MEETS_NGRAN - 1); const uint8_t *g = c->rom[gi];
+                if (g) { flo = pc & ~(MEETS_GRAN_SIZE - 1); flen = MEETS_GRAN_SIZE - 4; fp = g; }
+                else if (c->rom_sub[gi] && (g = c->rom_sub[gi][(pc >> 12) & 15]) != NULL) { flo = pc & ~0xFFFu; flen = 0x1000u - 4; fp = g; }   /* held page by page (meets_core.h): the page is the window (a destination's own code: one instruction at a time, the Magic Hut and the Moon Terrace ran 3 to 6 times slower than other code) */
+                if (gi >= MEETS_DL_GRAN) {
+                    c->dl_code++; c->dl_gate = (uint32_t)c->tick_n + 1u;
+                    if (pc - flo < flen && !(pc & 3) && !(c->cpsr & F_T) && !c->r[0] && !c->dl_search_off && *(const uint32_t *)(fp + (pc - flo)) == 0xE3500000u) {
+                        const uint32_t cost = native_dl_search(c, pc, count - n);    /* a download's pattern search, done natively */
+                        if (cost) { c->charged += cost; n += cost; continue; }
+                    }
+                }
+            }
             off = pc - flo;
             if (off >= flen) {                                                  /* low RAM, an erased flash granule, a granule edge: the slow way */
                 if (c->cpsr & F_T) thumb_step(c, pc, RD16(pc)); else arm_step(c, pc, RD32(pc));

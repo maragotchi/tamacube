@@ -57,6 +57,27 @@
  * the firmware's own within MEETS_KEY_STILL_TICKS, as above): not at key-down and not while a press is being taken. Menus, the room and
  * CONTRAST are as before. A game that waits longer than that between its frames (the Meets' luggage catch: a step every 0.54 s) still
  * counts as still, and still runs ahead while keys are pressed.
+ * And a download that runs its own screen gets the keys as they are. The Magic Hut (a fan-made destination for the On: "none of the buttons
+ * work", 2026-12-10) runs a loop of its own from the save area, where the game puts the destination it visits: look at the key flags,
+ * draw, wait 50 ticks; and the firmware's draw call it ends on clears the key flags. A press counted while the loop waits is found by its
+ * next look. Here the wait dropped at key-down sent the loop round at once, and the press, counted 40 ticks after it went down, was
+ * cleared by that pass's own draw call before the loop looked again: at the device's pace in such code (1000 instructions a tick) every
+ * one of a row of presses. And the screen never rests at a gate for MEETS_KEY_QUIET_TICKS, so a press that did get through held the next
+ * ones back for two seconds and then dropped them (5 of 14 on the PC at an easy pace). So while code from the save area has run within
+ * MEETS_KEY_DIRECT_TICKS (MeetsCore.dl_code, meets_keys_download), no wait is dropped and no press is held back. A tap is still made
+ * long enough to count, and the firmware's own screens are as before.
+ * But such a screen does not answer a press a second late either. The Moon Terrace (same author) draws its whole screen on every pass:
+ * 1.1 s of the toy's drawing time waited out each time, and its loop acts on a press in one pass and shows the picture in the next, so
+ * a press showed 1.2 to 2.2 s after it was made and a row of them mostly did nothing ("the presses are delayed"; on the PC 5 of 14
+ * presses 0.3 s apart). So on a download's own screen whose loop spends its time on such redraws (the last two that were paid for in
+ * full each took MEETS_KEY_LOOP_TICKS or more), a press is given while the loop stands still paying for a picture, and the loop is kept
+ * standing (hold_wait: the host keeps MeetsCore.debt from running out) until the firmware has counted the press, at 40: the loop's
+ * next look finds it, and it can not fall between that look and the draw call that clears the flags (with the pass's own code at 1000
+ * instructions a tick that gap is 50 ticks wide, and A pressed every 0.8 s in the hut lost every second press to it). From
+ * MEETS_KEY_DIRECT_SKIP_TICKS on the drawing is not waited out, until the second redraw after that has begun (the picture is there),
+ * MEETS_KEY_DIRECT_FREE_TICKS at most; the next press is given after that. A press made while the loop runs waits for its next redraw,
+ * MEETS_KEY_DIRECT_GIVE_TICKS at most. A game that draws short frames keeps its pace: MILKYWAY, a download too, has frames of 75 ticks,
+ * and with every press given this way its rocket flew ahead again.
  * Shared by the firmware (app/meets.cpp) and the PC test (budget.c).
  */
 #ifndef MEETS_KEYS_H
@@ -82,6 +103,14 @@
 #define MEETS_KEY_ANIM_BURSTS   4     /* ... this many redraws begun: the screen redraws all the time, and takes keys while it does */
 #define MEETS_KEY_ANIM_MANY     8     /* ... or this many, when the keys have not rested: no redraw set off by a key has that many */
 #define MEETS_KEY_STILL_TICKS  450     /* two redraws of the firmware's own within this long: the screen is not still (the room: one every 500) */
+#define MEETS_KEY_DIRECT_TICKS 1500   /* code from the save area ran within this long: a download runs its own screen (the Magic Hut's loop: about 0.7 s a pass) */
+#define MEETS_KEY_DIRECT_SKIP_TICKS 43     /* a download's own screen: its drawing is not waited out from this long after a press was given (the firmware counts it at 40) */
+#ifndef MEETS_KEY_DIRECT_FREE_TICKS
+#define MEETS_KEY_DIRECT_FREE_TICKS 150    /* ... for this long at most, or until MEETS_KEY_DIRECT_BURSTS redraws have begun: the loop acts on the press in one pass and shows the picture in the next */
+#endif
+#define MEETS_KEY_DIRECT_BURSTS 2
+#define MEETS_KEY_DIRECT_GIVE_TICKS 150    /* a press waits this long at most for that loop to stand still at a redraw */
+#define MEETS_KEY_LOOP_TICKS 250           /* ... where the screen's own redraws take this long: a loop that draws the whole screen every pass */
 #define MEETS_KEY_FRESH_TICKS 100     /* ... and no redraw is waited for this long after it is given: the firmware takes it at 40, and now and then
                                        * draws one more frame of the animation before it acts on it (the menu then came 0.25 s late) */
 
@@ -115,23 +144,51 @@ typedef struct MeetsKeys {
     uint32_t own[2];                /* the ticks the last two redraws began that no press set off (newest first; +1 so that 0 means none) */
     uint8_t  still;                 /* the screen was still when this row of presses began, and has not started redrawing by itself since */
     uint32_t fresh_still;           /* statistics: presses in a row of presses that did not wait for a redraw, the screen being still */
+    uint8_t  direct;                /* a download's own code runs the screen (meets_keys_download): no wait is dropped, no press held back */
+    uint32_t dl_seen, dl_tick;      /* MeetsCore.dl_code when last looked at; the tick it last went up (+1 so that 0 means never) */
+    uint32_t passed_direct;         /* statistics: presses given while that was so */
+    uint32_t dwin;                  /* the tick a press was given to a download's own loop of long redraws (+1; 0 = none, or its time is over) */
+    uint8_t  dwin_bursts;           /* redraws begun since its drawing is not waited out */
+    uint8_t  dwin_hold, hold_wait;  /* it was given while the loop stood still at a redraw; this tick: the host makes that redraw last one tick more */
+    uint8_t  burst_cut;             /* the redraw under way was not paid for in full */
+    uint16_t burst_len, full[2];    /* ticks the redraw under way has taken; the last two that were paid for in full (newest first) */
+    uint32_t direct_skips;          /* statistics: presses for which a download's drawing was not waited out */
 } MeetsKeys;
+
+/* Call once per tick, before meets_keys_tick. `dl_code`: MeetsCore.dl_code (it goes up while a download's own code runs). */
+static inline void meets_keys_download(MeetsKeys *k, uint32_t dl_code, uint32_t tick)
+{
+    if (dl_code != k->dl_seen) { k->dl_seen = dl_code; k->dl_tick = tick + 1; }
+    const uint8_t direct = k->dl_tick && tick + 1 - k->dl_tick <= MEETS_KEY_DIRECT_TICKS;
+    if (direct != k->direct) k->full[0] = k->full[1] = 0;      /* another screen: what its redraws take is not known yet */
+    k->direct = direct;
+}
 
 /* Call once per tick, before the tick runs. `keys`: the real keys now. `redraw`: this tick pays for a redraw (the firmware's main loop
  * stands still). `at_gate`: the tick before ended with the main loop idle at its gate. Returns the keys the firmware is to see;
- * afterwards k->skip_wait says whether the redraw time owed is to be dropped. */
+ * afterwards k->skip_wait says whether the redraw time owed is to be dropped, and k->hold_wait whether a redraw that is being paid for
+ * is to last one tick more (the host sets MeetsCore.debt to 1 when it has run out). */
 static inline uint8_t meets_keys_tick(MeetsKeys *k, uint8_t keys, int redraw, int at_gate, uint32_t tick)
 {
     const int after_pause = tick - k->last_key >= MEETS_KEY_PAUSE_TICKS;
     const int quiet_screen = !(k->own[1] && tick + 1 - k->own[1] <= MEETS_KEY_STILL_TICKS);   /* the firmware has not been redrawing by itself */
-    k->skip_wait = 0;
+    const int skipped = k->skip_wait;                     /* the tick before: the redraw time owed was dropped */
+    if (skipped && k->redrawing) k->burst_cut = 1;
+    const int loop = k->direct && k->full[0] >= MEETS_KEY_LOOP_TICKS && k->full[1] >= MEETS_KEY_LOOP_TICKS   /* a download's own loop of long redraws */
+        && k->burst[0] && tick + 1 - k->burst[0] <= MEETS_KEY_DIRECT_TICKS;
+    k->skip_wait = 0; k->hold_wait = 0;
+    if (k->direct) { k->busy = 0; k->fresh = 0; }         /* a download's own screen: nothing is waited for, nothing skipped */
     if (redraw) k->quiet = 0; else if (at_gate) k->quiet++;
     if (redraw && !k->redrawing) {                        /* a redraw begins */
         for (int i = MEETS_KEY_ANIM_MANY - 1; i > 0; i--) k->burst[i] = k->burst[i - 1];
         k->burst[0] = tick + 1;
         if (!k->given_at || tick + 1 - k->given_at > MEETS_KEY_FRESH_TICKS) { k->own[1] = k->own[0]; k->own[0] = tick + 1; }   /* not the answer to a press */
+        k->burst_len = 0; k->burst_cut = 0;
+        if (k->dwin && tick + 1 - k->dwin >= MEETS_KEY_DIRECT_SKIP_TICKS && k->dwin_bursts < 255) k->dwin_bursts++;
         if (k->busy && k->busy_bursts < 255) k->busy_bursts++;
     }
+    if (redraw) { if (k->burst_len < 0xFFFFu) k->burst_len++; }
+    else if (k->redrawing && !k->burst_cut && !skipped) { k->full[1] = k->full[0]; k->full[0] = k->burst_len; }   /* a redraw is over, and was paid for in full */
     k->redrawing = redraw != 0;
     if (k->busy) {
         const uint32_t age = tick - k->busy_from;
@@ -144,20 +201,22 @@ static inline uint8_t meets_keys_tick(MeetsKeys *k, uint8_t keys, int redraw, in
         const uint8_t bit = (uint8_t)(1u << i);
         if ((keys & bit) && !(k->before & bit)) {         /* pressed: to be given */
             k->waiting |= bit; k->since[i] = tick;
-            if (quiet_screen) k->skip_wait = 1;           /* a screen that redraws by itself keeps its pace */
+            if (quiet_screen && !k->direct) k->skip_wait = 1;   /* a screen that redraws by itself keeps its pace */
             if (after_pause) k->still = (uint8_t)quiet_screen;   /* the keys have rested: what the screen did meanwhile was its own doing */
         }
         if (k->down & bit) {
             if (tick - k->down_at[i] == MEETS_KEY_WATCH_TICKS) { k->watch = 1; k->watch_new = 1; k->armed = 0; k->watch_from = tick; }
             if (tick - k->down_at[i] == MEETS_KEY_TAKEN_TICKS) {
-                if (k->animated) k->passed_animated++;
+                if (k->direct) k->passed_direct++;
+                else if (k->animated) k->passed_animated++;
                 else { k->busy = 1; k->busy_redraw = 0; k->busy_from = tick; k->quiet = 0; k->busy_bursts = 0; }
             }
             if (tick - k->down_at[i] >= MEETS_KEY_HOLD_TICKS && !(k->wake & bit) && (!(keys & bit) || (k->waiting & bit))) {   /* let go (or the next press waits) */
                 k->down &= (uint8_t)~bit; k->up_at[i] = tick; k->was_up |= bit;
             }
         }
-        if ((k->waiting & bit) && !(k->down & bit) && !k->busy && (!(k->was_up & bit) || tick - k->up_at[i] >= MEETS_KEY_GAP_TICKS)) {
+        if ((k->waiting & bit) && !(k->down & bit) && !k->busy && !k->dwin && (!(k->was_up & bit) || tick - k->up_at[i] >= MEETS_KEY_GAP_TICKS)
+            && (!loop || redraw || tick - k->since[i] >= MEETS_KEY_DIRECT_GIVE_TICKS)) {   /* such a loop: given while it stands still at a redraw */
             k->waiting &= (uint8_t)~bit; k->down |= bit; k->down_at[i] = tick;
             {                                             /* is this a screen that redraws all the time? (fewer redraws say so once the keys have rested) */
                 const uint32_t oldest = k->burst[(after_pause ? MEETS_KEY_ANIM_BURSTS : MEETS_KEY_ANIM_MANY) - 1];
@@ -165,9 +224,16 @@ static inline uint8_t meets_keys_tick(MeetsKeys *k, uint8_t keys, int redraw, in
             }
             if (!quiet_screen) k->still = 0;              /* in a row of presses a screen can only stop being still: its own redraws hide among the keys' */
             if (tick != k->since[i]) k->held_back++;
-            if (quiet_screen && (k->still || (tick == k->since[i] && after_pause))) { k->fresh = 1; k->fresh_from = tick; if (!after_pause) k->fresh_still++; }
+            if (quiet_screen && !k->direct && (k->still || (tick == k->since[i] && after_pause))) { k->fresh = 1; k->fresh_from = tick; if (!after_pause) k->fresh_still++; }
             k->given_at = tick + 1;
+            if (loop) { k->dwin = tick + 1; k->dwin_bursts = 0; k->dwin_hold = redraw != 0; k->direct_skips++; }   /* see below */
         }
+    }
+    if (k->dwin) {                                        /* a press given to a download's own screen: once it is counted, its drawing is not waited out */
+        const uint32_t age = tick + 1 - k->dwin;
+        if (!k->direct || age > MEETS_KEY_DIRECT_SKIP_TICKS + MEETS_KEY_DIRECT_FREE_TICKS || k->dwin_bursts >= MEETS_KEY_DIRECT_BURSTS) k->dwin = 0;
+        else if (age >= MEETS_KEY_DIRECT_SKIP_TICKS) k->skip_wait = 1;
+        else if (k->dwin_hold) k->hold_wait = 1;          /* not counted yet: the loop stays where it stands */
     }
     if (k->wake && tick - k->wake_from >= MEETS_KEY_WAKE_MAX) k->wake = 0;
     if (k->fresh) { if (tick - k->fresh_from <= MEETS_KEY_FRESH_TICKS) k->skip_wait = 1; else k->fresh = 0; }

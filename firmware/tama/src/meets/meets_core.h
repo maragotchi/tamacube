@@ -14,6 +14,7 @@
 #define MEETS_GRAN_SIZE  (1u << MEETS_GRAN_SHIFT)
 #define MEETS_NGRAN      128
 #define MEETS_SRAM_BASE  0xF8000000u
+#define MEETS_DL_GRAN    0x58u        /* the flash from 0x580000 up is the game's save area (program and pictures end below 0x570000 in all twelve builds): code that runs there is a download's own (dl_code) */
 #define MEETS_SRAM_SIZE  0x40000u
 #define MEETS_PAGES      64
 
@@ -117,6 +118,10 @@ struct MeetsCore {
     uint64_t hle_iter;            /* object-table entries the firmware's compositor would have tested (cost model) */
     uint64_t hle_px[2];           /* pixels the native renderer drew (G fill, palette fill) */
     uint64_t gate_n[3];           /* passes seen at the three idle gates (statistics) */
+    uint32_t dl_code;             /* goes up while code runs from the save area (MEETS_DL_GRAN up): a download's own code, as the destination being visited */
+    uint32_t dl_flash, dl_gate; uint8_t dl_flash_off; uint32_t dl_search;           /* statistics: passes of a download's pattern search done at once (meets_core.c native_dl_search) */
+    uint8_t  dl_search_off;       /* 1: that search is interpreted (tests) */
+    uint16_t dl_search_x;         /* how many times the toy's pace that search runs at (0: MEETS_DL_SEARCH_X; 1: the toy's pace, tests) */
     uint32_t fix_done;
     MeetsFw  fw_found;            /* what meets_fw.c found in the loaded build (kept across meets_reset; clear it when another build is loaded) */
     const MeetsFw *fw;            /* = &fw_found once meets_reset() has run */
