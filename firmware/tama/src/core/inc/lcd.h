@@ -79,6 +79,9 @@ static void IRAM_ATTR put_pixel(Emu *e, uint16_t rgb565)
     Lcd *l = &e->lcd;
     /* Firmware MADCTL settings make addressed and panel coordinates identical. */
     int x = l->cx, y = l->cy;
+    /* The m!x's glass shows GRAM from (2, 1) (Mara found it: mixemu's GRAM_X0 / GRAM_Y0); stored moved up and left so row 0 /
+     * column 0 are the first visible ones, as on the P's, and nothing that reads gram has to know. */
+    if (e->l27.on) { x -= 2; y -= 1; }
     if (x >= 0 && x < GRAM_W && y >= 0 && y < GRAM_H)
         l->gram[y][x] = rgb565;
     if (++l->cx > l->xe) {
@@ -113,6 +116,9 @@ void IRAM_ATTR lcd_data(Emu *e, uint8_t d)
     if (l->argc < 16) l->args[l->argc] = d;
     l->argc++;
     if (l->cmd == 0x36 && l->argc == 1) {
+        /* The m!x sets BGR, and its picture is right only WITHOUT swapping red and blue (mixemu's lcd_render: the boot
+         * logo's Earth is blue that way), so the bit is dropped for it: everything that draws gram reads it from here. */
+        if (e->l27.on) d &= (uint8_t)~0x08u;
         l->madctl = d;
         lcdlog(e, "[lcd] cmd 36 MADCTL = %02x (MY=%d MX=%d MV=%d BGR=%d)\n",
                d, !!(d & 0x80), !!(d & 0x40), !!(d & 0x20), !!(d & 0x08));

@@ -21,6 +21,13 @@
 #define SIO_STAT 0x301714u    /* status; bit 0x40 = busy */
 
 static void ir_tx_byte(Emu *e, uint8_t byte);
+/* The Tamagotchi m!x's chip, the S1C33L27 (l27.h, included at the end of this file): every I/O access goes there while e->l27.on. */
+static uint8_t l27_read8(Emu *e, uint32_t a);
+static void l27_write8(Emu *e, uint32_t a, uint8_t v);
+static uint32_t l27_read32(Emu *e, uint32_t a);
+static void l27_write32(Emu *e, uint32_t a, uint32_t v);
+static void l27_buttons(Emu *e, uint8_t mask);
+static void l27_tick(Emu *e, uint32_t cycles);
 
 /* A Deco Pierce plugged into a P's. The game reads a pierce as a serial flash chip on the byte pipe; chip select is 0x30038C bit 4,
  * low = selected (the game's routines at 0x025212E6 / 0x025212F0). It reads with 03 + three address bytes, 256 bytes at a time, the
@@ -140,6 +147,7 @@ static void IRAM_ATTR cmu_write32(Emu *e, uint32_t a, uint32_t v)
 
 void IRAM_ATTR periph_write32(Emu *e, uint32_t a, uint32_t v)
 {
+    if (e->l27.on) { l27_write32(e, a, v); return; }
     if (e->watch_hi) watch_write(e, a, v, 4);
     mem_io_log_touch(e, a, 1, v, 4);
     if (e->ir_log && a >= 0x301700u && a <= 0x30171Fu)
@@ -165,6 +173,7 @@ void IRAM_ATTR periph_write32(Emu *e, uint32_t a, uint32_t v)
 
 uint32_t IRAM_ATTR periph_read32(Emu *e, uint32_t a)
 {
+    if (e->l27.on) return l27_read32(e, a);
     if (e->watch_hi) watch_read(e, a, 4);
     /* Never report serial busy; firmware waits synchronously for it to clear. */
     if (a == SIO_STAT) {
@@ -388,6 +397,7 @@ static void IRAM_ATTR ir_rx_poll(Emu *e)
 
 void IRAM_ATTR periph_write8(Emu *e, uint32_t a, uint8_t v)
 {
+    if (e->l27.on) { l27_write8(e, a, v); return; }
     if (e->watch_hi) watch_write(e, a, v, 1);
     mem_io_log_touch(e, a, 1, v, 1);
     if (a == PIERCE_SELECT && periph_pierce) pierce_select(v);   /* the plugged-in pierce's chip select; the write itself goes on as ever */
@@ -547,6 +557,7 @@ static void IRAM_ATTR watch_write(Emu *e, uint32_t a, uint32_t v, int size)
 
 uint8_t IRAM_ATTR periph_read8(Emu *e, uint32_t a)
 {
+    if (e->l27.on) return l27_read8(e, a);
     if (e->watch_hi) watch_read(e, a, 1);
     /* P00-P02 are active-low buttons; P06 polarity is profile-specific. */
     if (a == 0x300380) {
@@ -595,6 +606,7 @@ uint8_t IRAM_ATTR periph_read8(Emu *e, uint32_t a)
 /* Button edges raise ITC port-input flags 0-2. */
 void IRAM_ATTR periph_buttons(Emu *e, uint8_t mask)
 {
+    if (e->l27.on) { l27_buttons(e, mask); return; }
     uint8_t newly = mask & (uint8_t)~e->btn_mask & 7;
     e->btn_mask = mask & 7;
     if (newly) {
@@ -764,6 +776,7 @@ uint64_t periph_next_irq_cycles(Emu *e, int skip_x, uint64_t cap)
  * edge or a queued link byte. Used to fast-forward the IR driver's spin loops (see linkff.h). */
 uint32_t IRAM_ATTR periph_idle_cycles(Emu *e, uint32_t cap)
 {
+    if (e->l27.on) return cap < 1024 ? cap : 1024;   /* the m!x's timers are not modelled here: one tick at a time */
     uint64_t best = cap;
     for (int x = 0; x < 6; x++) {
         uint32_t base = 0x300780 + (uint32_t)x * 8;
@@ -1090,6 +1103,7 @@ static void IRAM_ATTR irg_tick(Emu *e)
 
 void IRAM_ATTR periph_tick(Emu *e, uint32_t cycles)
 {
+    if (e->l27.on) { l27_tick(e, cycles); return; }
     rtc_tick(e, cycles);
     if (e->ir_log) link_ir_pc_sample(e);
     if (e->ir_tx_ready_at && e->cycles >= e->ir_tx_ready_at) {
@@ -1126,3 +1140,5 @@ void IRAM_ATTR periph_tick(Emu *e, uint32_t cycles)
     }
     itc_scan(e);
 }
+
+#include "l27.h"

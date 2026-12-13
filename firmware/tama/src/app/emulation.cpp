@@ -53,6 +53,11 @@ constexpr uint32_t ATTENTION_SELF_WAKE_MS = 1500;  // how long a call may play b
 // ==== state ===========================================================================================================
 
 static IdleDet idleDetector;
+// The generic idle-loop detector (core/idle.h): the iD L family, and the m!x (its key port and chip RAM are known to idle.h; PC check
+// 2026-12-13: 170 s of random Dream menus identical with it, 60% fewer instructions interpreted).
+static inline bool idleDetectorOn() {
+  return game.isIdlFamily || E->l27.on;
+}
 static uint64_t stepsRun = 0, tickUs = 0, emuUs = 0, inputUs = 0, renderUs = 0, maxLoopGapUs = 0;
 static uint64_t fastForwards = 0, linkHolds = 0;
 static uint32_t renderMaxUs = 0;
@@ -293,14 +298,14 @@ static void tickPeripherals(bool *hold) {
   periph_tick(E, (uint32_t)(E->cycles - E->last_tick));
   E->last_tick = E->cycles;
   periph_buttons(E, buttonsForGame());  // latched taps are held for at least one tick
-  if (game.isIdlFamily)
+  if (idleDetectorOn())
     idle_tick(E, &idleDetector);
   // Screen "always on": the firmware never gets to its idle sleep (like the desktop emulator's --stay-awake).
   if (E->stay_awake && E->dev.has_sleep_flag)
     E->a0ram[E->dev.sleep_flag - E->dev.a0ram_base] = 0;
   if (E->stay_awake && idleTimerAddress())
     mem_write8(E, idleTimerAddress(), 0);
-  if (!(game.isIdlFamily && idleDetector.mode))
+  if (!(idleDetectorOn() && idleDetector.mode))
     spinwaitSkip(lw.fast);
   if (linkShouldHold())
     *hold = true;
@@ -715,7 +720,7 @@ void emulationCycleFlashWrites() {
 }
 
 static void stepOnce(bool traced) {
-  if (game.isIdlFamily && idleDetector.mode) {  // idle loop: advance whole ticks without executing
+  if (idleDetectorOn() && idleDetector.mode) {  // idle loop: advance whole ticks without executing
     E->cycles = E->last_tick + 1024;
     return;
   }
@@ -723,7 +728,7 @@ static void stepOnce(bool traced) {
     return;
   if (nfcspin_step(E, TICK_CYCLES))  // the 4U's NFC polling loop went round and changed nothing: the rest of the tick passes (core/nfcspin.h)
     return;
-  if (game.isIdlFamily && idleDetector.armed && E->pc == idleDetector.cand_pc)
+  if (idleDetectorOn() && idleDetector.armed && E->pc == idleDetector.cand_pc)
     idle_visit(E, &idleDetector);
   if (traced) {
     const uint32_t c0 = esp_cpu_get_cycle_count();
@@ -905,6 +910,15 @@ static void printStats(uint32_t ms, uint64_t nowUs) {
   Serial.printf("   idle visits=%u hits=%u idleticks=%u\n", (unsigned)idleDetector.visits, (unsigned)idleDetector.hits,
                 (unsigned)idleDetector.ticks_idle);
   idleDetector.visits = idleDetector.hits = idleDetector.ticks_idle = 0;
+  if (E->hle == 3) {
+    static uint32_t lc, lp, lw, lu;
+    uint32_t c, p, w, u;
+    mix_get_stats(&c, &p, &w, &u);
+    if (c != lc || w != lw)
+      Serial.printf("   m!x native: %u draws %u pixels %u flash words, %.0f%% of the time\n", (unsigned)(c - lc), (unsigned)(p - lp),
+                    (unsigned)(w - lw), 100.0 * (u - lu) / (dt * 1e6));
+    lc = c; lp = p; lw = w; lu = u;
+  }
   if (recsearch.calls) {
     Serial.printf("   record search mode %d passes %u records %u ok %u bad %u cycles off %u cycles/record %.1f\n", recsearch.mode,
                   (unsigned)recsearch.calls, (unsigned)recsearch.entries, (unsigned)recsearch.ok, (unsigned)recsearch.bad,
@@ -1061,6 +1075,17 @@ static uint64_t emuClockUs() {
   return (uint64_t)(E->emu_secs * 1e6);
 }  // the link runs on emulated time (see core/link_esp.c)
 
+// Where the game's chip keeps its calendar (BCD): the S1C33E07's RTC, or the m!x's S1C33L27 one (core/inc/l27.h; 24-hour mode,
+// which the m!x firmware sets itself).
+struct RtcRegisters {
+  uint32_t second, minute, hour, day, month, year, week;
+};
+static const RtcRegisters &rtcRegisters() {
+  static const RtcRegisters E07 = {0x301910, 0x301914, 0x301918, 0x30191C, 0x301920, 0x301924, 0x301928};
+  static const RtcRegisters L27 = {0x300A04, 0x300A05, 0x300A06, 0x300A07, 0x300A08, 0x300A09, 0x300A0A};
+  return E->l27.on ? L27 : E07;
+}
+
 // The calendar the game's chip registers hold, against the board time: true when the follow switch is on and they differ by over 90 s.
 static bool calendarOffBoardTime() {
   if (!boardTimeFollowed())
@@ -1068,10 +1093,11 @@ static bool calendarOffBoardTime() {
   BoardTime board;
   if (!boardRtcRead(&board) || !boardTimeFieldsOk(board))
     return false;
+  const RtcRegisters &r = rtcRegisters();
   auto reg = [](uint32_t address) { return E->ioram[address - E->dev.io_base]; };
   auto dec = [](uint8_t v) { return (v >> 4) * 10 + (v & 15); };
-  BoardTime game = {(uint16_t)(2000 + dec(reg(0x301924))), (uint8_t)dec(reg(0x301920)), (uint8_t)dec(reg(0x30191C)),
-                    (uint8_t)dec(reg(0x301918)), (uint8_t)dec(reg(0x301914)), (uint8_t)dec(reg(0x301910))};
+  BoardTime game = {(uint16_t)(2000 + dec(reg(r.year))), (uint8_t)dec(reg(r.month)), (uint8_t)dec(reg(r.day)),
+                    (uint8_t)dec(reg(r.hour) & 0x3F), (uint8_t)dec(reg(r.minute)), (uint8_t)dec(reg(r.second))};
   if (!boardTimeFieldsOk(game))
     return true;
   const int64_t difference = (int64_t)boardTimeToEpoch(board) - (int64_t)boardTimeToEpoch(game);
@@ -1086,16 +1112,18 @@ static void applyBoardTime() {
   BoardTime t;
   if (!boardRtcRead(&t) || !boardTimeFieldsOk(t))
     return;
+  const RtcRegisters &r = rtcRegisters();
   auto bcd = [](int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); };
   auto set = [](uint32_t address, uint8_t value) { E->ioram[address - E->dev.io_base] = value; };
-  set(0x301910, bcd(t.second));
-  set(0x301914, bcd(t.minute));
-  set(0x301918, bcd(t.hour));
-  set(0x30191C, bcd(t.day));
-  set(0x301920, bcd(t.month));
-  set(0x301924, bcd(t.year % 100));
-  set(0x301928, (uint8_t)((boardTimeToEpoch(t) / 86400 + 4) % 7));  // 0 = Sunday
+  set(r.second, bcd(t.second));
+  set(r.minute, bcd(t.minute));
+  set(r.hour, bcd(t.hour));
+  set(r.day, bcd(t.day));
+  set(r.month, bcd(t.month));
+  set(r.year, bcd(t.year % 100));
+  set(r.week, (uint8_t)((boardTimeToEpoch(t) / 86400 + 4) % 7));  // 0 = Sunday
   E->rtc_sec_frac = 0;
+  E->l27.rtc_sec_frac = 0;
   Serial.printf("[rtc] game calendar set to the board time %04d-%02d-%02d %02d:%02d:%02d\n", t.year, t.month, t.day, t.hour, t.minute, t.second);
 }
 

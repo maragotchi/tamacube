@@ -127,6 +127,13 @@ static bool zrleDecode(const uint8_t *in, size_t n, uint8_t *out, size_t outSize
   return o == outSize;
 }
 
+// A snapshot is of this program's Emu, or of the Emu before the m!x was added (2026-12-12): that one is exactly the part in front
+// of Emu.l27 (117376 bytes on the board, checked with the ESP32 compiler), so it loads with the m!x part left at zero.
+static constexpr size_t EMU_SIZE_BEFORE_MIX = offsetof(Emu, l27);
+static bool emuSizeOk(uint32_t size) {
+  return size == sizeof(Emu) || size == EMU_SIZE_BEFORE_MIX;
+}
+
 // ---- slots --------------------------------------------------------------------------------------------------------------
 
 static uint32_t slotOffset(int slot) {
@@ -141,7 +148,7 @@ static int newestSlot(uint32_t *seqOut) {
     SnapshotHeader h;
     if (esp_partition_read(statePartition, slotOffset(s), &h, sizeof h) != ESP_OK)
       continue;
-    if (memcmp(h.magic, "TAMA", 4) || h.emuSize != sizeof(Emu) || h.length == 0 || h.length > SLOT_SIZE - sizeof h) {
+    if (memcmp(h.magic, "TAMA", 4) || !emuSizeOk(h.emuSize) || h.length == 0 || h.length > SLOT_SIZE - sizeof h) {
       continue;
     }
     if (best < 0 || h.seq > bestSeq) {
@@ -183,7 +190,7 @@ static int newestSlotAt(uint32_t base, int slots, SnapshotHeader *out) {
     SnapshotHeader h;
     if (esp_partition_read(statePartition, base + (uint32_t)s * SLOT_SIZE, &h, sizeof h) != ESP_OK)
       continue;
-    if (memcmp(h.magic, "TAMA", 4) || h.emuSize != sizeof(Emu) || h.length == 0 || h.length > SLOT_SIZE - sizeof h)
+    if (memcmp(h.magic, "TAMA", 4) || !emuSizeOk(h.emuSize) || h.length == 0 || h.length > SLOT_SIZE - sizeof h)
       continue;
     if (best < 0 || h.seq > out->seq) {
       best = s;
@@ -241,7 +248,7 @@ static void copyCardToPlace(uint32_t pathHash) {
   }
   File f = SD.open(path, FILE_READ);
   SnapshotHeader h;
-  bool ok = f && f.read((uint8_t *)&h, sizeof h) == sizeof h && !memcmp(h.magic, "TAMA", 4) && h.emuSize == sizeof(Emu) && h.length > 0 &&
+  bool ok = f && f.read((uint8_t *)&h, sizeof h) == sizeof h && !memcmp(h.magic, "TAMA", 4) && emuSizeOk(h.emuSize) && h.length > 0 &&
             h.length <= SLOT_SIZE - sizeof h && f.size() == sizeof h + h.length;
   uint8_t *data = ok ? (uint8_t *)heap_caps_malloc(h.length, MALLOC_CAP_SPIRAM) : nullptr;
   ok = ok && data && f.read(data, h.length) == h.length && esp_rom_crc32_le(0, data, h.length) == h.crc;
@@ -349,7 +356,9 @@ bool snapshotLoad() {
   if (ok) {
     HostPointers keep;
     saveHostPointers(E, &keep);
-    ok = zrleDecode(buf, h.length, (uint8_t *)E, sizeof(Emu));
+    ok = zrleDecode(buf, h.length, (uint8_t *)E, h.emuSize);
+    if (ok && h.emuSize < sizeof(Emu))  // saved before the m!x part was there: it is not an m!x
+      memset((uint8_t *)E + h.emuSize, 0, sizeof(Emu) - h.emuSize);
     restoreHostPointers(E, &keep);
     if (!ok)
       memset(E, 0, sizeof(Emu));

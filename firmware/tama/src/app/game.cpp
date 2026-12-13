@@ -11,7 +11,7 @@
 // (core/inc/cpu.h tm_set) and a real unit on 2026-10-17.
 constexpr uint16_t PLUS_COLOR_REDRAW_PERCENT = 175;
 
-const GameConfig GAME_CONFIGS[7] = {
+const GameConfig GAME_CONFIGS[8] = {
     // Plus Color: real instruction and memory timing (C33 PE manual cycle counts, waits measured against a real unit),
     // redraws at 175%, link 25 / 35 ms (pulse protocol).
     {"Plus Color", 2, PLUS_COLOR_REDRAW_PERCENT, {1, 3, 7, 1, 7, 1, 10, 2, 0}, 25000, 35000, 25000, 35000},
@@ -29,6 +29,9 @@ const GameConfig GAME_CONFIGS[7] = {
     {"Tama-Go", 0, 100, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 4000, 8000, 25000, 35000},
     // First-generation handhelds: their own E0C6 core (e0c6.cpp); only the brightness / bezel settings of this row matter.
     {"Classic", 0, 100, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 4000, 8000, 25000, 35000},
+    // m!x: the same C33 core and the same kind of NOR as the Plus Color, so its real instruction and memory timing; its native
+    // renderer is its sprite compositor (core/inc/mixdraw.h, hle 3). No infrared link yet.
+    {"m!x", 3, 100, {1, 3, 7, 1, 7, 1, 10, 2, 0}, 25000, 35000, 25000, 35000},
 };
 
 CurrentGame game;
@@ -44,7 +47,7 @@ void gameSetProfile(int profile) {
   const RomProfile &p = ROM_PROFILES[profile];
   game.profile = profile;
   game.configRow = p.configRow;
-  game.isIdlFamily = strncmp(p.device, "plus-color", 10) != 0;
+  game.isIdlFamily = strncmp(p.device, "plus-color", 10) != 0 && strcmp(p.device, "mix") != 0;
   game.isMeets = !strcmp(p.device, "meets");
   game.isTamago = !strcmp(p.device, "tamago") || !strcmp(p.device, "friends");
   game.isE0c6 = !strcmp(p.device, "e0c6");
@@ -64,6 +67,10 @@ bool gameIsId() {
 
 bool gameIs4U() {
   return game.profile >= 0 && !strncmp(ROM_PROFILES[game.profile].device, "4u", 2);
+}
+
+bool gameIsMix() {
+  return game.profile >= 0 && !strcmp(ROM_PROFILES[game.profile].device, "mix");
 }
 
 bool gameIsPs() {

@@ -234,6 +234,7 @@ uint8_t IRAM_ATTR mem_read8(Emu *e, uint32_t a)
         return *rom_ptr(e, a - dev->rom_base);
     }
     if (a - dev->a0ram_base < dev->a0ram_size)  return e->a0ram[a - dev->a0ram_base];
+    if (a - L27_IRAM_BASE < L27_IRAM_SIZE && e->l27.on) return e->l27.iram[a - L27_IRAM_BASE];
     if (a - dev->io_base < dev->io_size) { e->last_io_read = a; if (e->io_rd_on) io_rd_note(e, a); return periph_read8(e, a); }
     if (a - dev->ivram_base < dev->ivram_size)  return e->ivram[a - dev->ivram_base];
     if (a - dev->dstram_base < dev->dstram_size) return e->dstram[a - dev->dstram_base];
@@ -274,6 +275,7 @@ void IRAM_ATTR mem_write8(Emu *e, uint32_t a, uint8_t v)
         e->a0ram[a - dev->a0ram_base] = v;
         return;
     }
+    if (a - L27_IRAM_BASE < L27_IRAM_SIZE && e->l27.on) { e->l27.iram[a - L27_IRAM_BASE] = v; return; }
     if (a == dev->lcd_cmd_addr)  { e->lcd_writes++; lcd_cmd(e, v);  return; }
     if (a == dev->lcd_data_addr) { e->lcd_writes++; lcd_data(e, v); return; }
     if (a - dev->io_base < dev->io_size) { e->io_writes++; periph_write8(e, a, v); return; }
@@ -310,6 +312,10 @@ uint16_t IRAM_ATTR mem_read16(Emu *e, uint32_t a)
         const uint8_t *p = e->a0ram + (a - dev->a0ram_base);
         return (uint16_t)(p[0] | (p[1] << 8));
     }
+    if (a - L27_IRAM_BASE < L27_IRAM_SIZE - 1 && e->l27.on) {
+        const uint8_t *p = e->l27.iram + (a - L27_IRAM_BASE);
+        return (uint16_t)(p[0] | (p[1] << 8));
+    }
     return (uint16_t)(mem_read8(e, a) | (mem_read8(e, a + 1) << 8));
 }
 
@@ -328,6 +334,10 @@ uint32_t IRAM_ATTR mem_read32(Emu *e, uint32_t a)
     }
     if (a - dev->a0ram_base < dev->a0ram_size - 3) {
         const uint8_t *p = e->a0ram + (a - dev->a0ram_base);
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    }
+    if (a - L27_IRAM_BASE < L27_IRAM_SIZE - 3 && e->l27.on) {
+        const uint8_t *p = e->l27.iram + (a - L27_IRAM_BASE);
         return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
     }
     if (a - dev->io_base < dev->io_size - 3) { e->last_io_read = a; if (e->io_rd_on) io_rd_note(e, a); return periph_read32(e, a); }
@@ -351,6 +361,11 @@ void IRAM_ATTR mem_write16(Emu *e, uint32_t a, uint16_t v)
         }
         e->a0ram[a - dev->a0ram_base] = (uint8_t)v;
         e->a0ram[a - dev->a0ram_base + 1] = (uint8_t)(v >> 8);
+        return;
+    }
+    if (a - L27_IRAM_BASE < L27_IRAM_SIZE - 1 && e->l27.on) {
+        uint8_t *p = e->l27.iram + (a - L27_IRAM_BASE);
+        p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
         return;
     }
     if (a - dev->rom_base < dev->rom_size - 1) { flash_write(e, a, v, 2); return; }
@@ -378,6 +393,11 @@ void IRAM_ATTR mem_write32(Emu *e, uint32_t a, uint32_t v)
                 ram_watch(e, a + (uint32_t)i, p[i], (uint8_t)(v >> (8 * i)));
         p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
         p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+        return;
+    }
+    if (a - L27_IRAM_BASE < L27_IRAM_SIZE - 3 && e->l27.on) {
+        uint8_t *p = e->l27.iram + (a - L27_IRAM_BASE);
+        p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
         return;
     }
     if (a - dev->io_base < dev->io_size - 3) { e->io_writes++; periph_write32(e, a, v); return; }

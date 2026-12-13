@@ -21,6 +21,7 @@ extern const uint8_t *fetch_shadow;  // a copy of the IR driver's code in intern
 extern uint32_t fetch_shadow_lo, fetch_shadow_n;
 extern uint64_t (*rtc_wall_us)(void);  // the game's calendar follows this wall clock
 
+void mix_get_stats(uint32_t *calls, uint32_t *pix, uint32_t *words, uint32_t *us);  // m!x native drawing/saving (core/inc/mixdraw.h)
 // ---- Plus Color renderer (core/inc/hle_pc.h) -------------------------------------------------------------------------
 void hlepc_get_cfg(uint32_t *objcnt, uint32_t *objtab);  // address of the picture-object count and table
 void hlepc_get_tabs(uint32_t *hi, uint32_t *lo);         // the colour tables (high and low byte of each RGB565 entry)

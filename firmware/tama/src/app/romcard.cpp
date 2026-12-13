@@ -43,6 +43,13 @@ const RomProfile ROM_PROFILES[] = {
     {"plus-color-hexa", "Hexagontchi", 0x00C4215Eu, 0, 0},
     // "SPII": the GeneralPlus firmware image header. The Meets has an ARM chip and its own core (meets_glue.cpp).
     {"meets", "Meets", 0x49495053u, 0, CONFIG_MEETS},
+    // The m!x: an S1C33L27 (core/inc/l27.h), its vector table at the start of the 8 MB image. One per version (their reset vectors differ).
+    {"mix", "m!x 20th", 0x02119334u, 0, CONFIG_MIX},
+    {"mix", "m!x Dream", 0x0211C794u, 0, CONFIG_MIX},
+    {"mix", "m!x Gift", 0x02131190u, 0, CONFIG_MIX},
+    {"mix", "m!x Melody", 0x02112D94u, 0, CONFIG_MIX},
+    {"mix", "m!x Sanrio", 0x0211D2D8u, 0, CONFIG_MIX},
+    {"mix", "m!x Spacy", 0x02112D78u, 0, CONFIG_MIX},
     // The Tama-Go's ROM is recognised by its size and vectors instead (identify()): resetVector 0 never matches.
     {"tamago", "Tama-Go", 0, 0, CONFIG_TAMAGO},
     {"friends", "Friends", 0, 0, CONFIG_TAMAGO},   // also recognised by size and vectors (tamago.cpp), as the Tama-Go

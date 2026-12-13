@@ -20,8 +20,8 @@ struct GameConfig {
   // and the transfer crawls).
   uint32_t linkSlackDataUs, linkLeadDataUs;
 };
-enum ConfigRow : uint8_t { CONFIG_PLUS_COLOR = 0, CONFIG_IDL = 1, CONFIG_PS = 2, CONFIG_MEETS = 3, CONFIG_ID_4U = 4, CONFIG_TAMAGO = 5, CONFIG_E0C6 = 6 };
-extern const GameConfig GAME_CONFIGS[7];
+enum ConfigRow : uint8_t { CONFIG_PLUS_COLOR = 0, CONFIG_IDL = 1, CONFIG_PS = 2, CONFIG_MEETS = 3, CONFIG_ID_4U = 4, CONFIG_TAMAGO = 5, CONFIG_E0C6 = 6, CONFIG_MIX = 7 };
+extern const GameConfig GAME_CONFIGS[8];
 
 struct CurrentGame {
   char path[64];   // ROM file on the card
@@ -29,7 +29,7 @@ struct CurrentGame {
   uint32_t hash;   // of the path: keys the saved settings and the saved game
   int profile;     // row of ROM_PROFILES
   uint8_t configRow;
-  bool isIdlFamily;  // iD L, iD, P's, 4U share one engine (idle skipper, UART infrared); Plus Color is the other
+  bool isIdlFamily;  // iD L, iD, P's, 4U share one engine (idle skipper, UART infrared); Plus Color and the m!x are not of it
   bool isMeets;      // the ARM-based Meets has its own core and main loop
   bool isTamago;     // the 6502-based Tama-Go: own core, main loop and Load figure menu
   bool isE0c6;       // the first-generation handhelds (E0C6S46/48 core, e0c6.cpp): own core and main loop
@@ -45,6 +45,7 @@ bool gameIsPs();         // a P's ROM (downloads can be installed from the card)
 bool gameIsIdl();        // an iD L ROM, the 15th and Princess Spacey too (likewise)
 bool gameIsId();         // an iD or iD Melody ROM (likewise)
 bool gameIs4U();         // a 4U or 4U+ ROM (likewise)
+bool gameIsMix();        // a m!x ROM (likewise: foods and tools so far)
 
 // ---- per-game settings (NVS, key = name + hash of the ROM path) ---------------------------------------------------------
 enum ScreenMode : uint8_t { SCREEN_TIMER = 0, SCREEN_ALWAYS_ON = 1 };

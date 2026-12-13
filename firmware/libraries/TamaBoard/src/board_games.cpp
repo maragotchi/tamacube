@@ -26,6 +26,12 @@ static const KnownRom KNOWN_ROMS[] = {
     {"Plus Color", 0x00C2F0ECu, 0},
     {"Hexagontchi", 0x00C4215Eu, 0},
     {"Meets", 0x49495053u, 0},
+    {"m!x 20th", 0x02119334u, 0},
+    {"m!x Dream", 0x0211C794u, 0},
+    {"m!x Gift", 0x02131190u, 0},
+    {"m!x Melody", 0x02112D94u, 0},
+    {"m!x Sanrio", 0x0211D2D8u, 0},
+    {"m!x Spacy", 0x02112D78u, 0},
 };
 constexpr size_t MIN_FLAT_ROM_SIZE = 0x100000;    // an image with its vector table at offset 0 is at least 1 MB
 constexpr size_t MIN_OFFSET_ROM_SIZE = 0x400010;  // ... and with the table at 0x400000 a little more than 4 MB
@@ -97,6 +103,12 @@ static const Version VERSIONS[] = {
     {"Plus Color", BOARD_GROUP_PLUS_COLOR, "Plus Color", "Plus Color"},
     {"Hexagontchi", BOARD_GROUP_PLUS_COLOR, "Hexagontchi", "Hexagontchi"},
     {"P's", BOARD_GROUP_PS, "P's", "P's"},
+    {"m!x 20th", BOARD_GROUP_MIX, "20th", "m!x 20th"},
+    {"m!x Dream", BOARD_GROUP_MIX, "Dream", "m!x Dream"},
+    {"m!x Gift", BOARD_GROUP_MIX, "Gift", "m!x Gift"},
+    {"m!x Melody", BOARD_GROUP_MIX, "Melody", "m!x Melody"},
+    {"m!x Sanrio", BOARD_GROUP_MIX, "Sanrio", "m!x Sanrio"},
+    {"m!x Spacy", BOARD_GROUP_MIX, "Spacy", "m!x Spacy"},
 };
 
 // The Meets and On builds, by the word at BOARD_MEETS_BUILD_OFFSET (the same in the owner's translated copies of a build): the
@@ -204,7 +216,7 @@ void boardGamesSort(BoardGame *games, int n) {
 }
 
 const char *boardGroupName(uint8_t group) {
-  static const char *const NAMES[BOARD_GROUP_COUNT] = {"", "iD L", "iD", "4U", "Plus Color", "P's", "Meets", "ON", "Classic", "Smart", "Pix"};
+  static const char *const NAMES[BOARD_GROUP_COUNT] = {"", "iD L", "iD", "4U", "Plus Color", "P's", "Meets", "ON", "m!x", "Classic", "Smart", "Pix"};
   return group < BOARD_GROUP_COUNT ? NAMES[group] : "";
 }
 

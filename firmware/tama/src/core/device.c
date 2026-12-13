@@ -201,6 +201,29 @@ static const DeviceProfile devices[] = {
         .ttbr_reset = 0x00C00000u,
         .osc3_hz    = 20000000.0,
     },
+    /* The Tamagotchi m!x: an Epson S1C33L27 (the same C33 core, other peripherals: inc/l27.h) at 30 MHz, with an 8 MB NOR
+     * whose vector table is at its start, and the P's kind of panel on the 0x600000 bus. Its RAM is 0x0000-0x7FFF (A0RAM)
+     * plus 0x8000-0xFFFF (the IVRAM, moved there by the firmware; Emu.l27.iram) and 2 KB of DSTRAM. All six m!x ROMs
+     * (20th Anniversary, Dream, Gift, Melody, Sanrio, Spacy) boot with it. From Mara's mixemu. */
+    {
+        .name = "mix",
+        .title = "Tamagotchi m!x",
+        .rom_base   = PS_ROM_BASE,    .rom_size    = PS_ROM_SIZE,
+        .a0ram_base = PS_A0RAM_BASE,  .a0ram_size  = PS_A0RAM_SIZE,
+        .ivram_base = PS_IVRAM_BASE,  .ivram_size  = PS_IVRAM_SIZE,
+        .dstram_base = PS_DSTRAM_BASE, .dstram_size = 0x00000800u,
+        .io_base    = PS_IO_BASE,     .io_end      = PS_IO_END,
+        .io_size    = PS_IO_END - PS_IO_BASE,
+        .lcd_cmd_addr = PS_LCD_CMD_ADDR, .lcd_data_addr = PS_LCD_DATA_ADDR,
+        .ir_base    = PS_IR_BASE,
+        .l27        = true,
+        /* Not a flag but the screen's idle countdown: it counts seconds without a key press and the screen sleeps past 30.
+         * Held at 0 it never gets there, which is what "always on" wants (Mara traced it). */
+        .has_sleep_flag = true,
+        .sleep_flag = 0x00001B9Du,
+        .ttbr_reset = 0x02000000u,
+        .osc3_hz    = 30000000.0,
+    },
 };
 #define N_DEVICES (sizeof devices / sizeof devices[0])
 

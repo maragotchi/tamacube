@@ -120,6 +120,10 @@ static const Category FOURU_CATEGORIES[] = {
     {"Gashapon", "/dlc_4u/Gashapon", DLC_GASHAPON, -1, &ITEM_LAYOUT},
     {"Characters", "/dlc_4u/Characters", DLC_CHARACTERS, -1, &ITEM_LAYOUT},
 };
+static const Category MIX_CATEGORIES[] = {  // the m!x: only what was proven to show in the game (dlc.cpp)
+    {"Food", "/dlc_mix/Food", DLC_MEALS, -1, &ITEM_LAYOUT},
+    {"Items", "/dlc_mix/Items", DLC_ITEMS, -1, &ITEM_LAYOUT},
+};
 static const Category *categories = PS_CATEGORIES;
 static int categoryCount = 0;
 
@@ -143,12 +147,13 @@ void dlcMakeFolders() {
   made = true;
   // The last folders made below there: the card has them all, and looking at each of the ~50 took 2.5 s off the first opening of
   // the game list (20 November). A folder taken away by hand comes back once these two are gone too.
-  if (SD.exists("/pix_camera") && SD.exists("/dlc_4u/Characters"))
+  if (SD.exists("/pix_camera") && SD.exists("/dlc_4u/Characters") && SD.exists("/dlc_mix/Items"))
     return;
   makeCategoryFolders("/dlc", PS_CATEGORIES, sizeof PS_CATEGORIES / sizeof PS_CATEGORIES[0]);
   makeCategoryFolders("/dlc_idl", IDL_CATEGORIES, sizeof IDL_CATEGORIES / sizeof IDL_CATEGORIES[0]);
   makeCategoryFolders("/dlc_id", ID_CATEGORIES, sizeof ID_CATEGORIES / sizeof ID_CATEGORIES[0]);
   makeCategoryFolders("/dlc_4u", FOURU_CATEGORIES, sizeof FOURU_CATEGORIES / sizeof FOURU_CATEGORIES[0]);
+  makeCategoryFolders("/dlc_mix", MIX_CATEGORIES, sizeof MIX_CATEGORIES / sizeof MIX_CATEGORIES[0]);
   makeFolder("/dlc_smart");
   makeFolder("/figures");
   makeFolder("/pix_camera");
@@ -768,8 +773,9 @@ bool dlcMenuRun(uint16_t *given) {
   } else {
     audioSilence();
     Serial.println("[dlc] menu open");
-    categories = gameIsIdl() ? IDL_CATEGORIES : gameIsId() ? ID_CATEGORIES : gameIs4U() ? FOURU_CATEGORIES : PS_CATEGORIES;
-    categoryCount = gameIsIdl() ? sizeof IDL_CATEGORIES / sizeof IDL_CATEGORIES[0]
+    categories = gameIsMix() ? MIX_CATEGORIES : gameIsIdl() ? IDL_CATEGORIES : gameIsId() ? ID_CATEGORIES : gameIs4U() ? FOURU_CATEGORIES : PS_CATEGORIES;
+    categoryCount = gameIsMix() ? sizeof MIX_CATEGORIES / sizeof MIX_CATEGORIES[0]
+                    : gameIsIdl() ? sizeof IDL_CATEGORIES / sizeof IDL_CATEGORIES[0]
                     : gameIsId() ? sizeof ID_CATEGORIES / sizeof ID_CATEGORIES[0]
                     : gameIs4U() ? sizeof FOURU_CATEGORIES / sizeof FOURU_CATEGORIES[0]
                                  : sizeof PS_CATEGORIES / sizeof PS_CATEGORIES[0];
@@ -843,7 +849,7 @@ bool dlcMenuCheckDownloadScreen() {
                              : !strcmp(E->dev.name, "4u-plain")  ? FOURU_DOWNLOAD_WAIT
                                                                  : FOURU_PLUS_DOWNLOAD_WAIT;
   if (known < 0) {
-    known =dlcAvailable() && romHasDownloadWait(wait);
+    known = !gameIsMix() && dlcAvailable() && romHasDownloadWait(wait);  // the m!x: its Download screen isn't mapped (open the menu from the board's menu)
     Serial.printf("[dlc] Download screen check %s\n", known ? "on" : "off");
     if (!known)
       return false;
