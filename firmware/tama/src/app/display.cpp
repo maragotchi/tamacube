@@ -650,6 +650,9 @@ void renderLcd(bool force) {
       if (!monoPaintedDark || force)
         displayStretch() ? gfx->fillRect(0, 0, LCD_WIDTH, LCD_HEIGHT, RGB565_BLACK) : gfx->fillRect(LCD_X0, LCD_Y0, LCD_PX, LCD_PX, RGB565_BLACK);
       monoPaintedDark = true;
+#ifdef TAMA_BOARD_LCD154
+      gfx->lightOutWhileBlack();
+#endif
       return;
     }
     const bool comingOn = monoPaintedDark;
@@ -701,6 +704,10 @@ void renderLcd(bool force) {
     }
     pushGameBand(g * BAND_DST);
   }
+#ifdef TAMA_BOARD_LCD154
+  if (!lit)
+    gfx->lightOutWhileBlack();
+#endif
   hidePainting(false);
 }
 

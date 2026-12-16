@@ -3,6 +3,8 @@
 #ifdef TAMA_BOARD_LCD154
 #include <TamaBoard.h>
 
+#include <algorithm>
+
 namespace {
 constexpr int LCD_W = 240, LCD_H = 240, SHRINK = 2;
 constexpr int32_t LCD_SPI_HZ = 40000000;  // a whole picture is ~23 ms at this rate (Waveshare's examples run it so)
@@ -42,7 +44,24 @@ void Lcd154Panel::displayOn() {
   delay(5);
   bus->sendCommand(ST7789_DISPON);
   asleep = false;
-  ledcWrite(LCD_BL, level);
+  applyLight();
+}
+
+void Lcd154Panel::applyLight() {
+  ledcWrite(LCD_BL, asleep || allBlack ? 0 : level);
+}
+
+void Lcd154Panel::lightOutWhileBlack() {
+  allBlack = true;
+  applyLight();
+}
+
+// Something was drawn: after lightOutWhileBlack the light comes back unless it was black too.
+void Lcd154Panel::drawn(bool black) {
+  if (allBlack && !black) {
+    allBlack = false;
+    applyLight();
+  }
 }
 
 void Lcd154Panel::displayOff() {
@@ -54,8 +73,7 @@ void Lcd154Panel::displayOff() {
 
 void Lcd154Panel::setBrightness(uint8_t value) {
   level = value;
-  if (!asleep)
-    ledcWrite(LCD_BL, level);
+  applyLight();
 }
 
 void Lcd154Panel::setFlipped(bool flipped) {
@@ -64,6 +82,7 @@ void Lcd154Panel::setFlipped(bool flipped) {
 
 void Lcd154Panel::fillScreen(uint16_t colour) {
   lcd->fillScreen(colour);
+  drawn(colour == 0);
 }
 
 // Every LCD pixel the rectangle touches.
@@ -72,8 +91,10 @@ void Lcd154Panel::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t 
     return;
   const int x0 = max(0, x / SHRINK), x1 = min(LCD_W - 1, (x + w - 1) / SHRINK);
   const int y0 = max(0, y / SHRINK), y1 = min(LCD_H - 1, (y + h - 1) / SHRINK);
-  if (x0 <= x1 && y0 <= y1)
+  if (x0 <= x1 && y0 <= y1) {
     lcd->fillRect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, colour);
+    drawn(colour == 0);
+  }
 }
 
 // Each LCD pixel the bitmap touches gets the average of the panel pixels of its 2x2 block that the bitmap covers.
@@ -106,6 +127,8 @@ void Lcd154Panel::draw16bitRGBBitmap(int16_t x, int16_t y, const uint16_t *bitma
     }
     if (++filled == PUSH_ROWS || ty == ty1) {
       lcd->draw16bitRGBBitmap(tx0, pushTop, rows, n, filled);
+      if (allBlack)
+        drawn(std::all_of(rows, rows + n * filled, [](uint16_t c) { return c == 0; }));
       pushTop = ty + 1;
       filled = 0;
     }
@@ -122,6 +145,7 @@ void Lcd154Panel::setTextSize(uint8_t size) {
   lcd->setTextSize(size > 1 ? size / SHRINK : 1);
 }
 size_t Lcd154Panel::write(uint8_t c) {
+  drawn(false);
   return lcd->write(c);
 }
 #endif

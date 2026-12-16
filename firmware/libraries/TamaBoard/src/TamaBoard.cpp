@@ -485,8 +485,6 @@ void writeByte(const char *key, uint8_t value) {
 bool boardNeedsFirstRunSetup() {
 #ifdef TAMA_BOARD_DEVKIT
   return false;  // no touch screen to calibrate, and the TFT's direction is fixed in DevkitPanel
-#elif defined(TAMA_BOARD_LCD154)
-  return false;  // its touch screen is not used yet, so there is nothing to calibrate
 #else
   return readByte("setupdone", 0) == 0 && !hasKey("touchaff");
 #endif
