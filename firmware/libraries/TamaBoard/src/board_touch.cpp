@@ -30,6 +30,9 @@ bool touchBegin() {
 #ifdef TAMA_BOARD_DEVKIT
   Serial.println("[touch] this board has no touch screen");
   return false;  // stays offline: every other function here then does nothing
+#elif defined(TAMA_BOARD_LCD154)
+  Serial.println("[touch] not used on this board yet");  // its CST816 comes later
+  return false;
 #endif
   chip.setPins(TP_RST, TP_INT);
   if (!chip.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {

@@ -8,6 +8,7 @@
 #include "es8311/es8311.h"
 
 #ifndef TAMA_BOARD_DEVKIT
+#ifndef TAMA_BOARD_LCD154
 
 // ---- AXP2101 registers used here ----------------------------------------------------------------------------------
 namespace {
@@ -139,6 +140,133 @@ RawKeys boardReadKeys() {
   k.c = digitalRead(PIN_BTN_C) == LOW;
   return k;
 }
+
+#else  // TAMA_BOARD_LCD154: no power chip; the battery on an ADC pin, the power held on by a GPIO, three keys on GPIOs
+
+#include <driver/usb_serial_jtag.h>
+
+namespace {
+constexpr uint32_t AMP_SETTLE_MS = 30;  // after the codec starts, before the speaker amplifier is switched on
+constexpr int BATTERY_DIVIDER = 3;      // the ADC sees a third of the cell (Waveshare's factory code)
+constexpr int CELL_PRESENT_MV = 2800;   // below this no cell is fitted (or it is flat beyond use)
+
+// The PWR key switches the regulator on only while it is held; PIN_BAT_EN keeps it on after that. So it goes high before setup() runs,
+// and it is held through a software restart (a game switch, the menu's restart): released there, the power would drop on battery.
+struct PowerHold {
+  PowerHold() {
+    gpio_hold_dis((gpio_num_t)PIN_BAT_EN);
+    gpio_set_direction((gpio_num_t)PIN_BAT_EN, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)PIN_BAT_EN, 1);
+    gpio_hold_en((gpio_num_t)PIN_BAT_EN);
+  }
+} powerHold;
+
+// The cell's charge from its voltage at rest: a typical lithium cell's curve, in 10 % steps from 3.30 V to 4.15 V.
+int percentFromMillivolts(int mv) {
+  static const uint16_t curve[11] = {3300, 3550, 3650, 3700, 3740, 3780, 3830, 3890, 3960, 4050, 4150};
+  if (mv <= curve[0])
+    return 0;
+  for (int i = 1; i < 11; i++) {
+    if (mv < curve[i])
+      return (i - 1) * 10 + (mv - curve[i - 1]) * 10 / (curve[i] - curve[i - 1]);
+  }
+  return 100;
+}
+
+int batteryMillivolts() {
+  uint32_t sum = 0;
+  for (int i = 0; i < 4; i++)
+    sum += analogReadMilliVolts(PIN_BAT_ADC);
+  return (int)(sum / 4) * BATTERY_DIVIDER;
+}
+
+bool usbPowered() {
+  // The charger's status pin is low while it charges; a full cell on USB reads like no USB, unless a computer is talking to the port.
+  return digitalRead(PIN_CHG_STAT) == LOW || usb_serial_jtag_is_connected();
+}
+}  // namespace
+
+// No power chip: register 0 is made up from the readings above (bit 3 a cell is fitted, bit 5 USB power), so the power saver and
+// everyone else who reads it see the same as on the 2.16. Everything else reads 0.
+uint8_t pmuRead(uint8_t reg) {
+  if (reg != 0x00)
+    return 0;
+  return (uint8_t)((batteryMillivolts() >= CELL_PRESENT_MV ? 0x08 : 0) | (usbPowered() ? 0x20 : 0));
+}
+void pmuWrite(uint8_t, uint8_t) {}
+
+BatteryStatus pmuReadBattery() {
+  BatteryStatus b;
+  b.millivolts = (uint16_t)batteryMillivolts();
+  b.present = b.millivolts >= CELL_PRESENT_MV;
+  b.vbus = usbPowered();
+  b.charging = digitalRead(PIN_CHG_STAT) == LOW;
+  b.percent = b.present ? (int8_t)percentFromMillivolts(b.millivolts) : -1;
+  return b;
+}
+
+void pmuReadPowerReasons(uint8_t *on, uint8_t *off) {
+  *on = 0;
+  *off = 0;
+}
+
+// Lets go of the power: on battery everything goes dark (PWR switches it on again). On USB it stays powered: the caller goes on to
+// deep sleep.
+void pmuSoftOff() {
+  gpio_hold_dis((gpio_num_t)PIN_BAT_EN);
+  gpio_set_level((gpio_num_t)PIN_BAT_EN, 0);
+}
+
+// The same light-sleep leftover as on the 2.16 (see there): A and C are the wake-up pins here too.
+bool boardKeysNoInterrupt() {
+  bool left = false;
+  for (const int pin : {PIN_BTN_A, PIN_BTN_C}) {
+    if (GPIO.pin[pin].int_type || GPIO.pin[pin].int_ena)
+      left = true;
+    gpio_intr_disable((gpio_num_t)pin);
+    gpio_set_intr_type((gpio_num_t)pin, GPIO_INTR_DISABLE);
+  }
+  return left;
+}
+
+void boardKeyPinState(int *typeA, int *enableA, int *typeC, int *enableC) {
+  *typeA = GPIO.pin[PIN_BTN_A].int_type;
+  *enableA = GPIO.pin[PIN_BTN_A].int_ena;
+  *typeC = GPIO.pin[PIN_BTN_C].int_type;
+  *enableC = GPIO.pin[PIN_BTN_C].int_ena;
+}
+
+void boardBegin() {
+  int typeA, enableA, typeC, enableC;
+  boardKeyPinState(&typeA, &enableA, &typeC, &enableC);
+  if (boardKeysNoInterrupt())
+    Serial.printf("[board] key pins had interrupt settings left from before this start (A type %d enable %d, C type %d enable %d): "
+                  "cleared\n", typeA, enableA, typeC, enableC);
+  Wire.begin(IIC_SDA, IIC_SCL);
+  Wire.setClock(400000);
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0)
+      Serial.printf("[i2c] device at 0x%02x\n", addr);
+  }
+  pinMode(PIN_CHG_STAT, INPUT_PULLUP);
+  analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
+  pinMode(PIN_BTN_A, INPUT_PULLUP);
+  pinMode(PIN_BTN_B, INPUT_PULLUP);
+  pinMode(PIN_BTN_C, INPUT_PULLUP);
+  const BatteryStatus b = pmuReadBattery();
+  Serial.printf("[power] cell %u mV (%s), charging %d, USB %d\n", b.millivolts, b.present ? "fitted" : "none", b.charging, b.vbus);
+}
+
+RawKeys boardReadKeys() {
+  RawKeys k;
+  k.a = digitalRead(PIN_BTN_A) == LOW;
+  k.b = digitalRead(PIN_BTN_B) == LOW;
+  k.c = digitalRead(PIN_BTN_C) == LOW;
+  return k;
+}
+
+#endif  // TAMA_BOARD_LCD154
 
 static es8311_handle_t codec = NULL;
 static uint32_t codecRate = 0;
@@ -357,6 +485,8 @@ void writeByte(const char *key, uint8_t value) {
 bool boardNeedsFirstRunSetup() {
 #ifdef TAMA_BOARD_DEVKIT
   return false;  // no touch screen to calibrate, and the TFT's direction is fixed in DevkitPanel
+#elif defined(TAMA_BOARD_LCD154)
+  return false;  // its touch screen is not used yet, so there is nothing to calibrate
 #else
   return readByte("setupdone", 0) == 0 && !hasKey("touchaff");
 #endif
