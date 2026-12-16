@@ -338,6 +338,12 @@ static void drawFrameMixed(int solid, uint8_t white) {
 }
 
 void bezelUpdate(bool screenLit) {
+  if (displayStretch()) {  // the picture fills the panel: there is no frame to paint (display.h)
+    flashStartMs = 0;
+    flashStepShown = -1;
+    bezelOn = false;
+    return;  // (bezelDirty stays: the frame is painted when the stretch is turned off)
+  }
   const uint32_t start = flashStartMs;
   if (start) {
     const uint32_t elapsed = millis() - start;

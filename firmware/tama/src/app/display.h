@@ -21,6 +21,13 @@ bool displayAllocFrameCopy();  // the "previous frame" copy in PSRAM (allocated 
 // Is the handheld's own screen showing? (Stay-awake draws it even when the game turned its display off.)
 // In "Timer" screen mode a screen the game lights by itself (no key press, no sound) is kept dark, see below.
 bool panelOn();
+// Settings > Stretch to fit (NVS "stretch", off unless turned on): the game's picture fills the whole panel, 3.75 panel pixels to one
+// of the toy's (every fourth panel pixel and row is doubled), and nothing is drawn round it: no border, no battery meter.
+bool displayStretch();
+void displaySetStretch(bool on);
+// The finger on the game's picture, in the places the picture has without the stretch (layout.h): what every reader of the game's
+// touches works with. False: no finger.
+bool displayGameTouch(int *x, int *y);
 bool displayPictureLit();   // the game's screen is lit and its picture has been painted since it came on
 bool displayPaintHidden();  // the screen is coming on and being painted with the panel's brightness at nothing (display.cpp)
 void displayResumeOutOfSight();  // a menu closed over a classic game or the Tama-Go: the repaint after it is done out of sight

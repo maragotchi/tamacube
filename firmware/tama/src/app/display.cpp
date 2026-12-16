@@ -141,6 +141,71 @@ bool displayBegin() {
   return ok;
 }
 
+// ---- stretch to fit ---------------------------------------------------------------------------------------------------------------
+// Every picture is still made 384 wide, a band of BAND_DST rows at a time, with all that is drawn over it (hearts, notices). Only the
+// last step differs: the band goes to the panel 5 pixels for every 4, and 5 rows for every 4, from the panel's left edge.
+// The panel takes only windows that start on an even row and have an even number of rows (the CO5300 writes 2 x 2 pixels; a band
+// of 15 rows left a dark line at every band, the owner's photo of 13 December). So the bands take turns: 16 rows, then 14, each
+// from its own 12 rows of the picture, and a pair is 30 rows as before.
+static int8_t stretchState = -1;  // -1: not read from the settings yet
+static uint16_t *stretchBand = nullptr;
+constexpr int STRETCH_ROWS = BAND_DST * 5 / 4, STRETCH_ROWS_MOST = STRETCH_ROWS + 1;
+static_assert(LCD_PX * 5 / 4 == LCD_WIDTH && LCD_PX % 4 == 0 && BAND_DST % 4 == 0 && LCD_WIDTH == LCD_HEIGHT && STRETCH_ROWS % 2 == 1 && (LCD_PX / BAND_DST) % 2 == 0, "the stretch is 5 for 4");
+
+bool displayStretch() {
+  if (stretchState < 0)
+    stretchState = prefs.getBool("stretch", false) ? 1 : 0;
+  return stretchState == 1;
+}
+
+void displaySetStretch(bool on) {
+  stretchState = on ? 1 : 0;
+  prefs.putBool("stretch", on);
+  bezelDirty = true;
+  batteryMeterInvalidate();
+}
+
+bool displayGameTouch(int *x, int *y) {
+  if (!touchRead(x, y))
+    return false;
+  if (displayStretch()) {
+    *x = LCD_X0 + *x * 4 / 5;
+    *y = LCD_Y0 + *y * 4 / 5;
+  }
+  return true;
+}
+
+// One band of the picture (displayBand, LCD_PX wide, BAND_DST rows, `top` rows down the picture) to the panel.
+static void pushGameBand(int top) {
+  if (displayStretch() && !stretchBand)
+    stretchBand = (uint16_t *)heap_caps_malloc((size_t)LCD_WIDTH * STRETCH_ROWS_MOST * 2, MALLOC_CAP_DMA);
+  if (!displayStretch() || !stretchBand) {
+    gfx->draw16bitRGBBitmap(LCD_X0, LCD_Y0 + top, displayBand, LCD_PX, BAND_DST);
+    return;
+  }
+  const int band = top / BAND_DST;
+  const int rows = band % 2 ? STRETCH_ROWS - 1 : STRETCH_ROWS + 1;  // 14 or 16
+  const int y0 = band * STRETCH_ROWS + band % 2;                   // even: 0, 16, 30, 46, ...
+  int before = -1;
+  for (int r = 0; r < rows; r++) {
+    uint16_t *out = stretchBand + (size_t)r * LCD_WIDTH;
+    const int from = r * BAND_DST / rows;
+    if (from == before) {  // the same row of the picture again
+      memcpy(out, out - LCD_WIDTH, LCD_WIDTH * 2);
+      continue;
+    }
+    before = from;
+    const uint16_t *in = displayBand + (size_t)from * LCD_PX;
+    for (int x = 0; x < LCD_PX; x += 4, in += 4, out += 5) {
+      out[0] = out[1] = in[0];
+      out[2] = in[1];
+      out[3] = in[2];
+      out[4] = in[3];
+    }
+  }
+  gfx->draw16bitRGBBitmap(0, y0, stretchBand, LCD_WIDTH, rows);
+}
+
 bool displayAllocBand() {
   if (!displayBand)
     displayBand = (uint16_t *)heap_caps_malloc(LCD_PX * BAND_DST * 2, MALLOC_CAP_DMA);
@@ -343,7 +408,7 @@ static void renderTamago(bool force) {
       if (g == BANDS - 1)
         captureComplete = true;
     }
-    gfx->draw16bitRGBBitmap(LCD_X0, LCD_Y0 + top, displayBand, LCD_PX, BAND_DST);
+    pushGameBand(top);
   }
   memcpy(previous, picture, sizeof previous);
   memcpy(previousIcons, icons, sizeof icons);
@@ -435,7 +500,7 @@ static void renderE0c6(bool force) {
       if (g == BANDS - 1)
         captureComplete = true;
     }
-    gfx->draw16bitRGBBitmap(LCD_X0, LCD_Y0 + top, displayBand, LCD_PX, BAND_DST);
+    pushGameBand(top);
   }
   memcpy(previous, picture, sizeof previous);
   memcpy(previousIcons, icons, sizeof icons);
@@ -579,7 +644,7 @@ void renderLcd(bool force) {
     if (!panelOn() && !captureNow) {  // the screen timer turned it off: black once, then nothing to draw
       bezelUpdate(false);
       if (!monoPaintedDark || force)
-        gfx->fillRect(LCD_X0, LCD_Y0, LCD_PX, LCD_PX, RGB565_BLACK);
+        displayStretch() ? gfx->fillRect(0, 0, LCD_WIDTH, LCD_HEIGHT, RGB565_BLACK) : gfx->fillRect(LCD_X0, LCD_Y0, LCD_PX, LCD_PX, RGB565_BLACK);
       monoPaintedDark = true;
       return;
     }
@@ -630,7 +695,7 @@ void renderLcd(bool force) {
       if (g == BANDS - 1)
         captureComplete = true;
     }
-    gfx->draw16bitRGBBitmap(LCD_X0, LCD_Y0 + g * BAND_DST, displayBand, LCD_PX, BAND_DST);
+    pushGameBand(g * BAND_DST);
   }
   hidePainting(false);
 }

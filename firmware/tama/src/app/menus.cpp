@@ -911,6 +911,7 @@ enum SettingsRow {
   ROW_LANGUAGE,  // the Japanese classic games with English words only (e0c6_text.h): English or the game's own Japanese (the owner, 1 December)
   ROW_CPU_SPEED,  // the Angel only: the toy's processor at its own speed, or fast menus (the owner, 2 December)
   ROW_TOUCH_OFF,  // the 4U and 4U+ only: "Disable touch screen", no store point from a finger on the screen (the owner, 28 November)
+  ROW_STRETCH,  // "Stretch to fit": the picture over the whole panel, no frame (display.h; the owner, 13 December)
   ROW_BEZEL,
   ROW_BEZEL_LEVEL,
   ROW_BEZEL_SHARED,  // the border and its brightness for this game only, or one for every game
@@ -1012,12 +1013,14 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
   uiSetTarget(canvas);
   drawPanel(canvas, full);
   menuLookTitle(onSettingsPage ? "Settings" : gameTitle());  // the menu is the game's: its name is the title, and is said once
+  if (!onSettingsPage && displayStretch())  // no frame round a stretched picture: the meter is here, on the game's menu page only
+    batteryMeterDrawInMenu();
   if (onSettingsPage)
     menuLookTitleNote("V" TAMA_EMU32_VERSION);  // version.h: it follows every published build
 
   static const char *const LABELS[ROW_COUNT] = {
       "Game selection", "DLC", "Load figure", "Load files via USB", "Settings", "Power off", "Back",
-      "Screen", "Brightness", "Volume", "Language", "Processor speed", "Disable touch screen", "Border", "Border brightness", "Border for", "Menu colour",
+      "Screen", "Brightness", "Volume", "Language", "Processor speed", "Disable touch screen", "Stretch to fit", "Border", "Border brightness", "Border for", "Menu colour",
       "Shake screenshot", "Screen direction", "Touch calibration", "Tutorial", "Back"};
   keepSelectionShown(selected);
   const int rowH = settingsRowH();
@@ -1070,6 +1073,9 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
         break;
       case ROW_SHAKE_SHOT:
         snprintf(value, sizeof value, "%s", shakeEnabled() ? "On" : "Off");
+        break;
+      case ROW_STRETCH:
+        snprintf(value, sizeof value, "%s", displayStretch() ? "On" : "Off");
         break;
       case ROW_DIRECTION:
         snprintf(value, sizeof value, "%s", boardRotationFlipped() ? "Flipped" : "Normal");
@@ -1253,6 +1259,10 @@ static bool changeSetting(int row) {
       prefs.putUChar(MENU_ACCENT_KEY, menuAccentIndex);
       Serial.printf("[settings] menu colour: %s\n", menuLookAccentName());
       return true;  // everything in the new colour
+    case ROW_STRETCH:
+      displaySetStretch(!displayStretch());
+      Serial.printf("[settings] stretch to fit: %s\n", displayStretch() ? "on" : "off");
+      return false;
     case ROW_SHAKE_SHOT:
       shakeSetEnabled(!shakeEnabled());
       Serial.printf("[settings] shake screenshot: %s\n", shakeEnabled() ? "on" : "off");

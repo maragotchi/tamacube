@@ -49,7 +49,7 @@ void storePointPoll() {
     return;
   lastPoll = ms;
   int x, y;
-  if (!touchRead(&x, &y)) {
+  if (!displayGameTouch(&x, &y)) {
     fingerDown = visited = false;
     return;
   }

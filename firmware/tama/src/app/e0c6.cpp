@@ -421,7 +421,7 @@ static void sensorPoll(bool dark) {
     return;
   lastPoll = ms;
   int x, y;
-  const bool finger = touchRead(&x, &y);
+  const bool finger = displayGameTouch(&x, &y);
   if (finger) {
     if (!knocking)
       knockUntil = ms + KNOCK_MS;

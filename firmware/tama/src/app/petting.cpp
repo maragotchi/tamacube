@@ -409,7 +409,7 @@ static bool readFinger(int *x, int *y) {
     *y = 250;
     return true;
   }
-  return touchRead(x, y);
+  return displayGameTouch(x, y);
 }
 
 void pettingCapturePanel() {
