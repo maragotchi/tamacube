@@ -52,6 +52,27 @@ struct BatteryHistory {
   uint8_t percent[BATTERY_LOG_ENTRIES];
 };
 
+// Key B and the light sleeps below. On the 2.16 it belongs to the power chip and cannot end a sleep (boardReadKeys picks up a tap made in
+// between); on the 1.54 it is a pin like A and C, and ends one as they do: without that a quick press fell between two looks.
+#ifdef TAMA_BOARD_LCD154
+static inline bool keyBUp() {
+  return digitalRead(PIN_BTN_B);
+}
+static inline void keyBWakes() {
+  gpio_wakeup_enable((gpio_num_t)PIN_BTN_B, GPIO_INTR_LOW_LEVEL);
+}
+static inline void keyBWakesNoMore() {
+  gpio_wakeup_disable((gpio_num_t)PIN_BTN_B);
+  gpio_set_intr_type((gpio_num_t)PIN_BTN_B, GPIO_INTR_DISABLE);
+}
+#else
+static inline bool keyBUp() {
+  return true;
+}
+static inline void keyBWakes() {}
+static inline void keyBWakesNoMore() {}
+#endif
+
 void powerAllowSleepOnUsb() {
   forceSleepUntilMs = millis() + FORCED_SLEEP_MS;
   Serial.println("[pwr] light sleep allowed for 40 s even on USB (the USB port may drop while it naps)");
@@ -274,7 +295,7 @@ void powerSaveTick() {
     const bool canSleep =
         lowLoadSince && ms - lowLoadSince > LOW_LOAD_BEFORE_SLEEP_MS && !panelOn() && !displayWebSession() && !audioBusy() && buttonsIdle() &&
         !buttonsInjecting() && ms - bootMs > NO_SLEEP_AFTER_BOOT_MS && (onBattery || ms < forceSleepUntilMs) &&
-        ms - consoleLastInputMs() > NO_SLEEP_AFTER_SERIAL_MS && digitalRead(PIN_BTN_A) && digitalRead(PIN_BTN_C);
+        ms - consoleLastInputMs() > NO_SLEEP_AFTER_SERIAL_MS && digitalRead(PIN_BTN_A) && digitalRead(PIN_BTN_C) && keyBUp();
     setSleepHardware(canSleep || ampHeld, canSleep);
     const uint64_t before = esp_timer_get_time();
     uint64_t after;
@@ -282,6 +303,7 @@ void powerSaveTick() {
       esp_sleep_enable_timer_wakeup(LIGHT_SLEEP_US);
       gpio_wakeup_enable((gpio_num_t)PIN_BTN_A, GPIO_INTR_LOW_LEVEL);
       gpio_wakeup_enable((gpio_num_t)PIN_BTN_C, GPIO_INTR_LOW_LEVEL);
+      keyBWakes();
       esp_sleep_enable_gpio_wakeup();
       esp_light_sleep_start();
       // The low-level wake-up left the buttons' pins with a level interrupt that stays armed once the board is awake: a held button then raises it over and over
@@ -291,6 +313,7 @@ void powerSaveTick() {
       gpio_wakeup_disable((gpio_num_t)PIN_BTN_A);
       gpio_wakeup_disable((gpio_num_t)PIN_BTN_C);
       boardKeysNoInterrupt();
+      keyBWakesNoMore();
       esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
       after = esp_timer_get_time();
       sleeps++;
@@ -509,7 +532,7 @@ void powerIdleStep(bool toyAsleep, bool rest) {
     slow = false;
   }
   const bool canSleep = settled && onBattery && !panelOn() && !displayWebSession() && buttonsIdle() && !buttonsInjecting() &&
-                        ms - consoleLastInputMs() > NO_SLEEP_AFTER_SERIAL_MS && digitalRead(PIN_BTN_A) && digitalRead(PIN_BTN_C);
+                        ms - consoleLastInputMs() > NO_SLEEP_AFTER_SERIAL_MS && digitalRead(PIN_BTN_A) && digitalRead(PIN_BTN_C) && keyBUp();
   // The toy also wakes by itself every few minutes (its clock chip's alarm) with its screen dark: on battery the panel stays off then too.
   const bool dark = onBattery && !panelOn() && !displayWebSession() && buttonsIdle();
   setSleepHardware(canSleep || ampHeld, canSleep || dark);
@@ -523,12 +546,14 @@ void powerIdleStep(bool toyAsleep, bool rest) {
   esp_sleep_enable_timer_wakeup(LIGHT_SLEEP_US);
   gpio_wakeup_enable((gpio_num_t)PIN_BTN_A, GPIO_INTR_LOW_LEVEL);
   gpio_wakeup_enable((gpio_num_t)PIN_BTN_C, GPIO_INTR_LOW_LEVEL);
+  keyBWakes();
   esp_sleep_enable_gpio_wakeup();
   esp_light_sleep_start();
   gpio_wakeup_disable((gpio_num_t)PIN_BTN_A);  // see powerSaveTick: a level interrupt left armed reboots the board on a held key
   gpio_wakeup_disable((gpio_num_t)PIN_BTN_C);
   gpio_set_intr_type((gpio_num_t)PIN_BTN_A, GPIO_INTR_DISABLE);
   gpio_set_intr_type((gpio_num_t)PIN_BTN_C, GPIO_INTR_DISABLE);
+  keyBWakesNoMore();
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
   lightSleepTotalUs += esp_timer_get_time() - before;
 }
@@ -598,18 +623,20 @@ void powerMonoStep(bool dark, bool caughtUp) {
     windowIdleUs = 0;
   }
   const bool canSleep = settled && caughtUp && onBattery && buttonsIdle() && !buttonsInjecting() && ms - consoleLastInputMs() > NO_SLEEP_AFTER_SERIAL_MS &&
-                        digitalRead(PIN_BTN_A) && digitalRead(PIN_BTN_C);
+                        digitalRead(PIN_BTN_A) && digitalRead(PIN_BTN_C) && keyBUp();
   setSleepHardware(canSleep || ampHeld, dark && !displayWebSession());
   const uint64_t before = esp_timer_get_time();
   if (canSleep) {
     esp_sleep_enable_timer_wakeup(LIGHT_SLEEP_US);
     gpio_wakeup_enable((gpio_num_t)PIN_BTN_A, GPIO_INTR_LOW_LEVEL);
     gpio_wakeup_enable((gpio_num_t)PIN_BTN_C, GPIO_INTR_LOW_LEVEL);
+    keyBWakes();
     esp_sleep_enable_gpio_wakeup();
     esp_light_sleep_start();
     gpio_wakeup_disable((gpio_num_t)PIN_BTN_A);  // see powerSaveTick: a level interrupt left armed reboots the board on a held key
     gpio_wakeup_disable((gpio_num_t)PIN_BTN_C);
     boardKeysNoInterrupt();
+    keyBWakesNoMore();
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
     lightSleepTotalUs += esp_timer_get_time() - before;
   } else {
@@ -670,17 +697,19 @@ void powerMenuRest() {
     gfx->displayOff();
     menuPanelAsleep = true;
   }
-  if (!(onBattery || ms < forceSleepUntilMs) || !digitalRead(PIN_BTN_A) || !digitalRead(PIN_BTN_C))
+  if (!(onBattery || ms < forceSleepUntilMs) || !digitalRead(PIN_BTN_A) || !digitalRead(PIN_BTN_C) || !keyBUp())
     return;
   const uint64_t before = esp_timer_get_time();
   esp_sleep_enable_timer_wakeup(MENU_SLEEP_US);
   gpio_wakeup_enable((gpio_num_t)PIN_BTN_A, GPIO_INTR_LOW_LEVEL);
   gpio_wakeup_enable((gpio_num_t)PIN_BTN_C, GPIO_INTR_LOW_LEVEL);
+  keyBWakes();
   esp_sleep_enable_gpio_wakeup();
   esp_light_sleep_start();
   gpio_wakeup_disable((gpio_num_t)PIN_BTN_A);  // see powerSaveTick: a level interrupt left armed reboots the board on a held key
   gpio_wakeup_disable((gpio_num_t)PIN_BTN_C);
   boardKeysNoInterrupt();
+  keyBWakesNoMore();
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
   lightSleepTotalUs += esp_timer_get_time() - before;
 }

@@ -50,4 +50,15 @@ void boardLoadingBeforeRestart() {
 #ifdef LCD_CS
   gpio_hold_en((gpio_num_t)LCD_CS);  // high: the panel ignores whatever the bus's pins do while the chip restarts
 #endif
+#ifdef TAMA_BOARD_LCD154
+  // The LCD keeps its picture, but the backlight is a PWM of this chip's, which stops in a restart: the loading screen went black for a
+  // moment. A pin can only be held fully on or off, so it is held on where the light is set above half; a dimmer one goes out for that
+  // moment, as a flash of full light would be worse. Lcd154Panel::begin takes the pin back.
+  boardLoadingState.light = (uint8_t)min<uint32_t>(ledcRead(LCD_BL), 255);
+  if (boardLoadingState.light >= 128) {
+    ledcWrite(LCD_BL, 255);
+    delay(1);  // the new level starts with the next PWM period
+    gpio_hold_en((gpio_num_t)LCD_BL);
+  }
+#endif
 }

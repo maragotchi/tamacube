@@ -2,6 +2,7 @@
 
 #ifdef TAMA_BOARD_LCD154
 #include <TamaBoard.h>
+#include <driver/gpio.h>
 
 #include <algorithm>
 
@@ -31,7 +32,12 @@ uint16_t rows[LCD_W * PUSH_ROWS];
 
 bool Lcd154Panel::begin() {
   ledcAttach(LCD_BL, BACKLIGHT_HZ, BACKLIGHT_BITS);
-  ledcWrite(LCD_BL, 0);  // dark until the app sets its brightness: whatever the LCD holds at power-on is not shown
+  // Dark until the app sets its brightness: whatever the LCD holds at power-on is not shown. With a loading screen kept through a restart
+  // the light goes on as it was (boardLoadingBeforeRestart may hold the pin on until here).
+  level = boardPanelKeepPicture() ? boardLoadingState.light : 0;
+  applyLight();
+  delay(1);  // the PWM runs before the pin is let go
+  gpio_hold_dis((gpio_num_t)LCD_BL);
   if (!lcd->begin(LCD_SPI_HZ))
     return false;
   lcd->setTextWrap(false);

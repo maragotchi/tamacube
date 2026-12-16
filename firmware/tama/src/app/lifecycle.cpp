@@ -76,6 +76,9 @@ void lifecycleHandOver(bool meetsRom, const char *title) {
   prefs.putString("ldname", title);  // its loading screen, as after a switch
   Serial.flush();
   esp_ota_set_boot_partition(p);
+#ifdef TAMA_BOARD_LCD154
+  boardLoadingBeforeRestart();  // its LCD's reset line is pulled low on the board: not held, the restart would clear the loading screen
+#endif
   esp_restart();
 #endif
 }
@@ -395,7 +398,12 @@ void lifecyclePowerOff() {
   delay(100);
   pmuSoftOff();  // on battery everything goes dark; B wakes it
   delay(2000);
+#ifdef TAMA_BOARD_LCD154  // here B is a pin as well
+  Serial.println("[power] still powered (USB): deep sleep, any key wakes it");
+  esp_sleep_enable_ext1_wakeup((1ULL << PIN_BTN_A) | (1ULL << PIN_BTN_B) | (1ULL << PIN_BTN_C), ESP_EXT1_WAKEUP_ANY_LOW);
+#else
   Serial.println("[power] still powered (USB): deep sleep, A or C wakes it");
   esp_sleep_enable_ext1_wakeup((1ULL << PIN_BTN_A) | (1ULL << PIN_BTN_C), ESP_EXT1_WAKEUP_ANY_LOW);
+#endif
   esp_deep_sleep_start();
 }

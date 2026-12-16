@@ -154,9 +154,9 @@ constexpr int CELL_PRESENT_MV = 2800;   // below this no cell is fitted (or it i
 // and it is held through a software restart (a game switch, the menu's restart): released there, the power would drop on battery.
 struct PowerHold {
   PowerHold() {
-    gpio_hold_dis((gpio_num_t)PIN_BAT_EN);
+    gpio_set_level((gpio_num_t)PIN_BAT_EN, 1);  // high before the hold from the last run lets go: no gap on battery
     gpio_set_direction((gpio_num_t)PIN_BAT_EN, GPIO_MODE_OUTPUT);
-    gpio_set_level((gpio_num_t)PIN_BAT_EN, 1);
+    gpio_hold_dis((gpio_num_t)PIN_BAT_EN);
     gpio_hold_en((gpio_num_t)PIN_BAT_EN);
   }
 } powerHold;
@@ -180,15 +180,39 @@ int batteryMillivolts() {
   return (int)(sum / 4) * BATTERY_DIVIDER;
 }
 
+// No pin sees the USB power itself, and the charger's status pin only says "charging": with a full cell the device would take itself to
+// be on battery. A computer is noticed by its USB traffic. A wall charger joins the two data lines together: the chip pulls D+ up (as
+// every USB device does), and then D- is up as well. On a computer, or with nothing plugged in, D- is down.
+bool chargerOnDataLines() {
+  constexpr gpio_num_t DM = GPIO_NUM_19, DP = GPIO_NUM_20;  // the chip's fixed USB pins; only looked at, the USB port keeps them
+  gpio_input_enable(DM);
+  gpio_input_enable(DP);
+  gpio_pulldown_en(DM);  // weak: nothing plugged in reads as down
+  delayMicroseconds(20);
+  for (int i = 0; i < 8; i++) {  // both up at once is no USB signal: every look has to see it
+    if (!gpio_get_level(DM) || !gpio_get_level(DP))
+      return false;
+    delayMicroseconds(10);
+  }
+  return true;
+}
+
+// Bit 0 the charger charges, bit 1 a computer talks to the port, bit 2 a wall charger on the data lines.
+uint8_t powerSigns() {
+  return (uint8_t)((digitalRead(PIN_CHG_STAT) == LOW ? 1 : 0) | (usb_serial_jtag_is_connected() ? 2 : 0) | (chargerOnDataLines() ? 4 : 0));
+}
+
 bool usbPowered() {
-  // The charger's status pin is low while it charges; a full cell on USB reads like no USB, unless a computer is talking to the port.
-  return digitalRead(PIN_CHG_STAT) == LOW || usb_serial_jtag_is_connected();
+  return powerSigns() != 0;
 }
 }  // namespace
 
 // No power chip: register 0 is made up from the readings above (bit 3 a cell is fitted, bit 5 USB power), so the power saver and
-// everyone else who reads it see the same as on the 2.16. Everything else reads 0.
+// everyone else who reads it see the same as on the 2.16. Register 1 is what the USB bit was made from (powerSigns), for the battery's
+// status line. Everything else reads 0.
 uint8_t pmuRead(uint8_t reg) {
+  if (reg == 0x01)
+    return powerSigns();
   if (reg != 0x00)
     return 0;
   return (uint8_t)((batteryMillivolts() >= CELL_PRESENT_MV ? 0x08 : 0) | (usbPowered() ? 0x20 : 0));
@@ -211,16 +235,19 @@ void pmuReadPowerReasons(uint8_t *on, uint8_t *off) {
 }
 
 // Lets go of the power: on battery everything goes dark (PWR switches it on again). On USB it stays powered: the caller goes on to
-// deep sleep.
+// deep sleep. The PWR key keeps the power on by itself while it is down, and it is the key that chose "Power off": waits until it is let
+// go, or the deep sleep would start with it down and it would switch the device straight on again.
 void pmuSoftOff() {
   gpio_hold_dis((gpio_num_t)PIN_BAT_EN);
   gpio_set_level((gpio_num_t)PIN_BAT_EN, 0);
+  while (digitalRead(PIN_BTN_B) == LOW)
+    delay(10);
 }
 
-// The same light-sleep leftover as on the 2.16 (see there): A and C are the wake-up pins here too.
+// The same light-sleep leftover as on the 2.16 (see there); here B is a pin and a wake-up key like the other two.
 bool boardKeysNoInterrupt() {
   bool left = false;
-  for (const int pin : {PIN_BTN_A, PIN_BTN_C}) {
+  for (const int pin : {PIN_BTN_A, PIN_BTN_B, PIN_BTN_C}) {
     if (GPIO.pin[pin].int_type || GPIO.pin[pin].int_ena)
       left = true;
     gpio_intr_disable((gpio_num_t)pin);

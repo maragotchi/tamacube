@@ -38,6 +38,9 @@ struct BoardLoadingState {
   uint32_t magic;   // BOARD_LOADING_MAGIC while the loading screen is on the panel
   int32_t drawnW;   // how much of the bar is filled on the panel
   char shown[40];   // the words on it
+#ifdef TAMA_BOARD_LCD154
+  uint8_t light;    // the backlight's level (0-255), for the next app's start
+#endif
 };
 extern BoardLoadingState boardLoadingState;
 
