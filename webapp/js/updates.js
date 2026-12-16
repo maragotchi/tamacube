@@ -1,5 +1,6 @@
 // Where firmware comes from: the copy shipped with this page (web/firmware/) or a GitHub repository's web/firmware/ folder.
-// Both have a manifest.json: {version, built, offsets, files: {name: {bytes, md5}}}.
+// Both have a manifest.json: {version, built, device, offsets, files: {name: {bytes, md5}}}. The folder itself is the 2.16's release; another
+// device's is in a folder of its own inside it (devices.js), which `source.folder` names.
 import { md5 } from "./checksums.js";
 
 const SETTINGS_KEY = "tama-emu32-update-source";
@@ -24,9 +25,9 @@ export function loadSource(config) {
 function baseUrl(source) {
   if (source.mode === "github" && source.repo) {
     const path = source.path.replace(/^\/+|\/+$/g, "");
-    return `https://raw.githubusercontent.com/${source.repo}/${source.branch}/${path}/`;
+    return `https://raw.githubusercontent.com/${source.repo}/${source.branch}/${path}/${source.folder || ""}`;
   }
-  return new URL("firmware/", location.href).href;
+  return new URL("firmware/" + (source.folder || ""), location.href).href;
 }
 
 export async function fetchManifest(source) {

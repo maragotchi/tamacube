@@ -13,12 +13,14 @@ runs the newest scripts (with the plain server Chrome kept old copies of the pag
 `localhost` / `127.0.0.1`.
 
 To try the page without a board: http://127.0.0.1:8210/?fake (a pretend board in memory, `js/fake-board.js`); `?fake=tamago`, `?fake=idl`,
-`?fake=p1_japan` ... make that game the one "playing".
+`?fake=p1_japan` ... make that game the one "playing"; `?fake&device=lcd154` is a 1.54.
 
 ## Home
 
-1. **Install Tamacube**: writes the release in `firmware/` to the board (bootloader, partition table, the Tamagotchi, Meets / On and Pix apps, and
-   the Smart app where `firmware/smart.bin` is there). No microSD card is needed for this. Before writing:
+1. **Install Tamacube**: writes the release for the device to it: `firmware/` for the 2.16 (bootloader, partition table, the Tamagotchi, Meets / On
+   and Pix apps, and the Smart app where `firmware/smart.bin` is there), `firmware/lcd154/` for the 1.54 (no Pix and Smart apps). The chips of
+   the two are the same, so the page looks for the small chips around it, which sit on different pins (`js/find-device.js`), and asks "Which
+   device do you have?" only when that does not tell. For the update notice the firmware says which one it is (`js/devices.js`). No microSD card is needed for this. Before writing:
    * a board that already reports this release's version (or a newer one) is left alone unless the owner says otherwise;
    * the running game is saved first when the board can confirm that (`S`; not on a Meets / On, where `S` is a test);
    * each part's checksum is read from the chip and only the parts that differ are written (all the same: nothing is written).
