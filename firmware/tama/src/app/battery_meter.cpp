@@ -5,6 +5,7 @@
 #include "bezel.h"
 #include "display.h"
 #include "romcard.h"
+#include "ui.h"
 
 // Where the meter sits: right edge at x = 436, clear of the panel's rounded top-right corner. All values are even:
 // the CO5300 ignores odd drawing windows.
@@ -143,14 +144,8 @@ static void paintCardMark(bool on) {
   markShown = on;
 }
 
-static void drawMeter() {
-  if (!displayBand)
-    return;
-  icon = displayBand;
-  for (int r = 0; r < METER_H; r++) {
-    for (int c = 0; c < METER_W; c++)
-      icon[r * METER_W + c] = bezelBackground(METER_X + c, METER_Y + r);
-  }
+// The meter's picture over what `icon` holds already: the percentage, the cell and its level, the bolt while charging.
+static void composeMeter() {
   const bool known = battery.present && battery.percent >= 0;  // without a gauge reading: "--%" and an empty cell
   char text[8];
   if (known)
@@ -177,12 +172,28 @@ static void drawMeter() {
       drawBitsPass(BOLT, 7, 7, 77, 9, COLOUR_BOLT, pass);
   }
 
+}
+
+static void drawMeter() {
+  if (!displayBand)
+    return;
+  if (displayStretch()) {  // no frame round the picture (display.h): no meter; only the card warning, over the picture
+    if (cardTrouble())
+      paintCardMark(true);
+    return;
+  }
+  icon = displayBand;
+  for (int r = 0; r < METER_H; r++) {
+    for (int c = 0; c < METER_W; c++)
+      icon[r * METER_W + c] = bezelBackground(METER_X + c, METER_Y + r);
+  }
+  composeMeter();
   gfx->draw16bitRGBBitmap(METER_X, METER_Y, icon, METER_W, METER_H);
   paintCardMark(cardTrouble());
 }
 
 static void clearMeter() {
-  if (!displayBand)
+  if (!displayBand || displayStretch())
     return;
   for (int r = 0; r < METER_H; r++) {
     for (int c = 0; c < METER_W; c++)
@@ -190,6 +201,24 @@ static void clearMeter() {
   }
   gfx->draw16bitRGBBitmap(METER_X, METER_Y, displayBand, METER_W, METER_H);
   paintCardMark(false);
+}
+
+// The frame's own meter in the menu's canvas (ui.h), at the place it has in the frame (the owner, 13 December: one design, the same
+// font and the same position as with the border). Only its own pixels are drawn: what the menu has there shows between them.
+void batteryMeterDrawInMenu() {
+  if (!displayBand)
+    return;
+  constexpr uint16_t NOTHING = 0x0821;  // a colour the picture never uses
+  icon = displayBand;
+  for (int i = 0; i < METER_W * METER_H; i++)
+    icon[i] = NOTHING;
+  composeMeter();
+  for (int r = 0; r < METER_H; r++) {
+    for (int c = 0; c < METER_W; c++) {
+      if (icon[r * METER_W + c] != NOTHING)
+        uiFillRect(METER_X + c, METER_Y + r, 1, 1, icon[r * METER_W + c]);
+    }
+  }
 }
 
 // ---- public -------------------------------------------------------------------------------------------------------------

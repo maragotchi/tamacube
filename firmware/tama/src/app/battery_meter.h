@@ -12,6 +12,9 @@ void batteryMeterPaint();
 
 // The strip was painted over (a menu closed, the frame was redrawn): draw it again at the next tick.
 void batteryMeterInvalidate();
+// The frame's meter drawn into the menu's canvas (ui.h), the same picture at the same place as in the frame.
+// For the game's menu page while the picture is stretched (display.h), when no frame holds the meter (the owner, 13 December).
+void batteryMeterDrawInMenu();
 
 // Testing: show a pretend battery for 10 minutes: 0..100 discharging at that percentage, 101..201 charging at n-101.
 void batteryMeterPretend(int value);
