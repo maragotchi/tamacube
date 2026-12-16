@@ -181,7 +181,11 @@ inline bool menuLookCKeyRedraw() {
              MENU_SHEET);
   menuLookCKey(menuCKeyTap, menuCKeyHold, menuCKeyHoldColour);
   uiClipCols(0, UI_W);
+#ifdef TAMA_BOARD_LCD154
+  uiClipCanvasRows(clipTop, clipBottom);  // (what uiClipTop and uiClipBottom gave: the canvas's rows)
+#else
   uiClipRows(clipTop, clipBottom);
+#endif
   return true;
 }
 

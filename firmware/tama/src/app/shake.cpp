@@ -365,7 +365,13 @@ void shakeShootNow() {
 // a hard shaker's limit goes up (fewer screenshots by accident), a gentle one's comes down to where their shakes reach.
 namespace {
 constexpr float CAL_FLOOR_G = 1.8f, CAL_SHARE = 0.7f;
+#ifdef TAMA_BOARD_LCD154
+// Wider: this sensor reads 1.15 g lying on a table, and a hand adds its own trembling: the second shake was counted almost 7 s late (the
+// owner, 16 December).
+constexpr float CAL_STILL_LOW_G = 0.6f, CAL_STILL_HIGH_G = 1.55f;
+#else
 constexpr float CAL_STILL_LOW_G = 0.7f, CAL_STILL_HIGH_G = 1.3f;
+#endif
 constexpr uint32_t CAL_PAUSE_MS = 350;   // held still this long after a shake: the shake is over
 constexpr uint32_t CAL_SETTLE_MS = 100;  // the first readings after the sensor wakes are not settled yet: not counted
 float calTops[SHAKE_CALIBRATE_MOVES], calTop = 0;

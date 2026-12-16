@@ -49,6 +49,14 @@ void uiClipRows(int y0, int y1);
 void uiClipCols(int x0, int x1);
 int uiClipTop();
 int uiClipBottom();
+#ifdef TAMA_BOARD_LCD154
+// The 1.54's menus fill its small screen (ui.cpp): everything above and below takes the menus' own positions and puts them a quarter
+// larger on the canvas. These take the canvas's rows and columns as they are; uiClipTop and uiClipBottom give its rows too.
+void uiClipCanvasRows(int y0, int y1);
+void uiFillCanvasRect(int x, int y, int w, int h, uint16_t colour);
+// A picture of w x h at (x, y) in the menus' positions, enlarged with them: `pixel` gives its colour at a column and row of its own.
+void uiPicture(int x, int y, int w, int h, const std::function<uint16_t(int, int)> &pixel);
+#endif
 
 // Draws rows [y0, y1) of the screen shown again (its UiDrawScope) and pushes them: a part that changes while nothing else does.
 void uiRedrawRows(int y0, int y1);
