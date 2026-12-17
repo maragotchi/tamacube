@@ -111,8 +111,8 @@ static const Version VERSIONS[] = {
     {"m!x Spacy", BOARD_GROUP_MIX, "Spacy", "m!x Spacy"},
 };
 
-// The Meets and On builds, by the word at BOARD_MEETS_BUILD_OFFSET (the same in the owner's translated copies of a build): the
-// twelve dumps the owner has. A build not listed here is a Meets called by its file's name.
+// The Meets, On and Some builds, by the word at BOARD_MEETS_BUILD_OFFSET (the same in the owner's translated copies of a build): the
+// dumps the owner has. A build not listed here is a Meets called by its file's name.
 struct MeetsBuild {
   uint32_t word;
   uint8_t group;
@@ -131,6 +131,8 @@ static const MeetsBuild MEETS_BUILDS[] = {
     {0x001E41C4u, BOARD_GROUP_ON, "Magic", "ON Magic", "v058"},
     {0x001E277Cu, BOARD_GROUP_ON, "Fairy", "ON Fairy", "v057"},
     {0x001DF164u, BOARD_GROUP_ON, "Wonder Garden", "ON Wonder Garden", "v063"},
+    {0x001D7924u, BOARD_GROUP_SOME, "Fairy", "SOME Fairy", "v057"},
+    {0x001D9364u, BOARD_GROUP_SOME, "Magic", "SOME Magic", ""},  // (its version is not known)
 };
 
 static const MeetsBuild *meetsBuild(uint32_t word) {
@@ -216,7 +218,7 @@ void boardGamesSort(BoardGame *games, int n) {
 }
 
 const char *boardGroupName(uint8_t group) {
-  static const char *const NAMES[BOARD_GROUP_COUNT] = {"", "iD L", "iD", "4U", "Plus Color", "P's", "Meets", "ON", "m!x", "Classic", "Smart", "Pix"};
+  static const char *const NAMES[BOARD_GROUP_COUNT] = {"", "iD L", "iD", "4U", "Plus Color", "P's", "Meets", "ON", "SOME", "m!x", "Classic", "Smart", "Pix"};
   return group < BOARD_GROUP_COUNT ? NAMES[group] : "";
 }
 
@@ -230,7 +232,7 @@ static BoardFolder *folders = nullptr;  // in PSRAM where there is some: the Sma
 static int folderCount = 0;
 
 // What boardMakeRomFolders puts in /roms: a folder for each family, in the list's order, and for the games of no family.
-static const char *const ROM_FOLDERS[] = {"iD L", "iD", "4U", "Plus Color", "P's", "Meets", "ON", "Classic", "Tama-Go", "Friends"};
+static const char *const ROM_FOLDERS[] = {"iD L", "iD", "4U", "Plus Color", "P's", "Meets", "ON", "SOME", "Classic", "Tama-Go", "Friends"};
 
 static bool isFolderView(uint8_t view) {
   return view > BOARD_VIEW_FOLDER && view - BOARD_VIEW_FOLDER <= folderCount;

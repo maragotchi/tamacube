@@ -278,13 +278,14 @@ function isGameFile(path) {
 // board gives a game. Its game list shows a game in /roms/iD L under "iD L", as it shows a loose iD L game.
 const FOLDER_OF = { "iD L": "iD L", "iD L E": "iD L", "iD L 15th": "iD L", "Spacey": "iD L", "iD": "iD", "iD Melody": "iD", "4U": "4U", "4U+": "4U",
   "Plus Color": "Plus Color", "Hexagontchi": "Plus Color", "P's": "P's", "Classic": "Classic", "Tama-Go": "Tama-Go", "Friends": "Friends" };
-// A Meets and an On are one kind of game to the board; which it is, is the word at 0x368 of the file (board_games.cpp MEETS_BUILDS).
+// A Meets, an On and a Some are one kind of game to the board; which it is, is the word at 0x368 of the file (board_games.cpp MEETS_BUILDS).
 const ON_BUILDS = new Set([0x001e41c4, 0x001e277c, 0x001df164]);
+const SOME_BUILDS = new Set([0x001d7924, 0x001d9364]);
 const MEETS_BUILD_OFFSET = 0x368;
 function familyFolder(rom) {
   if (!rom.game) return null;
   if (rom.family) return rom.family;   // the board's own word (firmware of 30 November on); below: what an older one leaves to the page
-  if (rom.game === "Meets") return rom.on === undefined ? null : rom.on ? "ON" : "Meets";
+  if (rom.game === "Meets") return rom.meetsKind || null;
   return FOLDER_OF[rom.game] || null;
 }
 // The folder of /roms a loose game belongs in, as the card spells it; null when it is in a folder already, is being played, is another
@@ -342,9 +343,9 @@ async function refresh() {
     known.delete(key);
   }
   for (const f of known.values()) state.roms.push({ path: f.path, game: f.game, device: f.device, size: sizeOf(f) });   // (the game in the chip itself)
-  for (const rom of state.roms) {   // a Meets or an On: kept from the upload, where the file's own bytes said which
-    const on = state.meetsKind.get(rom.path.toLowerCase());
-    if (on !== undefined) rom.on = on;
+  for (const rom of state.roms) {   // a Meets, an On or a Some: kept from the upload, where the file's own bytes said which
+    const kind = state.meetsKind.get(rom.path.toLowerCase());
+    if (kind) rom.meetsKind = kind;
   }
   state.roms.sort((a, b) => familyOrder(a) - familyOrder(b) || baseName(a.path).localeCompare(baseName(b.path), undefined, { sensitivity: "base" }));
   if (noCard) { say("No microSD card found. Put one in, then press Refresh."); return; }
@@ -614,7 +615,7 @@ async function uploadFiles(fileList) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (bytes.length >= MEETS_BUILD_OFFSET + 4) {
         const word = new DataView(bytes.buffer).getUint32(MEETS_BUILD_OFFSET, true);
-        state.meetsKind.set(path.toLowerCase(), ON_BUILDS.has(word));
+        state.meetsKind.set(path.toLowerCase(), ON_BUILDS.has(word) ? "ON" : SOME_BUILDS.has(word) ? "SOME" : "Meets");
       }
       if (files.length > 1) barLabel = `Uploading ${i + 1} of ${files.length}`;
       await state.board.upload(path, bytes, (done) => setProgress("", (before + done) / total * 0.95));

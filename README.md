@@ -11,6 +11,7 @@
 - Tamagotchi P's
 - Tamagotchi Meets: Fairy, Magic, Pastel, Sanrio, Fantasy, Sweets
 - Tamagotchi On: Fairy, Magic, Wonder Garden
+- Tamagotchi Some: Fairy, Magic
 - Tamagotchi P1, P2
 - Tamagotchi Angel
 - Morino, Umino

@@ -11,6 +11,8 @@
 #include "../meets/meets_clockkeep.h"
 #include "../meets/meets_keys.h"
 #include "../meets/meets_sound.h"
+#include <board_games.h>
+
 #include "audio.h"
 #include "battery_meter.h"
 #include "boardtime.h"
@@ -350,7 +352,14 @@ void meetsStart() {
   pageSavedMs = (uint32_t *)heap_caps_calloc(MEETS_NGRAN * 16, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
   if (!pageSavedMs)
     fatalScreen("no memory for Meets");
-  meetsBleAttach(core);
+  // The Some has no Bluetooth: its connection menu offers another Some (infrared) and DOWNLOAD, not the app. No module, so no radio.
+  uint32_t build = 0;
+  if (E->ovl[0])
+    memcpy(&build, E->ovl[0] + BOARD_MEETS_BUILD_OFFSET, sizeof build);
+  if (boardGameGroup("Meets", game.path, nullptr, build) == BOARD_GROUP_SOME)
+    Serial.println("[meets] a Some: no Bluetooth module");
+  else
+    meetsBleAttach(core);
   const uint32_t scanStartMs = millis();
   meets_reset(core);  // finds the hooks in this build's code (meets_fw.c): no list of known builds
   chipGiveBack();

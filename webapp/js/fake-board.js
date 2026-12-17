@@ -58,7 +58,7 @@ export class FakeBoard {
       const name = path.split("/").pop().replace(/\.bin(\.sav)?$/i, "");
       if (/\.bin(\.sav)?$/i.test(path)) this.kinds.set(path, TITLES[name] || (path.startsWith("/roms/Meets/") ? ["ON Magic", "meets"] : null));
     }
-    this.folders = new Set(["/backups", "/borders", "/backups/idl", "/dlc", "/dlc/Games", "/overlays", "/roms", "/roms/iD L", "/roms/iD", "/roms/4U", "/roms/Plus Color", "/roms/P's", "/roms/Meets", "/roms/ON", "/roms/Classic", "/roms/Tama-Go", "/roms/Friends"]);
+    this.folders = new Set(["/backups", "/borders", "/backups/idl", "/dlc", "/dlc/Games", "/overlays", "/roms", "/roms/iD L", "/roms/iD", "/roms/4U", "/roms/Plus Color", "/roms/P's", "/roms/Meets", "/roms/ON", "/roms/SOME", "/roms/Classic", "/roms/Tama-Go", "/roms/Friends"]);
   }
 
   async listAll() {
