@@ -564,15 +564,15 @@ static uint32_t mix_cycles(void)
 
 #include "mixsave.h"
 #include "mixloop.h"
-#include "mixfn.h"
+#include "mixpic.h"
 
-static inline int mix_pc(const Emu *e) { return e->pc == 0x918 || e->pc == 0x990 || e->pc == 0xa98 || mixs_pc(e) || mixl_pc(e) || mixk_pc(e) || mixt_pc(e); }
+static inline int mix_pc(const Emu *e) { return e->pc == 0x918 || e->pc == 0x990 || e->pc == 0xa98 || mixs_pc(e) || mixl_pc(e) || mixk_pc(e) || mixp_pc(e); }
 
 /* At the entry of one of the three: do it (a slice of it) natively. Returns 0 (interpret) if the code there is not ours.
  * `charge`: slices, and their time passes as a stall; 0: the whole call at once, its cycles left in mixd.feat (the PC test). */
 static int mix_try_ex(Emu *e, int charge)
 {
-    if (mixt_pc(e)) return mixt_try(e, charge);     /* the redraw's helper routines (mixfn.h): before the nibble search, which is inside one */
+    if (mixp_pc(e)) return mixp_try(e, charge);     /* the picture helpers (mixpic.h) */
     if (mixs_pc(e)) {                       /* a flash save loop (mixsave.h) */
         if (!mixs_run(e, charge ? MIXS_SLICE : 0xFFFFFFFFu)) return 0;
         if (charge) {
@@ -594,14 +594,14 @@ static int mix_try_ex(Emu *e, int charge)
         return 1;
     }
     if (!mixs.scanned) mixs_scan(e);
-    if (!mixl.scanned) { mixl_scan(e); mixk_scan(e); mixt_scan(e); }
+    if (!mixl.scanned) { mixl_scan(e); mixk_scan(e); mixp_scan(e); }
     const uint32_t y0 = e->r[6] & 0xFF, y1 = e->r[7] & 0xFF, x0 = e->r[8] & 0xFF, x1 = e->r[9] & 0xFF;
     memset(mixd.feat, 0, sizeof mixd.feat);
     if (!(mixjob.active && mixjob.pc == e->pc && mixjob.sp == e->sp && mixjob.y0 == y0 && mixjob.y1 == y1 &&
           mixjob.x0 == x0 && mixjob.x1 == x1)) {
         if (y1 == 0xFF || x1 == 0xFF || !mix_code_ok(e)) { mixjob.active = 0; mixd.refused++; return 0; }   /* a loop that never ends: leave it */
         mixjob.active = 1; mixjob.pc = e->pc; mixjob.sp = e->sp;
-        mixt.ram = 0;                       /* the RAM code is looked at again with each redraw (mixfn.h) */
+        mixp.ram = 0;                       /* the helpers in the RAM are looked at again with each redraw (mixpic.h) */
         mixjob.y0 = y0; mixjob.y1 = y1; mixjob.x0 = x0; mixjob.x1 = x1;
         mixjob.phase = 0; mixjob.y = y0; mixjob.idx = y0 * 128 + x0;
         mixjob.began = e->cycles;

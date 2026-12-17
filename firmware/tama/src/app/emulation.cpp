@@ -946,10 +946,10 @@ static void printStats(uint32_t ms, uint64_t nowUs) {
     static uint32_t lc, lp, lw, lu, lq, lfn, lfi;
     uint32_t c, p, w, u, q, plain, fn, fi;
     mix_get_stats(&c, &p, &w, &u);
-    mix_fn_counts(&fn, &fi);
+    mix_pic_counts(&fn, &fi);
     mix_quick_counts(&q, &plain);
     if (c != lc || w != lw) {
-      Serial.printf("   m!x native: %u draws %u pixels %u flash words, %.0f%% of the time, key answers at once %u, helper routines %u runs %u instructions\n", (unsigned)(c - lc),
+      Serial.printf("   m!x native: %u draws %u pixels %u flash words, %.0f%% of the time, key answers at once %u, picture helpers %u calls %u colours and bytes\n", (unsigned)(c - lc),
                     (unsigned)(p - lp), (unsigned)(w - lw), 100.0 * (u - lu) / (dt * 1e6), (unsigned)(q - lq), (unsigned)(fn - lfn), (unsigned)(fi - lfi));
     }
     lc = c; lp = p; lw = w; lu = u; lq = q; lfn = fn; lfi = fi;
