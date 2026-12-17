@@ -60,7 +60,7 @@ const RomProfile ROM_PROFILES[] = {
 };
 const int ROM_PROFILE_COUNT = sizeof ROM_PROFILES / sizeof ROM_PROFILES[0];
 
-CardRom cardRoms[CARD_ROM_MAX];
+CardRom *cardRoms = nullptr;
 int cardRomCount = 0;
 uint8_t cardPixFiles = 0;
 
@@ -721,6 +721,10 @@ bool cardScan(void (*progress)(int filesSeen, int romsFound)) {
   scanProgress = progress;
   scanFilesSeen = 0;
   cardRomCount = 0;
+  if (!cardRoms)
+    cardRoms = (CardRom *)heap_caps_calloc(CARD_ROM_MAX, sizeof *cardRoms, MALLOC_CAP_SPIRAM);
+  if (!cardRoms)
+    return false;
 #ifdef TAMA_BOARD_DEVKIT
   const int flashProfile = identifyFlashRom();
 #else

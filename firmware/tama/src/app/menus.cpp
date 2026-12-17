@@ -242,7 +242,7 @@ static bool tapOutsidePanel(int ty) {
 // two or more games is one row, opened like a folder.
 constexpr int MAX_ENTRIES = CARD_ROM_MAX + 3;  // the ROMs, the Smart, and the Pix app's two games
 constexpr const char *PIX_GAME_KEY = "pxgame";  // the Pix app's note of which of its games it plays
-static BoardGame entries[MAX_ENTRIES];
+static BoardGame *entries = nullptr;     // MAX_ENTRIES of them, in PSRAM (buildEntries)
 static uint8_t entryGroup[MAX_ENTRIES];  // where each entry is listed: its card folder's view, else its family (boardGameView)
 static int entryCount = 0;
 static int16_t rows[MAX_ENTRIES];        // what the list shows now: an entry's index, or -view for a family's or folder's row (boardGamesView)
@@ -284,6 +284,10 @@ static bool listCardSeen = true;  // the card was there when the list was made
 
 static void buildEntries() {
   entryCount = 0;
+  if (!entries)
+    entries = (BoardGame *)heap_caps_calloc(MAX_ENTRIES, sizeof *entries, MALLOC_CAP_SPIRAM);
+  if (!entries)
+    return;
   for (int i = 0; i < cardRomCount && entryCount < CARD_ROM_MAX; i++) {
     const CardRom &r = cardRoms[i];
     boardGameFill(&entries[entryCount++], ROM_PROFILES[r.profile].title, r.path, r.group, r.build);
