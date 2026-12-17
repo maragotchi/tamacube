@@ -283,7 +283,201 @@ static struct {
     int active, phase;                  /* 0: compose rows, 1: rows to the panel */
     uint32_t pc, sp, y0, y1, x0, x1;
     uint32_t y, idx;
+    int quick;                          /* answers a key press on a quiet screen: passes at a fraction of its time (below) */
+    uint64_t began;                     /* when it began (mixq_key_in_job) */
 } mixjob;
+
+/* ---- a key on a quiet screen: its redraw does not wait (the Meets / On's rule, meets/meets_keys.h) -------------------------------
+ * A redraw passes at the toy's own drawing time, and the picture is complete only at its end: 120-180 ms after the key for one
+ * icon of the menu, 370-400 ms for the menu opening (PC, 14 December), where the game itself needs 20-30 ms. The user wants the
+ * menus quicker than on the toy, and scenes that go faster while keys are spammed are as wanted ("This is by design. This is
+ * NOT a fault", 14 December). So a redraw that answers a key (begun within MIXQ_ANSWER_CYC of a key being given to the game; on
+ * the board the game begins a full-screen redraw 93-119 ms after the key) on a quiet screen passes at MIXQ_PCT of its time.
+ * Quiet: fewer than two redraws of the game's own (begun later than that after a key) in the MIXQ_STILL_CYC before the press
+ * that begins a row of presses (l27.h); within the row only ever switched off.
+ * The board needs its own time for such a redraw, and the game's clock has to pass it: see mix_try.
+ * (Tried and taken out, 14 December: "a key's picture first", the same time owed after the picture. Right on the PC; on the
+ * board it felt no quicker and the user heard a sound fault at the food / item selection.)
+ * 30 MHz: 3,000,000 cycles are 100 ms. */
+#define MIXQ_ANSWER_CYC 6000000u
+#define MIXQ_STILL_CYC 13500000u
+#define MIXQ_PCT 5u
+#define MIXQ_SAME_CYC 1500000u
+static struct {
+    uint32_t quick, plain;              /* redraws that answered a key on a quiet screen / all others, for the board's status line */
+    uint8_t off;                        /* switched off (the PC tests) */
+    uint8_t still;                      /* the row of presses in hand began on a quiet screen */
+    uint64_t own[2], row;               /* when the game's last two own redraws began; the row `still` was judged for */
+    uint32_t slice_paid, slice_toy;     /* the last slice of such a redraw: the time it took, and what it takes on the toy */
+    uint8_t topup;                      /* ... and that slice is to be made up to the board's own time for it (mix_try) */
+    uint8_t nocut;                      /* the PC tests: a key does not cut the redraw under way short (mixq_key_in_job) */
+} mixq;
+uint8_t mix_slice_ran;                  /* a slice of native drawing was done: the board looks at its clock after each (runCpu) */
+void mix_quick_rule(int on) { mixq.off = !on; }   /* the PC tests: on / off */
+void mix_quick_cut(int on) { mixq.nocut = !on; }
+static uint32_t mixq_own_pix, mixq_same_cyc = MIXQ_SAME_CYC;   /* the PC tests: the earlier builds' ways of counting own redraws */
+static uint8_t mixh_all;                                       /* the PC tests: presses are metered on every screen */
+static uint8_t mixh_asleep_only;                               /* the PC tests: only time asleep counts as rest (the earlier builds) */
+void mix_test_rest(int asleep_only) { mixh_asleep_only = (uint8_t)asleep_only; }
+void mix_test_own(uint32_t pix, uint32_t same_cyc, int meter_all) { mixq_own_pix = pix; mixq_same_cyc = same_cyc; mixh_all = (uint8_t)meter_all; }
+/* Is the row of presses in hand on a quiet screen? Judged at the row's first press, within the row only ever switched off. */
+static int mixq_row_still(void)
+{
+    const uint64_t row = l27_key_row_cyc, key = l27_key_cyc;
+    if (mixq.row != row) {
+        mixq.row = row;
+        mixq.still = !(mixq.own[0] && mixq.own[0] <= row && row - mixq.own[0] < MIXQ_STILL_CYC);
+    } else if (mixq.own[0] && mixq.own[0] <= key && key - mixq.own[0] < MIXQ_STILL_CYC) mixq.still = 0;
+    return mixq.still;
+}
+void mix_quick_counts(uint32_t *quick, uint32_t *plain) { *quick = mixq.quick; *plain = mixq.plain; }
+/* ---- the key hand-over (the Meets / On's, meets/meets_keys.h; goes with the rule above) ----
+ * With the drawing time dropped the game takes every press of a row at once, eight to ten a second, and its key chime (four
+ * notes, 115 ms) is started again before it is over: "the beeps go long and overlap" while a snack is fed with quick presses
+ * (user, board, 14 December; on the PC 14 of 31 chimes cut short, one note 128 ms for 23). The Meets / On never gives its game
+ * the keys as the thumb makes them: a press is given and held down long enough to count; the next one is held back until the
+ * redraw that press set off is over (the game has rested MIXH_QUIET since its last redraw; a press that sets none off: MIXH_START)
+ * and the key has been up MIXH_GAP, and is then given as a new press. One press of a key waits at most; it is dropped when the
+ * game stays busy for MIXH_BUSY. On a screen that redraws all the time (MIXH_ANIM_BURSTS pictures begun in MIXH_ANIM before a
+ * press after a pause, MIXH_ANIM_MANY otherwise or since the press was taken) nothing is held back until the keys have rested.
+ * A redraw here: a native drawing job under way; a picture: one that goes to the LCD (0xa98). Resting: no job under way.
+ * The Meets / On's values in milliseconds, but the m!x begins a key's redraw up to 120 ms after the key (the Meets / On: 40).
+ * One thing is the m!x's own: its answer to a press is a chime that outlasts the redraw (the Meets / On's beep is over long before
+ * its redraw is), and with the rule above alone 14 of 31 chimes were still cut on the PC, presses given 95 ms apart. So the answer
+ * is over only when the chime is too: a sound that began within MIXH_CHIME_BEGINS of the press being given, until it has been
+ * silent MIXH_CHIME_REST, MIXH_CHIME_MAX after the press at most (a scene's music does not hold presses back).
+ * A press that waited acts on the screen that is up when it is given (the toy throws a press made during a redraw away). */
+#define MIXH_CHIME_BEGINS (60u * MIXH_MS)
+#define MIXH_CHIME_REST (30u * MIXH_MS)
+#define MIXH_CHIME_MAX (300u * MIXH_MS)
+#define MIXH_MS 30000u
+#define MIXH_HOLD (45u * MIXH_MS)
+#define MIXH_TAKEN (40u * MIXH_MS)
+#define MIXH_GAP (50u * MIXH_MS)
+#define MIXH_QUIET (40u * MIXH_MS)
+#define MIXH_START (120u * MIXH_MS)
+#define MIXH_BUSY (2000u * MIXH_MS)
+#define MIXH_PAUSE (300u * MIXH_MS)
+#define MIXH_ANIM (300u * MIXH_MS)
+#define MIXH_ANIM_BURSTS 4
+#define MIXH_ANIM_MANY 8
+static uint32_t mix_shown_begun;        /* redraws to the LCD begun */
+static struct {
+    uint8_t live, before, waiting, down, was_up, taken;
+    uint8_t busy, busy_redraw, busy_bursts, animated, chime;
+    unsigned tone_seen;
+    uint64_t given;
+    uint32_t shown_seen;
+    uint64_t last, quiet, busy_from, last_key;
+    uint64_t since[3], down_at[3], up_at[3], burst[MIXH_ANIM_MANY];
+} mixh;
+static uint8_t mixh_off;
+void mix_hand_over(int on) { mixh_off = !on; }   /* the PC tests: on / off */
+static int mixh_on(void)
+{
+    if (!mixq.off && !mixh_off) return 1;
+    mixh.live = 0;
+    return 0;
+}
+static void mixh_tick(Emu *e)
+{
+    const uint64_t now = e->cycles;
+    const uint8_t keys = l27_keys_raw;
+    if (!mixh.live) {                   /* the first tick (or switched on): carry on from the keys as they are */
+        memset(&mixh, 0, sizeof mixh);
+        mixh.live = 1; mixh.before = keys; mixh.down = e->btn_mask; mixh.taken = e->btn_mask; mixh.last = now; mixh.last_key = now;
+        mixh.shown_seen = mix_shown_begun;
+        for (int i = 0; i < 3; i++) mixh.down_at[i] = now;
+    }
+    const uint64_t dt = now - mixh.last;
+    mixh.last = now;
+    const int after_pause = now - mixh.last_key >= MIXH_PAUSE;
+    const int redraw = mixjob.active;
+    /* Resting was "asleep, no job". But the m!x's games wait for their next frame in a loop and never sleep: in Sanrio's
+     * catching game a press held the next one back for MIXH_BUSY and then dropped it ("First A press would work, second one
+     * wouldnt", the user, 14 December; 6 of 11 presses made in pairs were given on the PC). So: no job under way. */
+    if (redraw) mixh.quiet = 0; else if (e->halted || !mixh_asleep_only) mixh.quiet += dt;
+    if (mix_shown_begun != mixh.shown_seen) {             /* a picture begins */
+        mixh.shown_seen = mix_shown_begun;
+        for (int i = MIXH_ANIM_MANY - 1; i > 0; i--) mixh.burst[i] = mixh.burst[i - 1];
+        mixh.burst[0] = now + 1;
+        if (mixh.busy && mixh.busy_bursts < 255) mixh.busy_bursts++;
+    }
+    if (!mixh.chime && mixh.given && now - mixh.given <= MIXH_CHIME_BEGINS && e->tone_ev_w != mixh.tone_seen && e->tone_on) mixh.chime = 1;
+    int sounding = 0;
+    if (mixh.chime) {
+        sounding = now - mixh.given < MIXH_CHIME_MAX
+            && (e->tone_on || (e->tone_ev_w && now - e->tone_ev[(e->tone_ev_w - 1) % TONE_EV_N].cyc < MIXH_CHIME_REST));
+        if (!sounding) mixh.chime = 0;
+    }
+    if (mixh.busy) {
+        const uint64_t age = now - mixh.busy_from;
+        if (redraw) mixh.busy_redraw = 1;
+        if (mixh.busy_bursts >= MIXH_ANIM_MANY) { mixh.busy = 0; mixh.animated = 1; }   /* not the redraw of a key: the screen is animated */
+        if (!sounding && (mixh.busy_redraw ? mixh.quiet >= MIXH_QUIET : age >= MIXH_START)) mixh.busy = 0;
+        else if (age >= MIXH_BUSY) { mixh.busy = 0; mixh.waiting = 0; }
+    }
+    for (int i = 0; i < 3; i++) {
+        const uint8_t bit = (uint8_t)(1u << i);
+        if ((keys & bit) && !(mixh.before & bit)) { mixh.waiting |= bit; mixh.since[i] = now; }   /* pressed: to be given */
+        if (mixh.down & bit) {
+            if (!(mixh.taken & bit) && now - mixh.down_at[i] >= MIXH_TAKEN) {
+                mixh.taken |= bit;
+                if (!mixh.animated) { mixh.busy = 1; mixh.busy_redraw = 0; mixh.busy_from = now; mixh.quiet = 0; mixh.busy_bursts = 0; }
+            }
+            if (now - mixh.down_at[i] >= MIXH_HOLD && (!(keys & bit) || (mixh.waiting & bit))) {   /* let go (or the next press waits) */
+                mixh.down &= (uint8_t)~bit; mixh.up_at[i] = now; mixh.was_up |= bit;
+            }
+        }
+        if ((mixh.waiting & bit) && !(mixh.down & bit) && !mixh.busy && (!(mixh.was_up & bit) || now - mixh.up_at[i] >= MIXH_GAP)) {
+            mixh.waiting &= (uint8_t)~bit; mixh.down |= bit; mixh.down_at[i] = now; mixh.taken &= (uint8_t)~bit;
+            mixh.given = now; mixh.tone_seen = e->tone_ev_w; mixh.chime = 0;
+            const uint64_t oldest = mixh.burst[(after_pause ? MIXH_ANIM_BURSTS : MIXH_ANIM_MANY) - 1];
+            mixh.animated = oldest && now + 1 - oldest <= MIXH_ANIM;
+        }
+    }
+    if (keys || mixh.down) mixh.last_key = now;
+    mixh.before = keys;
+    const uint8_t gave = (uint8_t)(mixh.down & ~e->btn_mask);
+    if (mixh.down != e->btn_mask) l27_buttons_give(e, mixh.down);
+    /* The hand-over goes with the rule above: where that rule drops no drawing time (the screen redraws by itself) the game
+     * takes presses at the toy's own pace, and holding them back only loses them. Gift's wrapping game counts A presses and
+     * does not sleep between its frames, so "the redraw the press set off" was never seen to end: of 67 presses, six a
+     * second, 32 reached it (52 with the 20:16 build) and the round ended a step or two below what the toy's pace gives;
+     * "its impossible to get a perfect score ... the presses are coming in way too slow" (user, 14 December). Now 67. */
+    if (gave && !mixh_all && !mixq_row_still()) mixh.animated = 1;
+}
+
+static int mixq_job_begins(Emu *e, uint32_t box)
+{
+    const uint64_t now = e->cycles, key = l27_key_cyc;
+    if (key && key <= now && now - key < MIXQ_ANSWER_CYC) return mixq_row_still() && !mixq.off;
+    /* The game's own redraws are counted as pictures: jobs that begin within MIXQ_SAME_CYC of the one before are one redraw.
+     * The baby's room draws eight or ten sprite boxes (90 or 195 pixels, 1.6 ms apart) before each picture of its walk, and
+     * counted one by one they made that room "not quiet" at every third step. (First answer, flashed 14 December 20:16: leave
+     * boxes under 512 pixels out. But Gift's wrapping game ticks ten times a second with a job that draws nothing, so it then
+     * counted as a quiet screen and its redraws passed at MIXQ_PCT: 2.6 s of drawing in a round where the toy's pace has
+     * 6.3 s, A pressed six times a second on the PC, and the round was over sooner.) */
+    if (box >= mixq_own_pix) {
+        if (mixq.own[1] && now - mixq.own[1] < mixq_same_cyc) mixq.own[1] = now;
+        else { mixq.own[0] = mixq.own[1]; mixq.own[1] = now; }
+    }
+    return 0;
+}
+
+/* A key given while a redraw of the game's own is under way. The game sees the key only after that redraw: in the room, while
+ * the pet walks, that is a 20,240-pixel redraw of 327 ms every 505 ms, so two presses in three wait for it, and the menu's own
+ * redraw then begins later than MIXQ_ANSWER_CYC after the key and passes at the toy's pace as well. A from the room took up to
+ * 0.69 s to the menu where a press between two redraws takes 0.05 s (PC, 14 December; the user: "sometimes theres a delay
+ * before the menu comes up"). So on a quiet screen the rest of the redraw under way passes at MIXQ_PCT too (the Meets / On: a
+ * key-down drops the drawing wait in hand), and the redraw that answers the key begins inside the window. Quiet is judged as
+ * above, for the row, at this key: the redraw under way is the last of the game's own, own[0] the one before it. */
+static int mixq_key_in_job(Emu *e)
+{
+    const uint64_t now = e->cycles, key = l27_key_cyc;
+    if (mixq.off || mixq.nocut || !key || key <= mixjob.began || key > now || now - key >= MIXQ_ANSWER_CYC) return 0;
+    return mixq_row_still();
+}
 
 /* compose rows from mixjob.y; returns 1 when the last row is done */
 static int mix_compose_rows(Emu *e, uint32_t budget)
@@ -370,13 +564,15 @@ static uint32_t mix_cycles(void)
 
 #include "mixsave.h"
 #include "mixloop.h"
+#include "mixfn.h"
 
-static inline int mix_pc(const Emu *e) { return e->pc == 0x918 || e->pc == 0x990 || e->pc == 0xa98 || mixs_pc(e) || mixl_pc(e) || mixk_pc(e); }
+static inline int mix_pc(const Emu *e) { return e->pc == 0x918 || e->pc == 0x990 || e->pc == 0xa98 || mixs_pc(e) || mixl_pc(e) || mixk_pc(e) || mixt_pc(e); }
 
 /* At the entry of one of the three: do it (a slice of it) natively. Returns 0 (interpret) if the code there is not ours.
  * `charge`: slices, and their time passes as a stall; 0: the whole call at once, its cycles left in mixd.feat (the PC test). */
 static int mix_try_ex(Emu *e, int charge)
 {
+    if (mixt_pc(e)) return mixt_try(e, charge);     /* the redraw's helper routines (mixfn.h): before the nibble search, which is inside one */
     if (mixs_pc(e)) {                       /* a flash save loop (mixsave.h) */
         if (!mixs_run(e, charge ? MIXS_SLICE : 0xFFFFFFFFu)) return 0;
         if (charge) {
@@ -398,20 +594,26 @@ static int mix_try_ex(Emu *e, int charge)
         return 1;
     }
     if (!mixs.scanned) mixs_scan(e);
-    if (!mixl.scanned) { mixl_scan(e); mixk_scan(e); }
+    if (!mixl.scanned) { mixl_scan(e); mixk_scan(e); mixt_scan(e); }
     const uint32_t y0 = e->r[6] & 0xFF, y1 = e->r[7] & 0xFF, x0 = e->r[8] & 0xFF, x1 = e->r[9] & 0xFF;
     memset(mixd.feat, 0, sizeof mixd.feat);
     if (!(mixjob.active && mixjob.pc == e->pc && mixjob.sp == e->sp && mixjob.y0 == y0 && mixjob.y1 == y1 &&
           mixjob.x0 == x0 && mixjob.x1 == x1)) {
         if (y1 == 0xFF || x1 == 0xFF || !mix_code_ok(e)) { mixjob.active = 0; mixd.refused++; return 0; }   /* a loop that never ends: leave it */
         mixjob.active = 1; mixjob.pc = e->pc; mixjob.sp = e->sp;
+        mixt.ram = 0;                       /* the RAM code is looked at again with each redraw (mixfn.h) */
         mixjob.y0 = y0; mixjob.y1 = y1; mixjob.x0 = x0; mixjob.x1 = x1;
         mixjob.phase = 0; mixjob.y = y0; mixjob.idx = y0 * 128 + x0;
+        mixjob.began = e->cycles;
+        mixjob.quick = mixq_job_begins(e, y1 >= y0 && x1 >= x0 ? (y1 - y0 + 1) * (x1 - x0 + 1) : 0);
+        if (e->pc == 0xa98) mix_shown_begun++;
+        if (mixjob.quick) mixq.quick++; else mixq.plain++;
         if (e->pc != 0xa98) mixd.feat[MIXF_COMPOSE]++;
         if (y0 > y1) mixjob.phase = 1;
-    }
+    } else if (!mixjob.quick && mixq_key_in_job(e)) mixjob.quick = 1;
     const uint32_t budget = charge ? MIX_SLICE_PIX : 0xFFFFFFFFu;
     int done = 0;
+    mix_slice_ran = 1;
     if (mixjob.phase == 0) {
         if (!mix_load_sprites(e)) { mixjob.active = 0; return 0; }
         if (mix_compose_rows(e, budget)) {
@@ -432,6 +634,16 @@ static int mix_try_ex(Emu *e, int charge)
     if (!done && mixjob.phase == 2 && (!charge || mixd.feat[MIXF_CPIX] == 0))   /* a slice is compose or panel rows, not both */
         done = mix_panel_rows(e, budget);
     if (!charge && !done) return mix_try_ex(e, 0);   /* (does not happen: no budget) */
+    uint32_t pay = 0;
+    if (charge) {
+        const uint32_t cyc = mix_cycles();
+        pay = e->hle_pct ? (uint32_t)((uint64_t)cyc * e->hle_pct / 100) : cyc;
+        if (mixjob.quick) {                 /* a key's redraw on a quiet screen: a fraction of its time (and see mix_try) */
+            const uint32_t now = (uint32_t)((uint64_t)pay * MIXQ_PCT / 100);
+            mixq.slice_toy = pay; mixq.slice_paid = now; mixq.topup = 1;
+            pay = now;
+        }
+    }
     if (done) {
         mixjob.active = 0;
         mixd.calls++;
@@ -440,20 +652,41 @@ static int mix_try_ex(Emu *e, int charge)
     }
     for (int k = 0; k < MIXF_N; k++) mixd.tot[k] += mixd.feat[k];
     if (charge) {
-        const uint32_t cyc = mix_cycles();
-        hle_charge(e, e->hle_pct ? (uint32_t)((uint64_t)cyc * e->hle_pct / 100) : cyc);
+        hle_charge(e, pay);
         e->hle_stalled = 1;
     }
     return 1;
 }
+uint32_t (*mix_lag_cyc)(void);          /* the board: how far the game's clock is behind its own right now, in cycles (0: not behind) */
 #ifdef ARDUINO
 #include <esp_timer.h>
 static uint32_t mix_us;                 /* board time spent in native drawing and saving */
 static int IRAM_ATTR mix_try(Emu *e)
 {
     const int64_t t0 = esp_timer_get_time();
+    mixq.topup = 0;
     const int r = mix_try_ex(e, 1);
-    mix_us += (uint32_t)(esp_timer_get_time() - t0);
+    const uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+    mix_us += us;
+    /* A dropped redraw (the quiet-screen key rule) took MIXQ_PCT of the toy's time, but the board needs its own time to draw it:
+     * 2.3 us a pixel, 76 ms for a whole screen. So such a slice takes the time the board took for it (30 cycles a microsecond),
+     * never more than the toy's: with it the "back" beep was right again (user, board, 14 December).
+     * (Tried after it and taken out: handing the game back all the time it is behind the board, at any point of its code. Every
+     * A press then had the wrong tone: time may only pass here, at the drawing routine's entry, not in the middle of the game's
+     * own work, such as between the writes that set a note up.) */
+    if (mixq.topup) {
+        mixq.topup = 0;
+        uint32_t real = us > 100000u ? 3000000u : us * 30u;
+        /* The board's time for a slice is more than this call: the loop around it (keys, the panel) takes 1.5 to 2.7 ms a slice
+         * more, and through a whole-screen redraw the game's clock fell 90 ms behind the board's. The sound follows the game's
+         * clock 40 ms behind and has to hold the note it is playing when that clock runs slow: a key's 23 ms beep was played for
+         * 35 ms, up to 50 ("one long chime" at A from the room; the board's note log, 14 December: every stretched beep was one
+         * the output had reached at its 40 ms). So a slice also takes what the game is behind by: here, at the routine's entry,
+         * and never more than the toy's time for the slice. */
+        if (mix_lag_cyc) { const uint32_t lag = mix_lag_cyc(); if (lag > real) real = lag; }
+        if (real > mixq.slice_toy) real = mixq.slice_toy;
+        if (real > mixq.slice_paid) hle_charge(e, real - mixq.slice_paid);
+    }
     return r;
 }
 #else

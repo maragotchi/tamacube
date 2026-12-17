@@ -211,12 +211,28 @@ static void IRAM_ATTR l27_write32(Emu *e, uint32_t a, uint32_t v)
     for (int i = 0; i < 4; i++) l27_write8(e, a + (uint32_t)i, (uint8_t)(v >> (8 * i)));
 }
 
-static void IRAM_ATTR l27_buttons(Emu *e, uint8_t mask)
+/* For the key rules in mixdraw.h: when a key last went down (0: none yet), and when the row of presses it belongs to began
+ * (a row: each press within L27_KEY_ROW_CYC, 300 ms, of the one before). */
+#define L27_KEY_ROW_CYC 9000000u
+static uint64_t l27_key_cyc, l27_key_row_cyc;
+static uint8_t l27_keys_raw;        /* the real keys; with the key hand-over on (mixdraw.h) the game gets them from there */
+static int mixh_on(void);
+static void mixh_tick(Emu *e);
+static void IRAM_ATTR l27_buttons_give(Emu *e, uint8_t mask)   /* the keys the game sees */
 {
     if ((mask & 7) == e->btn_mask) return;
+    if ((mask & 7) & ~e->btn_mask) {
+        if (!l27_key_cyc || e->cycles < l27_key_cyc || e->cycles - l27_key_cyc > L27_KEY_ROW_CYC) l27_key_row_cyc = e->cycles;
+        l27_key_cyc = e->cycles;
+    }
     e->btn_mask = mask & 7;
     l27_pins_update(e);
     l27_itc_scan(e);
+}
+static void IRAM_ATTR l27_buttons(Emu *e, uint8_t mask)
+{
+    l27_keys_raw = mask & 7;
+    if (!mixh_on()) l27_buttons_give(e, mask);
 }
 
 /* ---- the calendar (BCD, 24-hour) ---- */
@@ -291,6 +307,7 @@ static void IRAM_ATTR l27_rtc_tick(Emu *e, uint32_t cycles)
 
 static void IRAM_ATTR l27_tick(Emu *e, uint32_t cycles)
 {
+    if (mixh_on()) mixh_tick(e);
     l27_rtc_tick(e, cycles);
     if (l27u.r != l27u.w) {                       /* UART: the next queued byte into the receive buffer */
         l27u.acc += cycles;
@@ -351,6 +368,53 @@ static void IRAM_ATTR l27_tick(Emu *e, uint32_t cycles)
         L27_IO(L27_ADC_FLG) |= 2;
     }
     l27_itc_scan(e);
+}
+
+/* The halted chip: how many cycles may pass before the next peripheral tick. The m!x runs at 30 MHz awake and asleep, so the
+ * usual tick of 1024 cycles is 29,300 ticks a second with the processor stopped and every timer off: a quarter of the board's
+ * time, and no power-saving sleep at all (measured 14 December: 0 light sleeps in 40 s, 240 MHz, 39% busy). Nothing can happen
+ * between two ticks but what is worked out here, so the stopped chip goes straight to the tick the old loop would have seen the
+ * next event in: a running timer's compare or underflow, the clock's interrupt, the wake-up after slp. At most L27_HALT_TICKS
+ * ticks at once (1/256 s): keys are looked at and the board's wall clock is read at each tick. `since` is what has passed since
+ * the last tick. A byte on its way in or a conversion running: one tick at a time, as before. */
+#define L27_HALT_TICKS 114u
+static uint32_t IRAM_ATTR l27_halt_cycles(Emu *e, uint32_t tick, uint32_t since)
+{
+    if (e->pending_irq || e->wake_req || l27u.r != l27u.w || (L27_IO(L27_ADC_CTL) & 3) == 3) return tick;
+    uint64_t next = (uint64_t)tick * L27_HALT_TICKS;      /* counted from the last tick, as the timers' own counts are */
+    for (int ch = 0; ch < 6; ch++) {
+        const uint32_t b = L27_T8F(ch);
+        if (!(L27_IO(b + 6) & 1)) continue;
+        const uint64_t period = (uint64_t)((uint32_t)L27_IO(b + 2) + 1) << ((L27_IO(b) & 0xF) + L27_T8F_SHIFT);
+        const uint64_t left = period > e->l27.t8f_acc[ch] ? period - e->l27.t8f_acc[ch] : 1;
+        if (left < next) next = left;
+    }
+    for (int ch = 0; ch < 4; ch++) {
+        const uint32_t b = L27_T16(ch);
+        if (!(L27_IO(b) & 1)) continue;
+        const uint32_t clks = L27_IO(b + 1) & 0xF;
+        const uint32_t ccb = L27_IO(b + 8) | ((uint32_t)L27_IO(b + 9) << 8), cca = L27_IO(b + 6) | ((uint32_t)L27_IO(b + 7) << 8);
+        const uint32_t tc = L27_IO(b + 2) | ((uint32_t)L27_IO(b + 3) << 8);
+        uint32_t ticks = ccb + 1 > tc ? ccb + 1 - tc : 1;
+        if (tc < cca + 1 && cca + 1 - tc < ticks) ticks = cca + 1 - tc;
+        const uint64_t all = (uint64_t)ticks << clks;
+        const uint64_t left = all > e->l27.t16_acc[ch] ? all - e->l27.t16_acc[ch] : 1;
+        if (left < next) next = left;
+    }
+    if (!(L27_IO(L27_RTC_CNTL0) & 2)) {
+        static const double period[8] = {1.0 / 64, 1.0, 60.0, 3600.0, 1.0 / 512, 1.0 / 256, 1.0 / 128, 0};
+        const double p = period[(L27_IO(L27_RTC_MODE) >> 2) & 7];
+        if (p > 0) {
+            const double left = (p - e->l27.rtc_irq_frac) * e->dev.osc3_hz;
+            if (left < (double)next) next = left > 1 ? (uint64_t)left : 1;
+        }
+    }
+    if (!e->halt_hard) {
+        const uint64_t at = e->wake_at > e->last_tick ? e->wake_at - e->last_tick : 1;
+        if (at < next) next = at;
+    }
+    next = (next + tick - 1) / tick * tick;               /* the tick the event shows up in */
+    return next > (uint64_t)since + tick ? (uint32_t)(next - since) : tick;
 }
 
 /* Power on (or the reset button) as an m!x: the chip's own reset values for what the firmware reads before writing. The RAM

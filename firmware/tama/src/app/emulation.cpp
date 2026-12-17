@@ -753,6 +753,14 @@ static void stepOnce(bool traced) {
     stepFlashLoops();
 }
 
+// The m!x, for a key's redraw that passes in a fraction of the toy's time (mixdraw.h, mix_try): how far the game's clock is behind
+// the board's, in the game's cycles (30 a microsecond), 100 ms at most.
+static uint32_t mixLagCycles() {
+  const double behind = ((uint64_t)esp_timer_get_time() - emuT0Us) / 1e6 - E->emu_secs;
+  return behind <= 0 ? 0 : behind > 0.1 ? 3000000u : (uint32_t)(behind * 30e6);
+}
+static const bool mixLagSet = (mix_lag_cyc = mixLagCycles, true);
+
 // Runs the CPU until emulated time catches up with the wall clock, or the slice is used up.
 static void runCpu(double wall, uint32_t tickCycles, uint64_t sliceEnd) {
   bool hold = linkShouldHold();  // check BEFORE running: a held board must not run even one tick per loop() call
@@ -768,8 +776,9 @@ static void runCpu(double wall, uint32_t tickCycles, uint64_t sliceEnd) {
         lw.fast = true;
         tickCycles = TICK_CYCLES_LINK;
       }
-      if (E->halted) {
-        E->cycles += tickCycles - 16;  // idle: wake checks only need to happen once per tick
+      const bool wasHalted = E->halted;
+      if (wasHalted) {
+        E->cycles += periph_halt_cycles(E, tickCycles) - 16;  // idle: wake checks only need to happen once per tick (the m!x: per event)
       } else {
         stepsRun++;
         if ((stepsRun & 63) == 0)
@@ -778,6 +787,15 @@ static void runCpu(double wall, uint32_t tickCycles, uint64_t sliceEnd) {
       stepOnce(linkTrace);
       if (E->cycles - E->last_tick >= tickCycles)
         tickPeripherals(&hold);
+      // A halted m!x passes up to 3.9 ms a step (periph_halt_cycles), and 64 of those went by before the clock was looked at: the game
+      // ran up to 250 ms ahead of the board and then stood still, so a key waited that long to be seen (median 147 ms from the key
+      // to the first drawing where the game needs 11; measured on the board, 14 December). Stop at the board's time.
+      if (wasHalted && E->emu_secs >= wall)
+        break;
+      if (mix_slice_ran) {  // native drawing takes milliseconds a slice: look at the clock after each, not after 64
+        mix_slice_ran = 0;
+        break;
+      }
     }
     if ((uint64_t)esp_timer_get_time() > sliceEnd)
       break;
@@ -825,12 +843,26 @@ static void wakeScreenOnAttentionCall() {
 // The iD, iD Melody, iD L, 15th, Spacey, 4U and 4U+ have the same routine, the same default of 4 and the same seven-bar screen (read from
 // their code on 28 November; the 4U's period is 244): they are followed too. Not the Plus Color and what is built on it: its own toy has
 // no brightness setting (the owner), so the board's Brightness setting alone stays its brightness.
+// The m!x (Settings > あかるさせってい, the same seven-bar screen): its backlight is the S1C33L27's 16-bit timer channel 3 at 0x301190
+// (control, count, compare control, compare A, compare B), period 68 and the same A = period x (9 - level) / 10 (read from the
+// registers on the PC on 14 December: A = 47, 34, 20 at 2, 4 and 6 bars). Asleep the game stops the timer and takes its output off.
 static void followGameBacklight() {
-  if (!game.isIdlFamily)
+  if (!game.isIdlFamily && !E->l27.on)
     return;
-  const uint8_t *io = E->ioram + (0x300790 - E->dev.io_base);
-  const uint32_t dark = io[0] | (uint32_t)io[1] << 8, period = io[2] | (uint32_t)io[3] << 8;
-  if ((io[6] & 0x05) != 0x05 || period < 2 || dark >= period)  // not running with its output on
+  uint32_t dark, period;
+  bool lit;
+  if (E->l27.on) {
+    const uint8_t *io = E->ioram + (0x301190 - E->dev.io_base);
+    dark = io[6] | (uint32_t)io[7] << 8;
+    period = io[8] | (uint32_t)io[9] << 8;
+    lit = (io[0] & 0x01) && (io[4] & 0x10);
+  } else {
+    const uint8_t *io = E->ioram + (0x300790 - E->dev.io_base);
+    dark = io[0] | (uint32_t)io[1] << 8;
+    period = io[2] | (uint32_t)io[3] << 8;
+    lit = (io[6] & 0x05) == 0x05;
+  }
+  if (!lit || period < 2 || dark >= period)  // not running with its output on
     return;
   constexpr uint32_t BRIGHTEST_LIT_TENTHS = 8;  // 7 bars: lit for 8 tenths of the period
   const uint32_t level = (period - dark) * 2550u / (period * BRIGHTEST_LIT_TENTHS);
@@ -911,13 +943,16 @@ static void printStats(uint32_t ms, uint64_t nowUs) {
                 (unsigned)idleDetector.ticks_idle);
   idleDetector.visits = idleDetector.hits = idleDetector.ticks_idle = 0;
   if (E->hle == 3) {
-    static uint32_t lc, lp, lw, lu;
-    uint32_t c, p, w, u;
+    static uint32_t lc, lp, lw, lu, lq, lfn, lfi;
+    uint32_t c, p, w, u, q, plain, fn, fi;
     mix_get_stats(&c, &p, &w, &u);
-    if (c != lc || w != lw)
-      Serial.printf("   m!x native: %u draws %u pixels %u flash words, %.0f%% of the time\n", (unsigned)(c - lc), (unsigned)(p - lp),
-                    (unsigned)(w - lw), 100.0 * (u - lu) / (dt * 1e6));
-    lc = c; lp = p; lw = w; lu = u;
+    mix_fn_counts(&fn, &fi);
+    mix_quick_counts(&q, &plain);
+    if (c != lc || w != lw) {
+      Serial.printf("   m!x native: %u draws %u pixels %u flash words, %.0f%% of the time, key answers at once %u, helper routines %u runs %u instructions\n", (unsigned)(c - lc),
+                    (unsigned)(p - lp), (unsigned)(w - lw), 100.0 * (u - lu) / (dt * 1e6), (unsigned)(q - lq), (unsigned)(fn - lfn), (unsigned)(fi - lfi));
+    }
+    lc = c; lp = p; lw = w; lu = u; lq = q; lfn = fn; lfi = fi;
   }
   if (recsearch.calls) {
     Serial.printf("   record search mode %d passes %u records %u ok %u bad %u cycles off %u cycles/record %.1f\n", recsearch.mode,

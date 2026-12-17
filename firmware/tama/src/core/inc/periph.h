@@ -28,6 +28,7 @@ static uint32_t l27_read32(Emu *e, uint32_t a);
 static void l27_write32(Emu *e, uint32_t a, uint32_t v);
 static void l27_buttons(Emu *e, uint8_t mask);
 static void l27_tick(Emu *e, uint32_t cycles);
+static uint32_t l27_halt_cycles(Emu *e, uint32_t tick, uint32_t since);
 
 /* A Deco Pierce plugged into a P's. The game reads a pierce as a serial flash chip on the byte pipe; chip select is 0x30038C bit 4,
  * low = selected (the game's routines at 0x025212E6 / 0x025212F0). It reads with 03 + three address bytes, 256 bytes at a time, the
@@ -1099,6 +1100,12 @@ static void IRAM_ATTR irg_tick(Emu *e)
             e->irg_rx_have = 0;
         }
     }
+}
+
+/* Cycles a halted chip may be moved on before its next peripheral tick: `tick` for all but the m!x (see l27_halt_cycles). */
+uint32_t IRAM_ATTR periph_halt_cycles(Emu *e, uint32_t tick)
+{
+    return e->l27.on ? l27_halt_cycles(e, tick, (uint32_t)(e->cycles - e->last_tick)) : tick;
 }
 
 void IRAM_ATTR periph_tick(Emu *e, uint32_t cycles)

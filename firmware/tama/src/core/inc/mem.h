@@ -38,7 +38,7 @@ void IRAM_ATTR mem_io_log_touch(Emu *e, uint32_t a, int write, uint32_t v, int s
 
 static inline __attribute__((always_inline)) void io_rd_note(Emu *e, uint32_t a)
 {
-    a &= ~3u;
+    if (!e->l27.on) a &= ~3u;            /* the m!x: the very bytes (core/idle.h watches them); bit 31 = a 32-bit read */
     if (e->io_rd_n == 255) return;
     for (uint32_t i = 0; i < e->io_rd_n; i++) if (e->io_rd[i] == a) return;
     if (e->io_rd_n >= 16) { e->io_rd_n = 255; return; }
@@ -340,7 +340,7 @@ uint32_t IRAM_ATTR mem_read32(Emu *e, uint32_t a)
         const uint8_t *p = e->l27.iram + (a - L27_IRAM_BASE);
         return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
     }
-    if (a - dev->io_base < dev->io_size - 3) { e->last_io_read = a; if (e->io_rd_on) io_rd_note(e, a); return periph_read32(e, a); }
+    if (a - dev->io_base < dev->io_size - 3) { e->last_io_read = a; if (e->io_rd_on) io_rd_note(e, e->l27.on ? a | 0x80000000u : a); return periph_read32(e, a); }
     return (uint32_t)mem_read16(e, a) | ((uint32_t)mem_read16(e, a + 2) << 16);
 }
 

@@ -38,6 +38,13 @@ static const int16_t mixs_loop_c[28] = {
     0x17, 0x2c, 0x40, 0xc0, 0x00, 0xc0, 0x08, 0x6c, -1, -1, -1, -1, -1, -1, 0x06, 0x2e, 0x04, 0x68, 0x05, 0x1a, 0x20, 0x60,
     0x20, 0x2a, 0xf4, 0x15, 0x21, 0x60};
 
+/* ... and D, the same copy as C with its failure exit a delayed branch (`jrne.d`, so r0 moves on even then): the big save at an
+ * evolution to adult, a marriage and an egg (32,700 words interpreted, 52% of all instructions in the busiest second of the
+ * adult evolution, 14 December; the board fell to 4-6% of real time there). In Dream it follows C by 0x3a bytes. */
+static const int16_t mixs_loop_d[28] = {
+    0x17, 0x2c, 0x40, 0xc0, 0x00, 0xc0, 0x08, 0x6c, -1, -1, -1, -1, -1, -1, 0x06, 0x2e, 0x04, 0x68, 0x05, 0x1b, 0x20, 0x60,
+    0x20, 0x2a, 0xf4, 0x15, 0x21, 0x60};
+
 enum { MIXS_ITER_A, MIXS_ITER_B, MIXS_SKIP, MIXS_FFFF, MIXS_SET, MIXS_PROG, MIXS_POLL, MIXS_FAIL, MIXS_ITER_C, MIXS_N };
 /* cycles per path, from the interpreter's own counts (mixrun SAVEV): exact for the hatching save's four loops */
 static const uint16_t mixs_cost[MIXS_N] = {
@@ -46,12 +53,12 @@ static const uint16_t mixs_cost[MIXS_N] = {
 
 static struct {
     int scanned;
-    uint32_t a, b, c;                       /* loop heads (1 = none) */
+    uint32_t a, b, c, d;                    /* loop heads (1 = none) */
     uint32_t ta, tb;                        /* the end tables of A and B */
-    uint32_t pa, pb, pc;                    /* the RAM routine each calls */
+    uint32_t pa, pb, pc, pd;                /* the RAM routine each calls */
     uint32_t feat[MIXS_N], tot[MIXS_N];
     uint32_t slices, words, refused;
-} mixs = {0, 1, 1, 1, 0, 0, 0, 0, 0, {0}, {0}, 0, 0, 0};
+} mixs = {0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, {0}, {0}, 0, 0, 0};
 
 #ifndef MIXS_LO
 #define MIXS_LO 0x02100000u
@@ -85,6 +92,8 @@ static void mixs_scan(Emu *e)
             mixs.b = a; mixs.tb = mixs_imm32(e, a + 0x34); mixs.pb = mixs_call(e, a + 0x26);
         } else if (c == 0x17 && mixs.c == 1 && mixs_match(e, a, mixs_loop_c, 28)) {
             mixs.c = a; mixs.pc = mixs_call(e, a + 0x08);
+        } else if (c == 0x17 && mixs.d == 1 && mixs_match(e, a, mixs_loop_d, 28)) {
+            mixs.d = a; mixs.pd = mixs_call(e, a + 0x08);
         }
     }
 }
@@ -137,7 +146,7 @@ out:
     return res;
 }
 
-static inline int mixs_pc(const Emu *e) { return e->pc == mixs.a || e->pc == mixs.b || e->pc == mixs.c; }
+static inline int mixs_pc(const Emu *e) { return e->pc == mixs.a || e->pc == mixs.b || e->pc == mixs.c || e->pc == mixs.d; }
 
 #ifndef MIXS_SLICE
 #define MIXS_SLICE 2048                     /* words per slice */
@@ -154,24 +163,24 @@ static uint32_t mixs_cycles(void)
 static int mixs_run(Emu *e, uint32_t budget)
 {
     uint32_t *r = e->r;
-    const int isa = e->pc == mixs.a, isc = e->pc == mixs.c;
-    const uint32_t P = isa ? mixs.pa : isc ? mixs.pc : mixs.pb;
+    const int isa = e->pc == mixs.a, isd = e->pc == mixs.d, isc = isd || e->pc == mixs.c;
+    const uint32_t P = isa ? mixs.pa : isd ? mixs.pd : isc ? mixs.pc : mixs.pb;
     if (!mixs_prog_ok(e, P)) { mixs.refused++; return 0; }
     memset(mixs.feat, 0, sizeof mixs.feat);
     mixs.slices++;
     uint32_t n = 0;
     if (isc) {                              /* r0 destination, r1 source, r2 end */
-        const uint32_t exit = mixs.c + 0x1c;
+        const uint32_t head = isd ? mixs.d : mixs.c, exit = head + 0x1c;
         for (;;) {
             mixs.feat[MIXS_ITER_C]++; n++;
             const uint32_t res = mixs_prog(e, r[0], mem_read16(e, r[1]), 0x2000000);
             r[4] = res;
-            if (res) { e->pc = exit; break; }
+            if (res) { if (isd) r[0] += 2; e->pc = exit; break; }   /* D: the add sits in the branch's delay slot */
             r[0] += 2;
             const int more = r[0] < r[2];
             r[1] += 2;
             if (!more) { e->pc = exit; break; }
-            if (n >= budget) { e->pc = mixs.c; break; }
+            if (n >= budget) { e->pc = head; break; }
         }
     } else if (isa) {                       /* r0 offset, r1 destination, r2 index*4, r3 0x2000000 */
         const uint32_t exit = mixs.a + 0x28;

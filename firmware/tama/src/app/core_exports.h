@@ -22,6 +22,10 @@ extern uint32_t fetch_shadow_lo, fetch_shadow_n;
 extern uint64_t (*rtc_wall_us)(void);  // the game's calendar follows this wall clock
 
 void mix_get_stats(uint32_t *calls, uint32_t *pix, uint32_t *words, uint32_t *us);  // m!x native drawing/saving (core/inc/mixdraw.h)
+extern uint8_t mix_slice_ran;  // set by each slice of native m!x drawing
+extern uint32_t (*mix_lag_cyc)(void);
+void mix_fn_counts(uint32_t *calls, uint32_t *insns);  // m!x redraw helper routines run natively (core/inc/mixfn.h)
+void mix_quick_counts(uint32_t *quick, uint32_t *plain);  // m!x redraws that answered a key on a still screen / all others
 // ---- Plus Color renderer (core/inc/hle_pc.h) -------------------------------------------------------------------------
 void hlepc_get_cfg(uint32_t *objcnt, uint32_t *objtab);  // address of the picture-object count and table
 void hlepc_get_tabs(uint32_t *hi, uint32_t *lo);         // the colour tables (high and low byte of each RGB565 entry)
