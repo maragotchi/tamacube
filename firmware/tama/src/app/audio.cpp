@@ -50,6 +50,7 @@ static unsigned nextEvent = 0;   // next tone event to apply
 static bool toneOn = false;
 static float toneHz = 0, toneDuty = 0.5f, tonePhase = 0;
 static volatile bool keyBeepExpected = false;
+static volatile uint32_t keyBeepExpectedAtMs = 0;
 static double (*externalClock)() = nullptr;
 
 // ---- the app's own jingle (replaces the game's sound while it plays) ------------------------------------------------------
@@ -94,9 +95,16 @@ bool audioStarted() {
   return codecOk;
 }
 void audioKeyPressed() {
+  keyBeepExpectedAtMs = millis();
   keyBeepExpected = true;
 }
+// A key's beep is waited for KEY_BEEP_WAIT_MS at most: with the game's own sound switched off no beep ever comes, and the wait
+// kept the processor at 240 MHz and the power-saving sleep off for as long as the toy slept (Plus Color with its sound off,
+// 14 December: 240 MHz with the screen dark, 80 MHz with the sound on). The beep follows its key within 0.2 s.
+constexpr uint32_t KEY_BEEP_WAIT_MS = 1000;
 bool audioBusy() {
+  if (keyBeepExpected && millis() - keyBeepExpectedAtMs > KEY_BEEP_WAIT_MS)
+    keyBeepExpected = false;
   return toneOn || nextEvent != E->tone_ev_w || jingleStep >= 0 || keyBeepExpected;
 }
 static volatile uint32_t lastSoundMs = 0;  // the audio task notes it every block
