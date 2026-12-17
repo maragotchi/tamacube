@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tama-emu32 installer: asks which board to use, puts the emulator firmware on it and copies the ROMs to its microSD card.
+For the Waveshare ESP32-S3-Touch-AMOLED-2.16 and ESP32-S3-Touch-LCD-1.54: it finds out which of the two is plugged in.
 
     python install.py                    interactive (this is what INSTALL.bat runs)
     python install.py --port COM6 --yes  no questions: firmware + ROMs on COM6
@@ -7,8 +8,9 @@
 Options:
     --port PORT        serial port of the board (default: you are asked)
     --yes              answer every question with its default
-    --smart            also install the Tamagotchi Smart app
-    --pix              also install the Tamagotchi Pix app (it needs your dump on the card as /pix_party.bin: tools/sdput.py)
+    --device 2.16      which device it is (2.16 or 1.54), for when the installer cannot tell
+    --smart            also install the Tamagotchi Smart app (2.16 only)
+    --pix              also install the Tamagotchi Pix app (2.16 only; it needs your dump on the card as /pix_party.bin: tools/sdput.py)
     --no-firmware      do not flash, only copy ROMs
     --no-roms          do not copy ROMs
     --overwrite-roms   replace ROMs that are already on the card (the saved games inside them are lost!)
@@ -47,6 +49,15 @@ def ensure_dependencies():
 
 ensure_dependencies()
 import boardlink  # noqa: E402  (needs pyserial)
+import find_device  # noqa: E402
+
+# The devices: the name, the folder with its firmware, and whether the Smart and Pix apps are made for it.
+DEVICES = {
+    "amoled216": {"name": "2.16-inch AMOLED", "size": "2.16", "folder": "prebuilt", "build": "python tools/build.py", "smart_pix": True},
+    "lcd154": {"name": "1.54-inch LCD", "size": "1.54", "folder": "prebuilt/lcd154", "build": "python tools/build.py --board lcd154",
+               "smart_pix": False},
+}
+LCD154_MARK = b" for LCD-1.54"  # in the version line of the 1.54's apps (firmware/tama/src/app/console.cpp)
 
 # ROM files we know, and what they are
 KNOWN_ROMS = {
@@ -79,8 +90,8 @@ def ask(question, default=True, assume_yes=False):
     return default if not answer else answer in ("y", "yes")
 
 
-def load_manifest():
-    path = os.path.join(HERE, "prebuilt", "manifest.json")
+def load_manifest(folder="prebuilt"):
+    path = os.path.join(HERE, folder, "manifest.json")
     if os.path.exists(path):
         with open(path) as f:
             return json.load(f)
@@ -103,7 +114,7 @@ def identify_board(port):
         text = esptool(["--chip", "esp32s3", "chip-id"], port, capture=True)
     except RuntimeError as e:
         print(e)
-        print("\nCould not talk to the chip. Try: unplug the USB cable, hold the BOOT button (key A) while plugging it in,")
+        print("\nCould not talk to the chip. Try: unplug the USB cable, hold the BOOT button (key A on the 2.16, key C on the 1.54) while plugging it in,")
         print("then run this installer again. Make sure no other program (serial monitor) is using the port.")
         sys.exit(1)
     mac = re.search(r"MAC:\s*([0-9a-fA-F:]{17})", text)
@@ -111,12 +122,41 @@ def identify_board(port):
     print("  chip: %s" % (chip.group(1).strip() if chip else "?"))
     print("  MAC:  %s" % (mac.group(1) if mac else "?"))
     if chip and "ESP32-S3" not in chip.group(1):
-        sys.exit("This is not an ESP32-S3: the firmware is for the Waveshare ESP32-S3-Touch-AMOLED-2.16 only.")
+        sys.exit("This is not an ESP32-S3: the firmware is for the Waveshare ESP32-S3-Touch-AMOLED-2.16 and ESP32-S3-Touch-LCD-1.54 only.")
     return mac.group(1) if mac else "?"
 
 
+def choose_device(port, wanted, assume_yes):
+    """Which device is on the port, a key of DEVICES: told by its parts, else by --device or by asking. Stops when nobody can say."""
+    try:
+        found = find_device.find_device(port)
+    except Exception as e:  # (esptool's and pyserial's own errors: the question below settles it)
+        print("  (could not look at its parts: %s)" % e)
+        found = None
+    if found:
+        print("  device: %s" % DEVICES[found]["name"])
+        if wanted and wanted != found:
+            sys.exit("This is the %s, not the %s: nothing was written." % (DEVICES[found]["name"], DEVICES[wanted]["name"]))
+        return found
+    if wanted:
+        return wanted
+    if assume_yes:
+        sys.exit("Could not tell which device this is: nothing was written. Run it again with --device 2.16 or --device 1.54.")
+    devices = list(DEVICES)
+    print("\nWhich device is this?")
+    for i, device in enumerate(devices, 1):
+        print("  %d) %s" % (i, DEVICES[device]["name"]))
+    try:
+        answer = input("Press 1 or 2, then Enter: ").strip()
+    except EOFError:
+        answer = ""
+    if answer not in ("1", "2"):
+        sys.exit("No device chosen: nothing was written.")
+    return devices[int(answer) - 1]
+
+
 def read_partition_table(path):
-    """prebuilt/partitions.bin as {label: (offset, size)}: 32-byte entries starting AA 50, until the first that does not."""
+    """partitions.bin as {label: (offset, size)}: 32-byte entries starting AA 50, until the first that does not."""
     table = {}
     with open(path, "rb") as f:
         data = f.read()
@@ -129,33 +169,44 @@ def read_partition_table(path):
     return table
 
 
-def check_layout(pre, parts):
-    """Refuses to flash a partition table that moves the saves, or an image that is bigger than its slot."""
+def check_layout(pre, parts, device):
+    """Refuses to flash a partition table that moves the saves, an image that is bigger than its slot, or the other device's apps."""
+    folder = DEVICES[device]["folder"]
     table = read_partition_table(os.path.join(pre, "partitions.bin"))
     for label, where in FIXED_PARTITIONS.items():
         if table.get(label) != where:
-            sys.exit("prebuilt/partitions.bin puts %s at %s, not at 0x%x size 0x%x as on the board: flashing it would lose saves." % (
-                label, "nowhere" if label not in table else "0x%x size 0x%x" % table[label], where[0], where[1]))
+            sys.exit("%s/partitions.bin puts %s at %s, not at 0x%x size 0x%x as on the board: flashing it would lose saves." % (
+                folder, label, "nowhere" if label not in table else "0x%x size 0x%x" % table[label], where[0], where[1]))
     for key, name in parts:
         if key not in APP_SLOTS:
             continue
         label, offset, size = APP_SLOTS[key]
         if table.get(label) != (offset, size):
-            sys.exit("prebuilt/partitions.bin does not have %s at 0x%x size 0x%x, where this installer puts %s." % (label, offset, size, name))
+            sys.exit("%s/partitions.bin does not have %s at 0x%x size 0x%x, where this installer puts %s." % (folder, label, offset, size, name))
         image = os.path.getsize(os.path.join(pre, name))
         if image > size:
-            sys.exit("prebuilt/%s is %d bytes, more than its slot %s (%d bytes)." % (name, image, label, size))
+            sys.exit("%s/%s is %d bytes, more than its slot %s (%d bytes)." % (folder, name, image, label, size))
+        if key in ("tama", "meets"):
+            with open(os.path.join(pre, name), "rb") as f:
+                if (LCD154_MARK in f.read()) != (device == "lcd154"):
+                    sys.exit("%s/%s is not firmware for the %s: nothing was written." % (folder, name, DEVICES[device]["name"]))
 
 
-def flash_firmware(port, with_smart, with_pix, manifest):
-    pre = os.path.join(HERE, "prebuilt")
+def flash_firmware(port, with_smart, with_pix, device):
+    folder, build = DEVICES[device]["folder"], DEVICES[device]["build"]
+    pre = os.path.join(HERE, folder)
+    if not os.path.exists(os.path.join(pre, "tama.bin")):
+        sys.exit("There is no firmware for the %s in %s: nothing was written. Use the web app instead, or build it:  %s" % (
+            DEVICES[device]["name"], folder, build))
+    manifest = load_manifest(folder)
     offsets = dict(DEFAULT_OFFSETS)
     offsets.update({k: int(v, 0) if isinstance(v, str) else v for k, v in manifest.get("offsets", {}).items()})
     parts = [("bootloader", "bootloader.bin"), ("partitions", "partitions.bin"), ("tama", "tama.bin")]
     if os.path.exists(os.path.join(pre, "meets.bin")):  # the Meets / On games have a program of their own since 2026-11-21
         parts.append(("meets", "meets.bin"))
     else:
-        print("prebuilt/meets.bin is not here: the Meets and On games will not start (build it: python tools/build.py meets).")
+        print("%s/meets.bin is not here: the Meets and On games will not start (build it: %s)." % (
+            folder, build.replace("build.py", "build.py meets")))
     if with_smart and not os.path.exists(os.path.join(pre, "smart.bin")):
         print("prebuilt/smart.bin is not here (the Smart app needs code generated from your own Smart dump): installing without it.")
         with_smart = False
@@ -169,12 +220,12 @@ def flash_firmware(port, with_smart, with_pix, manifest):
     for key, name in parts:
         path = os.path.join(pre, name)
         if not os.path.exists(path):
-            sys.exit("%s is missing. Run  python tools/build.py  first." % path)
-    check_layout(pre, parts)
+            sys.exit("%s is missing. Run  %s  first." % (path, build))
+    check_layout(pre, parts, device)
     args = ["--chip", "esp32s3", "--baud", "921600", "write-flash", "--flash-mode", "keep", "--flash-freq", "keep", "--flash-size", "keep"]
     for key, name in parts:
         if key in APP_SLOTS and offsets[key] != APP_SLOTS[key][1]:
-            sys.exit("prebuilt/manifest.json puts %s at 0x%x, the partition table at 0x%x: rebuild with tools/build.py." % (name, offsets[key], APP_SLOTS[key][1]))
+            sys.exit("%s/manifest.json puts %s at 0x%x, the partition table at 0x%x: rebuild with tools/build.py." % (folder, name, offsets[key], APP_SLOTS[key][1]))
         args += [hex(offsets[key]), os.path.join(pre, name)]
     print("\nFlashing the firmware (about a minute) ...")
     if esptool(args, port, check=False) != 0:
@@ -235,6 +286,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port")
     ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--device", choices=[d["size"] for d in DEVICES.values()])
     ap.add_argument("--smart", action="store_true")
     ap.add_argument("--pix", action="store_true")
     ap.add_argument("--no-firmware", action="store_true")
@@ -249,10 +301,13 @@ def main():
     print("=" * 66)
     print(" Tama-emu32 Installer  -  Firmware version %s  -  by Cipt" % manifest.get("version", "?"))
     print("=" * 66)
-    print("For the Waveshare ESP32-S3-Touch-AMOLED-2.16. Plug the board into this PC with a USB cable.\n")
+    print("For the Waveshare ESP32-S3-Touch-AMOLED-2.16 and ESP32-S3-Touch-LCD-1.54. Plug the board into this PC with a USB cable.\n")
 
     port = boardlink.choose_port(args.port)
     mac = identify_board(port)
+    device = None
+    if not args.no_firmware:
+        device = choose_device(port, next((k for k, d in DEVICES.items() if d["size"] == args.device), None), args.yes)
     print()
 
     with_smart = args.smart
@@ -260,12 +315,16 @@ def main():
         if not ask("Put the Tamagotchi emulator firmware on %s (MAC %s)?" % (port, mac), True, args.yes):
             args.no_firmware = True
     if not args.no_firmware:
-        if not args.smart and not args.yes:
+        smart_pix = DEVICES[device]["smart_pix"]
+        if not smart_pix and (args.smart or args.pix):
+            print("The Smart and Pix apps are not made for the %s: installing without them." % DEVICES[device]["name"])
+            with_smart = args.pix = False
+        if smart_pix and not args.smart and not args.yes:
             with_smart = ask("Also install the Tamagotchi Smart app (experimental, needs the Smart ROM)?", False)
         with_pix = args.pix
-        if not args.pix and not args.yes and os.path.exists(os.path.join(HERE, "prebuilt", "pix.bin")):
+        if smart_pix and not args.pix and not args.yes and os.path.exists(os.path.join(HERE, "prebuilt", "pix.bin")):
             with_pix = ask("Also install the Tamagotchi Pix app (it needs your Pix dump on the card as /pix_party.bin)?", False)
-        flash_firmware(port, with_smart, with_pix, manifest)
+        flash_firmware(port, with_smart, with_pix, device)
 
     if args.flash_rom:
         sys.exit("--flash-rom is gone (2026-11-21): the flash no longer has room set aside for a ROM. "

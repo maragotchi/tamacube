@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/logo.png" alt="Tamacube" width="600"></p>
 
-<p align="center">Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16.</p>
+<p align="center">Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16 and ESP32-S3-Touch-LCD-1.54.</p>
 
 ## Supported handhelds
 
@@ -33,14 +33,14 @@ The easiest way is the web app, in Chrome or Edge on a computer:
 
 To run the web app yourself: `python webapp/serve.py`, then open http://127.0.0.1:8210. More in [`webapp/README.md`](webapp/README.md).
 
-Without the web app, install Python 3 and double-click **`INSTALL.bat`**. It asks which port the device is on, flashes it and copies
-the ROMs from `roms/` to the card. Which file is which handheld: [`roms/README.md`](roms/README.md).
+Without the web app, install Python 3 and double-click **`INSTALL.bat`**. It asks which port the device is on, finds out which of the two
+devices it is, flashes it and copies the ROMs from `roms/` to the card. Which file is which handheld: [`roms/README.md`](roms/README.md).
 
 ## Using it
 
 There are three buttons on the device, and they're coded to be as similar to the Tamagotchi as they can be.
 
-**A** (left), **B** (middle, also power) and **C** (right).
+**A** (left), **B** (middle, also power) and **C** (right). On the 1.54, **A** is the button marked PLUS, **B** is PWR and **C** is BOOT.
 
 - **Hold C** in a game to open the menu. It has *Game selection*, *Settings* (screen, brightness, volume, border, menu colour,
   shake screenshot, screen direction) and *Power off*.
@@ -73,7 +73,7 @@ There are three buttons on the device, and they're coded to be as similar to the
 - **"Can't save" when powering off or switching games:** the microSD card isn't answering. This happens when either the microSD card is removed OR something happened to corrupt the microSD card. If the microSD card has been removed, put the card back in. If the microSD card HASN'T been removed, try reseating it.
 - **The picture is upside down:** menu, *Screen direction*.
 - **USB removed before installation done:** Refresh your page and plug the device back in to start the installation process again.
-- **The device won't connect to the installer:** close any serial monitor and unplug it. Turn it off (menu, *Power off*). Hold **A** and plug it back in, then try again.
+- **The device won't connect to the installer:** close any serial monitor and unplug it. Turn it off (menu, *Power off*). Hold **A** (**C** on the 1.54) and plug it back in, then try again.
 - **The device isn't showing as an option to connect to the installer:** Ensure there are no other applications using the serial monitor. If you're unsure, restart your computer. If it still does not show, try another USB-C cable and ensure you're using Chrome or Edge. Firefox works, but requires the latest version.
 
 ## Building from source
@@ -83,10 +83,12 @@ Needs [arduino-cli](https://arduino.github.io/arduino-cli/). The first build tak
 ```
 python tools/build.py --setup     install the ESP32 core and libraries, then build everything
 python tools/build.py tama        only the Tamagotchi app (also: meets)
+python tools/build.py --board lcd154
+                                  both apps for the 1.54
 ```
 
-Builds go to `prebuilt/`. Build from a path without brackets in it, as the ESP32 build fails on Windows otherwise. Hardware and flash
-layout: [`docs/HARDWARE.md`](docs/HARDWARE.md). Serial commands: [`docs/SERIAL.md`](docs/SERIAL.md).
+Builds go to `prebuilt/`, the 1.54's to `prebuilt/lcd154/`. Build from a path without brackets in it, as the ESP32 build fails on Windows
+otherwise. Hardware and flash layout: [`docs/HARDWARE.md`](docs/HARDWARE.md). Serial commands: [`docs/SERIAL.md`](docs/SERIAL.md).
 
 ## Credits and licence
 

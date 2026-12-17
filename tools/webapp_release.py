@@ -3,7 +3,7 @@
     python tools/webapp_release.py            every device
     python tools/webapp_release.py lcd154     only the Touch-LCD-1.54 (its folder firmware/lcd154)
 
-Run it after tools/build.py (the 1.54's builds: the tama sketch with -DTAMA_BOARD_LCD154, in build/tama_lcd154 and build/meets_lcd154).
+Run it after tools/build.py (and tools/build.py --board lcd154, whose builds are in build/tama_lcd154 and build/meets_lcd154).
 A build made for the other device is refused, and so are two devices with different version numbers: the page knows one number. Raise the number in firmware/tama/src/app/version.h first: the page only sees that number.
 The Smart app is included when it has been built (tools/smart/README.md), but never committed: it contains code generated from a
 Smart dump, and .gitignore keeps webapp/firmware/smart.bin out (the same rule as prebuilt/smart.bin).
