@@ -60,6 +60,10 @@ There are three buttons on the device, and they're coded to be as similar to the
 - Meets / On can connect to Mixing Meets and MyMeets. Only the official applications for Mixing Meets have been tested. Marriage (up to 25 generations), item transfer and gotchi transfer have been tested.
 - 4U/4U+ supports NFC touch spots by replacing the NFC requirement with a touch requirement instead. This can be turned on/off as needed in settings.
 - The iD, iD L, P's, 4U and 4U+ can have their DLC added to the device (via the web app) and installed directly without any Wi-Fi or Bluetooth required. Meets / On are excluded from this to respect MyMeets + Mixing Meets development.
+- On classic monochrome games, Tama-Go and Friends, **hold C → Settings → LCD style** to preview the paused game.
+  Press **B** on *Mode* to cycle through *Original* (the existing grid), *Soft LCD* (thin gaps and a short afterimage)
+  and *Clean* (no grid). Press **B** on *Palette* to change colours. Select *Save* for this game or hold **C** to cancel.
+  Choose *Original* and *Default* to restore the original look.
 - Tama-Go figures can be added to the device and utilized in play.
 - Saves from tamaemu (`.bin.sav` files) can be added like any ROM. They show in the game list with an *Emu* tag.
 - Borders can be made from any picture in the web app (*Border manager*) and picked on the device under *Settings*, *Border*.

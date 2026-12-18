@@ -1,4 +1,5 @@
 #include "menus.h"
+#include "mono_lcd.h"
 
 #include "audio.h"
 #include "battery_meter.h"
@@ -903,6 +904,7 @@ enum SettingsRow {
   // the settings page
   ROW_SCREEN,  // the toy's own screen sleep; the Tama-Go and first-generation games get the board's one-minute timer
   ROW_BRIGHTNESS,
+  ROW_LCD_STYLE,
   ROW_VOLUME,  // for every game (one setting for the board, as in the Smart and Pix apps)
   ROW_LANGUAGE,  // the Japanese classic games with English words only (e0c6_text.h): English or the game's own Japanese (the owner, 1 December)
   ROW_CPU_SPEED,  // the Angel only: the toy's processor at its own speed, or fast menus (the owner, 2 December)
@@ -932,6 +934,8 @@ static void buildVisibleRows() {
   visibleCount = 0;
   const int first = onSettingsPage ? FIRST_SETTINGS_ROW : 0, end = onSettingsPage ? ROW_COUNT : FIRST_SETTINGS_ROW;
   for (int r = first; r < end; r++) {
+    if (r == ROW_LCD_STYLE && (game.profile < 0 || !(game.isTamago || game.isE0c6)))
+      continue;
     if (r == ROW_FIGURE && !(game.isTamago && tamagoHasFigures()))
       continue;
     if (r == ROW_DOWNLOADS && !downloadsAvailable)
@@ -1016,7 +1020,7 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
 
   static const char *const LABELS[ROW_COUNT] = {
       "Game selection", "DLC", "Load figure", "Load files via USB", "Settings", "Power off", "Back",
-      "Screen", "Brightness", "Volume", "Language", "Processor speed", "Disable touch screen", "Stretch to fit", "Border", "Border brightness", "Border for", "Menu colour",
+      "Screen", "Brightness", "LCD style", "Volume", "Language", "Processor speed", "Disable touch screen", "Stretch to fit", "Border", "Border brightness", "Border for", "Menu colour",
       "Shake screenshot", "Screen direction", "Touch calibration", "Tutorial", "Back"};
   keepSelectionShown(selected);
   const int rowH = settingsRowH();
@@ -1039,6 +1043,9 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
       }
       case ROW_SCREEN:
         snprintf(value, sizeof value, "%s", gameSettings.screenMode == SCREEN_ALWAYS_ON ? "Always on" : "Timer");
+        break;
+      case ROW_LCD_STYLE:
+        snprintf(value, sizeof value, "%s", MonoLcd::modes[MonoLcd::current.mode]);
         break;
       case ROW_BRIGHTNESS:
         snprintf(value, sizeof value, "%d%%", gameSettings.brightness * 20);
@@ -1209,6 +1216,91 @@ static bool runBorderList(uint16_t *canvas) {
     delay(6);
   }
   return changed;
+}
+
+// A preview of the paused game. Only Save commits the two choices, together, for this ROM.
+constexpr int LCD_STYLE_TOP = 270, LCD_STYLE_ROWS = 3;
+
+static void drawLcdStyle(uint16_t *canvas, MonoLcd::Style draft, int selected, bool failed) {
+  UiDrawScope again([=](uint16_t *c) { drawLcdStyle(c, draft, selected, failed); });
+  uiSetTarget(canvas);
+  drawPanel(canvas, false);
+  menuLookTitle("LCD style");
+  menuLookTitleNote(failed ? "Save failed" : "This game");
+  const int w = game.isTamago ? TAMAGO_W : E0C6_W, h = game.isTamago ? TAMAGO_H : E0C6_H;
+  const int scale = game.isTamago ? 5 : 9;
+  const int left = (UI_W - w * scale) / 2, top = 108 + (156 - h * scale) / 2;
+  if (top < uiClipBottom() && top + h * scale > uiClipTop()) {
+    uint8_t picture[TAMAGO_W * TAMAGO_H];
+    if (game.isTamago)
+      tamagoPicture(picture);
+    else
+      e0c6Picture(picture);
+    uint16_t palette[4];
+    for (int i = 0; i < 4; ++i)
+      palette[i] = tamagoColour(i, draft.theme);
+    MonoLcd::tiles.prepare(draft, scale, palette, uiBlend);
+    for (int y = 0; y < h * scale; ++y)
+      if (top + y >= uiClipTop() && top + y < uiClipBottom())
+        MonoLcd::tiles.row(canvas + (top + y) * UI_W + left, picture + y / scale * w, w, y % scale);
+  }
+  menuLookRow(LCD_STYLE_TOP, MENU_LIST_ROW_H, selected == 0, "Mode", MonoLcd::modes[draft.mode]);
+  menuLookRow(LCD_STYLE_TOP + MENU_LIST_ROW_H, MENU_LIST_ROW_H, selected == 1, "Palette", MonoLcd::themes[draft.theme]);
+  menuLookRow(LCD_STYLE_TOP + 2 * MENU_LIST_ROW_H, MENU_LIST_ROW_H, selected == 2, "Save");
+  menuLookHints(selected == 2 ? "save" : "change");
+}
+
+static void runLcdStyle(uint16_t *canvas) {
+  MonoLcd::Style draft = MonoLcd::current;
+  MenuKeys keys;
+  menuKeysBegin(&keys);
+  int selected = 0;
+  bool redraw = true, failed = false;
+  for (;;) {
+    if (redraw) {
+      drawLcdStyle(canvas, draft, selected, failed);
+      pushWithTitle(canvas);
+      Serial.printf("[lcd-style] %s / %s, row %d\n", MonoLcd::modes[draft.mode], MonoLcd::themes[draft.theme], selected);
+      redraw = false;
+    }
+    serviceSerial(canvas);
+    const uint8_t events = menuKeysPoll(&keys);
+    int next = menuStep(selected, events, LCD_STYLE_ROWS);
+    bool choose = events & MENU_CHOOSE;
+    if (events & MENU_BACK)
+      return;
+    int x, y;
+    if (pollTap(&x, &y)) {
+      if (tapOutsidePanel(y))
+        return;
+      if (x >= MENU_BAR_X && x < MENU_BAR_X + MENU_BAR_W && y >= LCD_STYLE_TOP &&
+          y < LCD_STYLE_TOP + LCD_STYLE_ROWS * MENU_LIST_ROW_H) {
+        next = (y - LCD_STYLE_TOP) / MENU_LIST_ROW_H;
+        choose = true;
+      }
+    }
+    redraw = choose || next != selected;
+    selected = next;
+    if (choose) {
+      failed = false;
+      if (selected == 0)
+        draft.mode = (draft.mode + 1) % MonoLcd::ModeCount;
+      else if (selected == 1)
+        draft.theme = (draft.theme + 1) % MonoLcd::themeCount;
+      else {
+        if (draft.pack() == MonoLcd::current.pack())
+          return;
+        gameSaveSetting("lcd", draft.pack());
+        if (gameLoadSetting("lcd", 255) == draft.pack()) {
+          MonoLcd::current = draft;
+          Serial.printf("[lcd-style] saved %u for %08x\n", draft.pack(), (unsigned)game.hash);
+          return;
+        }
+        failed = true;
+      }
+    }
+    delay(6);
+  }
 }
 
 static bool changeSetting(int row) {
@@ -1387,6 +1479,10 @@ bool menuRun(SwitchRequest *request) {
           powerOffArmed = true;  // the first press asks, the second switches off
         else
           lifecyclePowerOff();
+      } else if (row == ROW_LCD_STYLE) {
+        runLcdStyle(canvas);
+        menuKeysBegin(&keys);
+        redrawAll = true;
       } else if (row == ROW_BEZEL) {
         runBorderList(canvas);  // backing out returns here
         menuKeysBegin(&keys);
