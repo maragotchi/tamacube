@@ -37,6 +37,7 @@ void tamagoBenchmark();    // serial M: how fast the core runs a power-on (a cop
 // ---- picture (used by the renderer in display.cpp and by the menus) ----
 constexpr int TAMAGO_W = 48, TAMAGO_H = 31;
 void tamagoPicture(uint8_t *shades);  // 48 x 31 bytes, 0 (light) .. 3 (dark)
+uint16_t tamagoColour(int shade, uint8_t theme);
 uint16_t tamagoColour(int shade);     // the panel colour of a shade
 void tamagoDrawDimmed(uint16_t *canvas480);  // the picture dimmed, for behind a menu
 void tamagoCopyPicture(uint16_t *image128);  // 128 x 128 RGB565, for the screenshot command

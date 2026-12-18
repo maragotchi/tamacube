@@ -1,4 +1,5 @@
 #include "tamago.h"
+#include "mono_lcd.h"
 #include "tamago_icons.h"
 
 #include <SD.h>
@@ -52,7 +53,12 @@ static uint16_t rgb(int r, int g, int b) {
   return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 uint16_t tamagoColour(int shade) {
+  return tamagoColour(shade, MonoLcd::current.theme);
+}
+uint16_t tamagoColour(int shade, uint8_t theme) {
   static const uint16_t PALETTE[4] = {rgb(206, 218, 176), rgb(148, 164, 128), rgb(84, 100, 82), rgb(26, 32, 28)};
+  if (theme)
+    return MonoLcd::colour(theme, shade);
   return PALETTE[shade & 3];
 }
 
