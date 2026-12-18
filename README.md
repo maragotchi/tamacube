@@ -99,6 +99,8 @@ Tamacube is made by [maragotchi](https://github.com/maragotchi), [Cipt](https://
 The emulator code is GPL-3.0. It contains tamaemu by maragotchi and, for the first-generation games,
 [TamaLIB](https://github.com/jcrona/tamalib) by Jean-Christophe Rona; see [`NOTICE.md`](NOTICE.md).
 
+Connection v3 and Uratama support is based on [BrickEmuPy](https://github.com/azya52/BrickEmuPy) by azya52.
+
 Logo designed by [Squalius-cephalus](https://github.com/Squalius-cephalus).
 
 Included borders designed by [Kip](https://www.instagram.com/tamagotchi.ph/).
