@@ -322,12 +322,37 @@ static void applyPixelGrid(int firstY, int cell, int gap, int originY, int heigh
   }
 }
 
+// The grid between the dots of a picture that does not fill the width: only inside x0 .. x0 + width (the rest of the row is left alone).
+static void applyPixelGridAt(int firstY, int cell, int gap, int originY, int heightY, int x0, int width, uint16_t colour) {
+  const int before = gap / 2, after = gap - before;
+  for (int r = 0; r < BAND_DST; r++) {
+    uint16_t *row = displayBand + (size_t)r * LCD_PX;
+    if (firstY + r < originY || firstY + r >= originY + heightY)
+      continue;
+    const int fy = (firstY + r - originY) % cell;
+    if (fy < before || fy >= cell - after) {
+      for (int x = x0; x < x0 + width; x++)
+        row[x] = colour;
+      continue;
+    }
+    for (int c = 0; c < width; c += cell) {
+      for (int k = 0; k < before; k++)
+        row[x0 + c + k] = colour;
+      for (int k = cell - after; k < cell && c + k < width; k++)
+        row[x0 + c + k] = colour;
+    }
+  }
+}
+
 // The Tama-Go's 48 x 31 picture (shades 0..3), drawn 8x in the middle of the square with its ten icons in a row above and a row below it,
 // through the same bands, overlay and capture.
 static void renderTamago(bool force) {
   static uint8_t previous[TAMAGO_W * TAMAGO_H], previousIcons[TAMAGO_ICONS];
   static bool havePrevious = false;
-  constexpr int PICTURE_H = TAMAGO_H * 8, PICTURE_TOP = (LCD_PX - PICTURE_H) / 2, BANDS = LCD_PX / BAND_DST;
+  // the picture's size and scale: the Tama-Go / Friends 48 x 31 at 8x, the Connection v3 32 x 30 at 9x (tamagoGeometry)
+  const TamagoGeometry geo = tamagoGeometry();
+  const int W = geo.w, SC = geo.scale, PICTURE_H = geo.h * SC, PICTURE_TOP = (LCD_PX - PICTURE_H) / 2, PICTURE_LEFT = (LCD_PX - W * SC) / 2;
+  constexpr int BANDS = LCD_PX / BAND_DST;
   bezelUpdate(true);
   uint8_t picture[TAMAGO_W * TAMAGO_H], icons[TAMAGO_ICONS];
   tamagoPicture(picture);
@@ -342,14 +367,15 @@ static void renderTamago(bool force) {
   for (int s = 1; s < 4; s++)
     iconColour[s] = palette[s];
   const uint16_t gridColour = uiBlend(palette[0], palette[1], 3);
+  const uint16_t *face = tamagoFace();  // the Uratama: its own face behind the dots (stars, bands), dots with a 1 px gap like its LCD
 
   // what a panel row shows: a picture row, a row of icon art (1000 + art row: top icons, 2000 + art row: bottom icons) or nothing
   // (the same key twice = copy the row above)
   constexpr int iconArt = TAMAGO_ICON_ART, iconScale = TAMAGO_ICON_SCALE;  // (the art is 48 x 48, drawn one to one)
   auto rowKey = [&](int y) {
-    const int py = y - PICTURE_TOP, top = y - TAMAGO_ICON_TOP, bottom = y - TAMAGO_ICON_BOTTOM;
+    const int py = y - PICTURE_TOP, top = y - geo.iconTop, bottom = y - geo.iconBottom;
     if (py >= 0 && py < PICTURE_H)
-      return py / 8;
+      return py / SC;
     if (top >= 0 && top < TAMAGO_ICON_PX)
       return 1000 + top / iconScale;
     if (bottom >= 0 && bottom < TAMAGO_ICON_PX)
@@ -361,7 +387,7 @@ static void renderTamago(bool force) {
     bool dirty = force || captureNow;
     for (int r = 0; r < BAND_DST && !dirty; r++) {
       const int key = rowKey(top + r);
-      if (key >= 1000 ? iconsChanged : key >= 0 && memcmp(&picture[key * TAMAGO_W], &previous[key * TAMAGO_W], TAMAGO_W))
+      if (key >= 1000 ? iconsChanged : key >= 0 && memcmp(&picture[key * W], &previous[key * W], W))
         dirty = true;
     }
     if (!dirty)
@@ -369,21 +395,42 @@ static void renderTamago(bool force) {
     for (int r = 0; r < BAND_DST; r++) {
       const int key = rowKey(top + r);
       uint16_t *row = displayBand + (size_t)r * LCD_PX;
-      if (r > 0 && key == rowKey(top + r - 1)) {
+      if (r > 0 && !face && key == rowKey(top + r - 1)) {
         memcpy(row, row - LCD_PX, LCD_PX * 2);
         continue;
       }
-      if (key >= 0 && key < 1000) {
-        const uint8_t *source = &picture[key * TAMAGO_W];
-        for (int x = 0; x < TAMAGO_W; x++) {
+      const uint16_t *back = face ? face + (size_t)(top + r) * LCD_PX : nullptr;
+      if (key >= 0 && key < 1000 && back) {
+        const uint8_t *source = &picture[key * W];
+        const bool gapRow = (top + r - PICTURE_TOP) % SC == SC - 1;
+        memcpy(row, back, LCD_PX * 2);
+        for (int x = 0; x < W; x++) {
           const uint16_t c = palette[source[x]];
-          for (int k = 0; k < 8; k++)
-            row[x * 8 + k] = c;
+          for (int k = 0; k < SC; k++) {
+            const int px = PICTURE_LEFT + x * SC + k;
+            row[px] = (source[x] && !gapRow && k < SC - 1) ? c : back[px];
+          }
         }
         continue;
       }
-      for (int x = 0; x < LCD_PX; x++)
-        row[x] = palette[0];
+      if (key >= 0 && key < 1000) {
+        const uint8_t *source = &picture[key * W];
+        for (int x = 0; x < PICTURE_LEFT; x++)
+          row[x] = palette[0];
+        for (int x = PICTURE_LEFT + W * SC; x < LCD_PX; x++)
+          row[x] = palette[0];
+        for (int x = 0; x < W; x++) {
+          const uint16_t c = palette[source[x]];
+          for (int k = 0; k < SC; k++)
+            row[PICTURE_LEFT + x * SC + k] = c;
+        }
+        continue;
+      }
+      if (back)
+        memcpy(row, back, LCD_PX * 2);
+      else
+        for (int x = 0; x < LCD_PX; x++)
+          row[x] = palette[0];
       if (key >= 1000) {
         const int first = key >= 2000 ? TAMAGO_ICONS_PER_ROW : 0, artRow = key % 1000;
         for (int i = 0; i < TAMAGO_ICONS_PER_ROW; i++) {
@@ -395,12 +442,17 @@ static void renderTamago(bool force) {
           for (int x = 0; x < iconArt; x++) {
             const int level = iconArtPixel(art, x);
             if (level)
-              dst[x] = ink[level];
+              dst[x] = back ? (level == 3 ? c : uiBlend(dst[x], c, level == 2 ? 11 : 5)) : ink[level];
           }
         }
       }
     }
-    applyPixelGrid(top, 8, 2, PICTURE_TOP, PICTURE_H, gridColour);
+    if (face)
+      ;  // (the Uratama's face shows between its dots)
+    else if (PICTURE_LEFT == 0)
+      applyPixelGrid(top, SC, 2, PICTURE_TOP, PICTURE_H, gridColour);
+    else
+      applyPixelGridAt(top, SC, 2, PICTURE_TOP, PICTURE_H, PICTURE_LEFT, W * SC, gridColour);
     if (overlay && overlayActive && *overlayActive)
       overlay(displayBand, LCD_Y0 + top);
     if (captureNow) {

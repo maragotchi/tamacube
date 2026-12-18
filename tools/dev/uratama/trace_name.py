@@ -1,0 +1,21 @@
+import ctypes, sys, os
+d = ctypes.CDLL(os.path.abspath('ura_trace.dll'))
+d.t_count.restype = ctypes.c_uint32; d.t_buf.restype = ctypes.POINTER(ctypes.c_uint32); d.t_pcs.restype = ctypes.POINTER(ctypes.c_uint32)
+r = open(sys.argv[1], 'rb').read(); d.t_init(r, len(r), 4000000)
+def run(sec, log=False):
+    d.t_log(1 if log else 0)
+    if log: d.t_step_run(int(sec*1e6))
+    else: d.t_run(int(sec*1e6))
+def tap(k, log=False): d.t_keys(k); run(.15, log); d.t_keys(0); run(.6, log)
+run(4)
+for k in 'abbbbbb': tap({'a':1,'b':2}[k])
+run(2)
+for k in 'bbb': tap(2)
+run(142)
+for k in 'aaabbbccaa': tap({'a':1,'b':2,'c':4}[k])
+run(1)
+d.t_log(1); d.t_keys(1); d.t_step_run(150000); d.t_keys(0); d.t_step_run(600000)
+n = d.t_count(); b = d.t_buf(); p = d.t_pcs()
+from collections import Counter
+c = Counter((p[i], b[i] >> 4) for i in range(n))
+for (pc, blk), k in sorted(c.items()): print('%04X %05X0 %d' % (pc, blk, k))

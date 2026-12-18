@@ -53,6 +53,8 @@ const RomProfile ROM_PROFILES[] = {
     // The Tama-Go's ROM is recognised by its size and vectors instead (identify()): resetVector 0 never matches.
     {"tamago", "Tama-Go", 0, 0, CONFIG_TAMAGO},
     {"friends", "Friends", 0, 0, CONFIG_TAMAGO},   // also recognised by size and vectors (tamago.cpp), as the Tama-Go
+    {"uratama", "Uratama", 0, 0, CONFIG_TAMAGO},   // the same: 512 KB and its vectors (tamago.cpp), played by the Tama-Go app with its own core
+    {"v3", "Connection v3", 0, 0, CONFIG_TAMAGO},  // the same, 512 KB; its own core (src/tamago/v3_core.c) under the Tama-Go's app
     // The first-generation handhelds (P1, P2, Yasashii ...; not the Digimon): 12 / 16 KB of 12-bit words, recognised by size and content (e0c6.cpp).
     {"e0c6", "Classic", 0, 0, CONFIG_E0C6},
     // One more 8 MB dump with the iD L's memory map (booted on the PC with the "idl" device; sleep/link addresses of that profile are unchecked for them).
@@ -571,7 +573,7 @@ static int identify(File &f, bool byVectorOnly) {
   if (byVectorOnly)
     return identifyVectors(size, vectorAtStart, vectorAt4M);
   if (tamagoLooksLikeRom(f, size)) {
-    const char *device = tamagoIsFriendsRom(f, size) ? "friends" : "tamago";
+    const char *device = tamagoRomDevice(f, size);
     for (int i = 0; i < ROM_PROFILE_COUNT; i++) {
       if (!strcmp(ROM_PROFILES[i].device, device))
         return i;

@@ -18,6 +18,8 @@ struct FigureEntry {
 // Is this open file a Tama-Go ROM (640 KB) or a Tamagotchi Friends ROM (768 KB), both reset vector 0xCC00? Called by the card scan.
 bool tamagoLooksLikeRom(File &f, size_t size);
 bool tamagoIsFriendsRom(File &f, size_t size);  // ... and it is the Friends one
+const char *tamagoRomDevice(File &f, size_t size);  // "tamago", "friends", "uratama" or "v3" (the ROM profile's device)
+bool tamagoIsUratama();                            // the loaded game is the Uratama (its own core, no figures or test mode)
 bool tamagoHasFigures();                         // the loaded game takes figures (the Tama-Go does, the Friends does not)
 // Reads the ROM into memory (PSRAM). The file may be closed afterwards.
 bool tamagoRomLoad(File &f, size_t size);
@@ -35,9 +37,16 @@ void tamagoLinkGive(const char *hex);     // serial Z<64 hex>: a packet from the
 void tamagoBenchmark();    // serial M: how fast the core runs a power-on (a copy of the game; the game itself is not touched)
 
 // ---- picture (used by the renderer in display.cpp and by the menus) ----
-constexpr int TAMAGO_W = 48, TAMAGO_H = 31;
-void tamagoPicture(uint8_t *shades);  // 48 x 31 bytes, 0 (light) .. 3 (dark)
+constexpr int TAMAGO_W = 48, TAMAGO_H = 31;   // the biggest picture (the Tama-Go's); buffers are this size
+struct TamagoGeometry {
+  int w, h, scale;        // the picture: w x h dots, each drawn scale x scale on the panel (Tama-Go 48 x 31 x 8, v3 32 x 30 x 9)
+  int iconTop, iconBottom;  // panel rows where the two icon rows start
+};
+TamagoGeometry tamagoGeometry();
+void tamagoPicture(uint8_t *shades);  // w x h bytes (tamagoGeometry), 0 (light) .. 3 (dark)
 uint16_t tamagoColour(int shade);     // the panel colour of a shade
+// The Uratama's own face behind its dots (384 x 384 RGB565, from the owner's photo of a real one), nullptr for the Tama-Go / Friends.
+const uint16_t *tamagoFace();
 void tamagoDrawDimmed(uint16_t *canvas480);  // the picture dimmed, for behind a menu
 void tamagoCopyPicture(uint16_t *image128);  // 128 x 128 RGB565, for the screenshot command
 
