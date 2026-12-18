@@ -9,6 +9,7 @@
 - Tamagotchi iD L (Japanese and English), iD L Spacey, iD L 15th
 - Tamagotchi 4U, 4U+
 - Tamagotchi P's
+- Tamagotchi m!x: Melody, Spacy, 20th, Dream, Gift, Sanrio
 - Tamagotchi Meets: Fairy, Magic, Pastel, Sanrio, Fantasy, Sweets
 - Tamagotchi On: Fairy, Magic, Wonder Garden
 - Tamagotchi Some: Fairy, Magic
@@ -19,6 +20,8 @@
 - Tamaotch
 - Tama-Go
 - Tamagotchi Friends
+- Tamagotchi Connection v3
+- Ura Jinsei Enjoi Tamagotchi (Uratama)
 
 No ROMs are included.
 
