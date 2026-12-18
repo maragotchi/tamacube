@@ -23,7 +23,7 @@ typedef struct {
 } Pattern;
 
 enum { P_GATE_MAIN, P_GATE_WAIT, P_GATE_TICK, P_TIME0, P_TIME1, P_TIME2, P_FILL_G, P_FILL_PAL, P_FLASH_WRITE,
-       P_NAT_SCAN, P_NAT_SAME_ID_EN, P_NAT_SAME_ID_JP, P_NAT_BIT_EN, P_NAT_BIT_JP, P_N };
+       P_NAT_SCAN, P_NAT_SAME_ID_EN, P_NAT_SAME_ID_JP, P_NAT_BIT_EN, P_NAT_BIT_JP, P_FILL_G_K, P_FILL_PAL_K, P_N };
 static const Pattern PATTERNS[P_N] = {
     /* name           sram arm  n   before  hash         head */
     {"gate_main",   0, 0,  16, 0x00, 0xa7ae010eu, {0xb570u, 0x4b00u, 0x68dbu, 0x71bu}},          /* the main loop's pass */
@@ -43,6 +43,12 @@ static const Pattern PATTERNS[P_N] = {
     {"nat_same_id_jp", 0, 0,  28, 0x00, 0x857e560cu, {0xb510u, 0x7802u, 0x23d9u, 0x9bu}, 1},
     {"nat_bit_en",     0, 0,  23, 0x00, 0x8179a4a0u, {0xb510u, 0x2u, 0x2000u, 0x2a1du}, 1},
     {"nat_bit_jp",     0, 0,  24, 0x00, 0xc89f29a3u, {0xb510u, 0x2u, 0x2000u, 0x2a1du}, 1},
+    /* The compositor's two entry points as kamuigakai's English patcher rewrites them (github.com/kamuigakai/meets-english-patcher,
+     * apply_text_colours; 18 December 2026, from a patched Japanese v056): its own painter in place of fill_g, which stores finished
+     * colours, and fill_pal with a path for pixels that are colours already. With the firmware's own patterns not matching, the native
+     * renderer stayed off and the game drew every pixel interpreted (the owner: "runs REALLY slowly without any of the speed ups"). */
+    {"fill_g_k",    1, 0,  57, 0x00, 0xb31ee892u, {0xb5ffu, 0x0004u, 0x9801u, 0x4284u}},
+    {"fill_pal_k",  1, 0, 243, 0x00, 0xd4934b85u, {0xb5f0u, 0x465fu, 0x4656u, 0x464du}},
 };
 /* inside fill_g / fill_pal (offsets from their entry): the literal loads that name the RAM they use, the BL to the per-pixel compositor,
  * and the ldrb that reads the object count (its offset field is 8 in the 2018-early 2019 builds, 4 in the later ones) */
@@ -294,30 +300,43 @@ void meets_fw_scan_sram(MeetsCore *c)
     f->sram_scanned = 1;
     find_save_loops(c, f);
     find_idle_timer(c, f);
-    const uint32_t g = r[P_FILL_G], p = r[P_FILL_PAL];
+    /* the patched pair counts only whole: both entries, and the compositor's "keep the frame buffer" branch returning the inverted
+     * colour (ldrh r0,[r3,r2]; mvns r0,r0, once in it) */
+    const int direct = !r[P_FILL_G] && !r[P_FILL_PAL] && r[P_FILL_G_K] && r[P_FILL_PAL_K];
+    const uint32_t g = direct ? r[P_FILL_G_K] : r[P_FILL_G], p = direct ? r[P_FILL_PAL_K] : r[P_FILL_PAL];
     if (!g || !p) return;
     /* the compositor fill_pal calls: the first RAM address it loads is the object table */
     const uint32_t h1 = (uint32_t)meets_rd8(c, p + FP_G_CALL) | (uint32_t)meets_rd8(c, p + FP_G_CALL + 1) << 8;
     const uint32_t h2 = (uint32_t)meets_rd8(c, p + FP_G_CALL + 2) | (uint32_t)meets_rd8(c, p + FP_G_CALL + 3) << 8;
-    uint32_t objt = 0;
+    uint32_t objt = 0; int g_direct = 0;
     if ((h1 >> 11) == 30 && (h2 >> 11) == 31) {
         int32_t off = (int32_t)(((h1 & 0x7FFu) << 12) | ((h2 & 0x7FFu) << 1));
         if (off & 0x400000) off -= 0x800000;
         const uint32_t comp = p + FP_G_CALL + 4 + (uint32_t)off;
+        /* (where in the compositor differs between the builds: 0x3e in the early ones, 0x238 in the later) */
+        for (uint32_t a = comp; a + 4 <= g && a < comp + 0x400u; a += 2)
+            if (meets_rd8(c, a) == 0x98u && meets_rd8(c, a + 1) == 0x5Au && meets_rd8(c, a + 2) == 0xC0u && meets_rd8(c, a + 3) == 0x43u) g_direct++;
+        g_direct = g_direct == 1;
         for (uint32_t a = comp; a < comp + 0x30 && !objt; a += 2) { const uint32_t v = literal(c, a); if (in_sram(v)) objt = v; }
     }
-    const uint32_t count = (((uint32_t)meets_rd8(c, p + FP_COUNT) | (uint32_t)meets_rd8(c, p + FP_COUNT + 1) << 8) >> 6) & 31;
-    const uint32_t fb = literal(c, g + FG_FBPTR), pr = literal(c, p + FP_PAL_R), pg = literal(c, p + FP_PAL_G), pb = literal(c, p + FP_PAL_B);
+    /* in the patched pair the palette look-ups stand 4 and 2 bytes further on, and the painter loads the frame buffer pointer at +0x22 */
+    const uint32_t fp_count = direct ? FP_COUNT + 4u : FP_COUNT, fp_pal_b = direct ? FP_PAL_B + 2u : FP_PAL_B;
+    const uint32_t count = (((uint32_t)meets_rd8(c, p + fp_count) | (uint32_t)meets_rd8(c, p + fp_count + 1) << 8) >> 6) & 31;
+    const uint32_t fb = literal(c, g + (direct ? 0x22u : FG_FBPTR)), pr = literal(c, p + FP_PAL_R), pg = literal(c, p + FP_PAL_G), pb = literal(c, p + fp_pal_b);
     const uint32_t lo = literal(c, p + FP_PAL_LO), hi = literal(c, p + FP_PAL_HI);
     if (fb != literal(c, p + 0x6Eu) || !in_sram(fb) || !in_sram(objt) || !in_sram(pr) || !in_sram(pg) || !in_sram(pb) || !in_sram(lo) || hi != lo + 1 || (count != 8 && count != 4))
         return;                                                                     /* not the code the native renderer was written for: leave it off */
+    if (direct) {      /* the painter's own palette: one table, red at the literal it loads at +0x42, green 0x200 and blue 0x400 above */
+        if (literal(c, g + 0x42u) != pr + count || pg != pr + 0x200u || pb != pr + 0x400u || !g_direct) return;
+    }
+    f->direct = (uint8_t)direct;
     f->fill_g = g; f->fill_pal = p; f->fbptr = fb; f->objt = objt;
     f->pal_r = pr; f->pal_g = pg; f->pal_b = pb; f->pal_lo = lo; f->layout = count == 4;
     /* The third caller of the compositor (meets_hle_fill_b) stands 0x200 after fill_pal in all twelve builds, the same code but for the
      * offset it adds to its buffer (0x4c, and 0x48 in the builds whose object records are 4 bytes shorter): 76 halfwords, checked by their
      * hash; its call at +0x4c must go to the compositor fill_pal calls. */
     f->fill_b = 0; f->fill_b_dst = 0;
-    if ((h1 >> 11) == 30 && (h2 >> 11) == 31) {
+    if (!direct && (h1 >> 11) == 30 && (h2 >> 11) == 31) {      /* (patched: the capture is left to the firmware's own code) */
         const uint32_t b = p + 0x200u; uint32_t h = 2166136261u;
         for (uint32_t i = 0; i < 76; i++) { const uint32_t u = (uint32_t)meets_rd8(c, b + 2 * i) | (uint32_t)meets_rd8(c, b + 2 * i + 1) << 8; h = (h ^ (u & mask_t(u))) * 16777619u; }
         const uint32_t add = meets_rd8(c, b + 0x36u), buf = literal(c, b + 0x32u);

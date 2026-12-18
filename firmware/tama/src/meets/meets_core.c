@@ -1627,7 +1627,8 @@ MEETS_IRAM uint64_t meets_run(MeetsCore *c, uint32_t count)
             if (c->hle && (pc == c->fw->fill_g || pc == c->fw->fill_pal)) {
                 uint32_t lr = c->r[14];
                 uint64_t px0 = c->hle_px[0] + c->hle_px[1], it0 = c->hle_iter;
-                if (pc == c->fw->fill_g) meets_hle_fill_g(c, c->r[0] & 0xFF, c->r[1] & 0xFF, c->r[2] & 0xFF, c->r[3] & 0xFF); else meets_hle_fill_pal(c, c->r[0] & 0xFF, c->r[1] & 0xFF, c->r[2] & 0xFF, c->r[3] & 0xFF);
+                if (pc == c->fw->fill_g && c->fw->direct) meets_hle_fill_g_direct(c, c->r[0], c->r[1], c->r[2], c->r[3]);
+                else if (pc == c->fw->fill_g) meets_hle_fill_g(c, c->r[0] & 0xFF, c->r[1] & 0xFF, c->r[2] & 0xFF, c->r[3] & 0xFF); else meets_hle_fill_pal(c, c->r[0] & 0xFF, c->r[1] & 0xFF, c->r[2] & 0xFF, c->r[3] & 0xFF);
                 if (c->ipt) c->debt += MEETS_DRAW_PIXEL * (c->hle_px[0] + c->hle_px[1] - px0) + MEETS_DRAW_PASS * (c->hle_iter - it0);      /* the real chip needed time for this: paid at the next idle gate */
                 if (lr & 1) { c->cpsr |= F_T; c->r[15] = lr & ~1u; } else { c->cpsr &= ~F_T; c->r[15] = lr & ~3u; }
                 n++; continue;

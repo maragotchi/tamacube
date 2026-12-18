@@ -49,14 +49,16 @@ static uint16_t pix(MeetsCore *c, const Obj *o, uint32_t dx, uint32_t dy)
     uint8_t b = r8(c, o->img + (w >> 1) * dy + o->off + (dx >> 1) + 6);
     return (dx & 1) ? (uint16_t)(b >> 4) : (uint16_t)(b & 0xF);
 }
-static uint16_t G(MeetsCore *c, const Scene *s, int x, int y)
+/* The pixel at (x, y): a palette number, or with MeetsFw.direct, for an object that keeps what the frame buffer holds, that colour inverted
+ * (negative: "a colour already", as the patched firmware returns it). */
+static int32_t G(MeetsCore *c, const Scene *s, int x, int y)
 {
     int it = s->cnt;
     for (int i = 0; i < s->n; i++) {
         const Obj *o = &s->o[i];
         int dy = (int16_t)(uint16_t)(y - o->y); if (dy < 0) continue; if ((int)o->h <= dy) continue;
         int dx = (int16_t)(uint16_t)(x - o->x); if (dx < 0) continue; if ((int)o->w <= dx) continue;
-        if (o->fl & 0x1000) { c->hle_iter += (uint64_t)o->rank + 1; return s->fb[(uint16_t)((y << 7) + x)]; }
+        if (o->fl & 0x1000) { c->hle_iter += (uint64_t)o->rank + 1; const uint16_t v = s->fb[(uint16_t)((y << 7) + x)]; return c->fw->direct ? ~(int32_t)v : (int32_t)v; }
         uint16_t p = pix(c, o, (uint32_t)dx & 0xFF, (uint32_t)dy & 0xFF);
         if (o->fl & 0x2000) { uint32_t q = (~(uint32_t)p) & 0xFFFF, mod = r8(c, o->img + 2); p = (uint16_t)(mod ? q % mod : q); }
         if (p) { c->hle_iter += (uint64_t)o->rank + 1; return (uint16_t)(p + o->pal); }
@@ -72,10 +74,30 @@ void meets_hle_fill_g(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint3
     if (y0 > y1) return;
     if (x0 <= x1) c->hle_px[0] += (uint64_t)(y1 - y0 + 1) * (x1 - x0 + 1);
     for (uint32_t y = y0;;) {
-        if (x0 <= x1) { for (uint32_t x = x0;;) { s.fb[idx] = G(c, &s, (int16_t)x, (int16_t)y); idx++; x = (x + 1) & 0xFF; if (x1 < x) break; } }
+        if (x0 <= x1) { for (uint32_t x = x0;;) { s.fb[idx] = (uint16_t)G(c, &s, (int16_t)x, (int16_t)y); idx++; x = (x + 1) & 0xFF; if (x1 < x) break; } }
         idx = (uint16_t)(idx + stride);
         y = (y + 1) & 0xFF; if (y1 < y) break;
     }
+}
+/* fill_g as the English patcher's painter (MeetsFw.direct): every pixel of rows y0..y1, columns x0..x1 up to the screen's right edge, stored
+ * as a finished colour: its palette entry, or the colour the compositor passed through. No sky blend. The arguments are the registers as
+ * they come (the painter compares them whole). */
+void meets_hle_fill_g_direct(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1)
+{
+    if (y0 > y1 || x0 > x1 || x0 > 0x7Fu || y0 > 0xFFu) return;
+    if (y1 > 0xFFu) y1 = 0xFFu;      /* (rows past the buffer: the toy never asks for them) */
+    if (x1 > 0x7Fu) x1 = 0x7Fu;
+    Scene s; scene_load(c, &s, x0, x1, y0, y1);
+    const uint32_t pal_k = c->fw->layout ? 4u : 8u;
+    c->hle_px[0] += (uint64_t)(y1 - y0 + 1) * (x1 - x0 + 1);
+    for (uint32_t y = y0; y <= y1; y++)
+        for (uint32_t x = x0; x <= x1; x++) {
+            const int32_t p = G(c, &s, (int16_t)x, (int16_t)y);
+            uint16_t v;
+            if (p < 0) v = (uint16_t)~p;
+            else { const uint32_t r = r8(c, c->fw->pal_r + (uint32_t)p + pal_k), g = r8(c, c->fw->pal_g + (uint32_t)p + pal_k), b = r8(c, c->fw->pal_b + (uint32_t)p + pal_k); v = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | b >> 3); }
+            s.fb[(uint16_t)((y << 7) + x)] = v;
+        }
 }
 void meets_hle_fill_pal(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1)
 {
@@ -88,7 +110,9 @@ void meets_hle_fill_pal(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uin
         uint32_t x = x0 & 0xFF;
         if (!(x1 < x)) {
             for (;;) {
-                uint16_t p = G(c, &s, (int16_t)x, (int16_t)y);
+                const int32_t pd = G(c, &s, (int16_t)x, (int16_t)y);
+                if (pd < 0) { s.fb[idx] = (uint16_t)~pd; idx++; x = (x + 1) & 0xFF; if (x1 < x) break; continue; }      /* a colour already (MeetsFw.direct) */
+                const uint16_t p = (uint16_t)pd;
                 uint32_t r = r8(c, c->fw->pal_r + p + pal_k), g = r8(c, c->fw->pal_g + p + pal_k), b = r8(c, c->fw->pal_b + p + pal_k);
                 if (!(lo > p) && !(hi <= p) && !(y > 0x40)) {
                     uint32_t t = 0x40 - y;
@@ -115,7 +139,7 @@ void meets_hle_fill_b(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint3
     for (uint32_t y = y0;;) {
         if (x0 <= x1) {
             for (uint32_t x = x0;;) {
-                const uint32_t p = G(c, &s, (int16_t)x, (int16_t)y);
+                const uint32_t p = (uint32_t)G(c, &s, (int16_t)x, (int16_t)y);
                 if (p >= base) {
                     const uint32_t o = c->fw->fill_b_dst + idx - MEETS_SRAM_BASE;
                     if (o < MEETS_SRAM_SIZE) c->sram[o] = (uint8_t)(p - base);

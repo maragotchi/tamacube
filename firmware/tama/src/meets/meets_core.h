@@ -34,6 +34,8 @@ typedef struct MeetsFw {
     uint32_t fbptr, objt;                            /* SRAM: the pointer to the 128x128 frame buffer; the object table */
     uint32_t pal_r, pal_g, pal_b, pal_lo;            /* SRAM: the colour tables (+8) and the range bytes (pal_lo, pal_lo + 1) the palette fill reads */
     int layout;                                      /* object record layout: 0 = 2018-early 2019 builds, 1 = the later ones */
+    uint8_t direct;                                  /* the compositor as a community English patch rewrites it (meets_fw.c, 18 December 2026): a pixel of a
+                                                      * "keep the frame buffer" object is a ready colour, and fill_g stores colours, not palette numbers */
     uint32_t flash_write;                            /* SRAM: the flash driver's write(address, buffer, length) (done natively) */
     uint32_t time_edit;                              /* SRAM: the time-setting screen's month word; day, hour (0-23) and minute follow at +4, +8, +12 (found on the stack the first time the screen is open) */
     uint32_t time_sig[3];                            /* flash: the return addresses the frames above it hold at time_edit + 44, + 52 and + 144: they say the screen is open */
@@ -226,6 +228,7 @@ uint8_t *meets_rom_wptr(MeetsCore *c, uint32_t off, int *oom);     /* writable b
 uint32_t meets_picture_addr(MeetsCore *c);                 /* in on_flush: where the LCD transfer reads the 128x128 picture from (the DMA source register), 0 = not a picture */
 /* native renderer entry points (meets_hle.c) */
 void meets_hle_fill_g(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1);
+void meets_hle_fill_g_direct(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1);
 void meets_hle_fill_pal(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1);
 void meets_hle_fill_b(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1, uint32_t base);
 #ifdef __cplusplus
