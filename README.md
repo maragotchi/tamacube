@@ -24,6 +24,8 @@ No ROMs are included.
 
 ## Installing
 
+First time set up video here: https://youtu.be/OJzcmUMHd2c
+
 The easiest way is the web app, in Chrome or Edge on a computer:
 
 1. Plug the device in with a USB-C cable.
