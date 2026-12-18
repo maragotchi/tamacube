@@ -71,7 +71,8 @@ static int loadRom() {
       // no place, and give back one they hold: until 28 November they each took one, and going through the nine classics pushed the
       // P's, iD L and Plus Color snapshots out.
       const char *device = ROM_PROFILES[profile].device;
-      if (strcmp(device, "meets") && strcmp(device, "tamago") && strcmp(device, "friends") && strcmp(device, "e0c6")) {
+      if (strcmp(device, "meets") && strcmp(device, "tamago") && strcmp(device, "friends") && strcmp(device, "uratama") && strcmp(device, "v3") &&
+          strcmp(device, "e0c6")) {
         if (romIsOpen() && strcmp(path, FLASH_ROM_PATH))
           cardFollowMovedSnapshot(path);
         snapshotSelectGame(game.hash);

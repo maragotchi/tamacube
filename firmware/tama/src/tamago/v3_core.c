@@ -8,7 +8,7 @@
  * average instruction (the board ran 0.8 to 1.1 M instructions a second, 17 December). As tamago_core.c. */
 #pragma GCC optimize("O2", "jump-tables", "tree-switch-conversion")
 #include <esp_attr.h>
-#define V3_HOT IRAM_ATTR
+#define V3_HOT /* not IRAM_ATTR: with the m!x in the app the instruction RAM is full (the link fails); from flash it is fast enough */
 #else
 #define V3_HOT
 #endif

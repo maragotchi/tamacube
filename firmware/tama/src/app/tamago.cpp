@@ -68,7 +68,7 @@ static uint16_t rgb(int r, int g, int b) {
 }
 uint16_t tamagoColour(int shade) {
   static const uint16_t PALETTE[4] = {rgb(206, 218, 176), rgb(148, 164, 128), rgb(84, 100, 82), rgb(26, 32, 28)};
-  if (romIsUra) {  // the real Uratama: blue dots on a grey-white panel (colours from the owner's photo, uratama/ura_face.h)
+  if (romIsUra) {  // the real Uratama: blue dots on a grey-white panel (uratama/ura_face.h)
     static const uint16_t URA[4] = {URA_FACE_PANEL, 0, 0, URA_FACE_INK};
     if ((shade & 3) == 1 || (shade & 3) == 2)
       return uiBlend(URA_FACE_PANEL, URA_FACE_INK, (shade & 3) == 1 ? 5 : 11);

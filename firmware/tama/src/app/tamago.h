@@ -45,7 +45,7 @@ struct TamagoGeometry {
 TamagoGeometry tamagoGeometry();
 void tamagoPicture(uint8_t *shades);  // w x h bytes (tamagoGeometry), 0 (light) .. 3 (dark)
 uint16_t tamagoColour(int shade);     // the panel colour of a shade
-// The Uratama's own face behind its dots (384 x 384 RGB565, from the owner's photo of a real one), nullptr for the Tama-Go / Friends.
+// The Uratama's own face behind its dots (384 x 384 RGB565, uratama/ura_face.h), nullptr for the Tama-Go / Friends.
 const uint16_t *tamagoFace();
 void tamagoDrawDimmed(uint16_t *canvas480);  // the picture dimmed, for behind a menu
 void tamagoCopyPicture(uint16_t *image128);  // 128 x 128 RGB565, for the screenshot command

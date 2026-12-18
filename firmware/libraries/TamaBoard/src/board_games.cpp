@@ -63,6 +63,14 @@ static const char *titleOfSmallRom(File &f, size_t size) {
     f.read(v, 4);
     return v[0] == 0x24 && v[1] == 0xD2 && v[2] == 0x00 && v[3] == 0xCC ? "Friends" : nullptr;
   }
+  if (size == 0x80000) {  // Uratama and Connection v3: 512 KB, told apart by the three vectors at 7FFA (as tamago.cpp's romKind)
+    uint8_t w[6] = {0};
+    f.seek(0x7FFA);
+    f.read(w, 6);
+    if (w[0] == 0xED && w[1] == 0xDF && w[2] == 0x00 && w[3] == 0xC8 && w[4] == 0xB5 && w[5] == 0xDF)
+      return "Uratama";
+    return w[0] == 0x47 && w[1] == 0xE2 && w[2] == 0x00 && w[3] == 0xC8 && w[4] == 0x0B && w[5] == 0xE2 ? "Connection v3" : nullptr;
+  }
   if (size != 12288 && size != 16384)  // the first generation: 12-bit words stored big-endian in 16 bits
     return nullptr;
   f.seek(0);
