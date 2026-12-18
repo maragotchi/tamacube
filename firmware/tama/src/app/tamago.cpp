@@ -1,5 +1,6 @@
 #include "tamago.h"
 #include "tamago_icons.h"
+#include "v3_icons.h"
 
 #include <SD.h>
 #include <board_games.h>
@@ -9,6 +10,9 @@
 #include <math.h>
 
 #include "../tamago/tamago_core.h"
+#include "../tamago/v3_core.h"
+#include "../uratama/ura_core.h"
+#include "../uratama/ura_face.h"
 #include "app.h"
 #include "audio.h"
 #include "battery_meter.h"
@@ -27,6 +31,7 @@ constexpr uint32_t KEY_HOLD_MS = 120;         // a tap is held at least this lon
 constexpr uint64_t RUN_MAX_US = 100000;       // never run more than this much toy time in one pass (after a menu the clock restarts)
 constexpr uint64_t CATCH_UP_MAX_US = 2000000;  // time the toy fell behind (the screen coming on, a picture saved) is run in the next passes, up to this
 constexpr uint32_t SAVE_EVERY_MS = 60000;
+constexpr uint64_t LATE_OK_US = 30000;  // a pass this much slower than the toy time it ran still counts as kept up (the loops below)
 constexpr uint32_t FIGURE_WINDOW = 8192;      // the figure is read through a window of this size: the game fetches a few bytes at a time
 constexpr int FIGURE_CD_PINS = 1;             // the two "cart detect" pins of a normal figure (see docs/notes/tamago.md)
 constexpr uint32_t ROM_BYTES_TAMAGO = TG_ROM_SIZE;   // 640 KB
@@ -34,6 +39,10 @@ constexpr uint32_t ROM_BYTES_FRIENDS = 0xC0000;      // 768 KB
 constexpr int PICTURE_TOP = (LCD_PX - TAMAGO_H * 8) / 2;  // the 48 x 31 picture is drawn 8x, centred in the square
 
 static TamaGo *core = nullptr;
+// The Tamagotchi Connection v3 (17 December 2026) is a 6502 too, but a different chip (SPLB32, registers in zero page): its own small core,
+// v3_core.c. When it runs, `core` stays null and `v3` is the game; the app around it (saves, sound, keys, screen) is this file's.
+static V3 *v3 = nullptr;
+static bool isV3 = false;
 static uint8_t *windowCopy = nullptr;  // internal RAM for the bank window (see tamagoStart)
 static uint8_t *romImage = nullptr;
 static uint32_t romBytes = ROM_BYTES_TAMAGO;
@@ -45,6 +54,12 @@ static uint32_t forcedKeysUntil = 0;     // keys held for the toy regardless of 
 static uint8_t forcedKeys = 0;
 static uint8_t *leftGame = nullptr;      // the toy is at its own start screen: the game as it was left (what the .sav holds), see startScreenStep
 static bool keysWaitRelease = false;     // no key reaches the toy until every key was let go once
+// The Uratama (Ura Jinsei Enjoy! Tamagotchi Plus) runs here too: another 6502 chip with its own core (uratama/ura_core.h), the same
+// screen layout (its 32 x 30 picture in the middle of the 48 x 31 one, eight times, ten icons) and the same .sav handling. Only the Tama-Go
+// has figures, a test mode and a start-screen choice; the Uratama has none of those here.
+static Ura *ura = nullptr;
+static bool romIsUra = false;
+constexpr uint32_t ROM_BYTES_URATAMA = URA_ROM_SIZE;  // 512 KB
 
 // ---- colours: a pale green LCD ----------------------------------------------------------------------------------------------------
 
@@ -53,7 +68,16 @@ static uint16_t rgb(int r, int g, int b) {
 }
 uint16_t tamagoColour(int shade) {
   static const uint16_t PALETTE[4] = {rgb(206, 218, 176), rgb(148, 164, 128), rgb(84, 100, 82), rgb(26, 32, 28)};
+  if (romIsUra) {  // the real Uratama: blue dots on a grey-white panel (colours from the owner's photo, uratama/ura_face.h)
+    static const uint16_t URA[4] = {URA_FACE_PANEL, 0, 0, URA_FACE_INK};
+    if ((shade & 3) == 1 || (shade & 3) == 2)
+      return uiBlend(URA_FACE_PANEL, URA_FACE_INK, (shade & 3) == 1 ? 5 : 11);
+    return URA[shade & 3];
+  }
   return PALETTE[shade & 3];
+}
+const uint16_t *tamagoFace() {
+  return romIsUra ? URA_FACE : nullptr;
 }
 
 // ---- the ten icons: five above the picture, five below ------------------------------------------------------------------------------
@@ -65,21 +89,47 @@ uint16_t tamagoColour(int shade) {
 // icon art of the Paramix Tama-Go / Friends emulator, drawn double: the owner wanted a set not taken from it, and not blocky.
 
 void tamagoIcons(uint8_t *shades) {
-  if (core)
+  if (romIsUra) {
+    if (ura) {
+      ura_icons(ura, shades);
+      for (int i = 0; i < TAMAGO_ICONS; i++)
+        shades[i] = shades[i] ? 3 : 0;
+    } else {
+      memset(shades, 0, TAMAGO_ICONS);
+    }
+    return;
+  }
+  if (v3)
+    v3_icons(v3, shades);
+  else if (core)
     tg_icons(core, shades);
   else
     memset(shades, 0, TAMAGO_ICONS);
 }
 
 const uint8_t *tamagoIconRow(int icon, int row) {
+  if (romIsUra)
+    return ura_icon_row(icon, row);  // from BrickEmuPy's drawing of the Uratama's face (uratama/ura_tables.h)
+  if (isV3)
+    return V3_ICON_ART[icon][row];
   return TAMAGO_ICON_SETS[romModel == TG_MODEL_FRIENDS][icon][row];
 }
 
 // ---- ROM ----------------------------------------------------------------------------------------------------------------------------
 
-// 1 = Tama-Go (640 KB, reset $CC00, NMI $D26B at 3FFA), 2 = Tamagotchi Friends (768 KB, reset $CC00, NMI $D224 at FFFA), 0 = neither.
+// 1 = Tama-Go (640 KB, reset $CC00, NMI $D26B at 3FFA), 2 = Tamagotchi Friends (768 KB, reset $CC00, NMI $D224 at FFFA),
+// 3 = Uratama (512 KB, NMI $DFED, reset $C800, IRQ $DFB5 at 7FFA), 4 = Tamagotchi Connection v3 (512 KB, NMI $E247, reset $C800,
+// IRQ $E20B at 7FFA), 0 = none of them.
 static int romKind(File &f, size_t size) {
   uint8_t vectors[6] = {0};
+  if (size == ROM_BYTES_URATAMA) {  // (the same size as the v3's: V3_ROM_SIZE)
+    uint8_t head[16] = {0};
+    f.seek(0x7FFA);
+    f.read(vectors, 6);
+    if (vectors[0] == 0xED && vectors[1] == 0xDF && vectors[2] == 0x00 && vectors[3] == 0xC8 && vectors[4] == 0xB5 && vectors[5] == 0xDF)
+      return 3;
+    return v3_looks_like_rom(head, vectors, (uint32_t)size) ? 4 : 0;
+  }
   if (size == ROM_BYTES_TAMAGO) {
     f.seek(0x3FFA);
     f.read(vectors, 6);
@@ -101,12 +151,24 @@ bool tamagoIsFriendsRom(File &f, size_t size) {
   return romKind(f, size) == 2;
 }
 
+const char *tamagoRomDevice(File &f, size_t size) {
+  const int kind = romKind(f, size);
+  return kind == 4 ? "v3" : kind == 3 ? "uratama" : kind == 2 ? "friends" : "tamago";
+}
+
+bool tamagoIsUratama() {
+  return romIsUra;
+}
+
 bool tamagoHasFigures() {
-  return romModel == TG_MODEL_TAMAGO;
+  return romModel == TG_MODEL_TAMAGO && !romIsUra && !isV3;
 }
 
 bool tamagoRomLoad(File &f, size_t size) {
-  romModel = romKind(f, size) == 2 ? TG_MODEL_FRIENDS : TG_MODEL_TAMAGO;
+  const int kind = romKind(f, size);
+  romIsUra = kind == 3;
+  isV3 = kind == 4;
+  romModel = kind == 2 ? TG_MODEL_FRIENDS : TG_MODEL_TAMAGO;
   romBytes = (uint32_t)size;
   if (!romImage)
     romImage = (uint8_t *)heap_caps_malloc(TG_ROM_MAX, MALLOC_CAP_SPIRAM);
@@ -243,6 +305,28 @@ static void onSound(TamaGo *c, uint8_t value) {
   } else if (toneOn) {
     pushTone(toySeconds(c), toneHz, 0);
     toneOn = false;
+  }
+}
+
+// The v3 says outright what each of its two sound channels plays (v3_core.c tone_update): a pitch and a volume, or silence. The board
+// has one voice: the channel that changed last is the one heard, and the sound stops when the channel playing goes quiet.
+static int v3Channel = -1;
+static inline double v3Seconds(const V3 *c) {
+  return toyOffset + (double)c->cycles / V3_CLOCK_HZ;
+}
+static void onV3Tone(V3 *c, int channel, uint32_t hz, uint8_t volume) {
+  const bool on = hz >= 60 && hz <= 12000 && volume;
+  if (on) {
+    if (!toneOn || v3Channel != channel || fabsf((float)hz - toneHz) > toneHz * 0.02f) {
+      pushTone(v3Seconds(c), (float)hz, 1);
+      toneOn = true;
+      toneHz = (float)hz;
+      v3Channel = channel;
+    }
+  } else if (toneOn && v3Channel == channel) {
+    pushTone(v3Seconds(c), toneHz, 0);
+    toneOn = false;
+    v3Channel = -1;
   }
 }
 
@@ -425,21 +509,32 @@ int tamagoListFigures(FigureEntry *out, int max, void (*progress)(int seen, int 
 
 // ---- saved game: two slots beside the ROM, the newer one kept until the next save is whole (cardsave.cpp) ----------------------------
 
+static void uraSave();
 void tamagoSave() {
-  if (!core || testMode || leftGame)  // in the test mode and at the toy's start screen the .sav keeps the game as it was left
+  if (romIsUra) {
+    uraSave();
+    return;
+  }
+  if ((!core && !v3) || testMode || leftGame)  // in the test mode and at the toy's start screen the .sav keeps the game as it was left
     return;
   if (!cardReadyForSave())  // the card does not answer (romcard.cpp): the game goes on in memory, the frame shows the card mark
     return;
-  const uint32_t size = tg_state_size();
+  const uint32_t size = v3 ? v3_state_size() : tg_state_size();
   uint8_t *blob = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
   if (!blob)
     return;
-  tg_state_save(core, blob);
+  if (v3)
+    v3_state_save(v3, blob);
+  else
+    tg_state_save(core, blob);
   const int slot = cardSaveWrite(game.path, blob, size);
   char path[80];
   cardSavePath(game.path, slot < 0 ? 0 : slot, path, sizeof path);
   if (slot >= 0) {
-    core->eeprom_dirty = 0;
+    if (v3)
+      v3->eeprom_dirty = 0;
+    else
+      core->eeprom_dirty = 0;
     Serial.printf("[tamago] saved %s (ok)\n", path);
     cardSaveDone();
   } else {
@@ -454,6 +549,10 @@ void tamagoWipeSave() {
 }
 
 static bool loadSave() {
+  if (romIsUra)
+    return cardSaveLoad(game.path, ura_state_size(), [](const uint8_t *state, uint32_t size) { return ura_state_load(ura, state, size) != 0; });
+  if (v3)
+    return cardSaveLoad(game.path, v3_state_size(), [](const uint8_t *state, uint32_t size) { return v3_state_load(v3, state, size) != 0; });
   return cardSaveLoad(game.path, tg_state_size(), [](const uint8_t *state, uint32_t size) { return tg_state_load(core, state, size) != 0; });
 }
 
@@ -469,7 +568,7 @@ bool tamagoInTestMode() {
 }
 
 void tamagoEnterTestMode() {
-  if (!core || testMode)
+  if (!core || testMode || romIsUra)   // (not the v3 either: core is null for it)
     return;
   tamagoSave();
   free(leftGame);  // (at the toy's start screen nothing was saved just now: the .sav is the game, and the end of the test brings it back)
@@ -536,7 +635,42 @@ static void startScreenStep() {
 
 // ---- start and loop -----------------------------------------------------------------------------------------------------------------
 
+static void v3Start() {
+  v3 = (V3 *)heap_caps_calloc(1, sizeof(V3), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);  // touched on every instruction
+  if (!v3 || !romImage)
+    fatalScreen("no memory for the game");
+  v3_init(v3, romImage);
+  // The fixed 16 KB (main loop, interrupt handlers) is read for most instructions: a copy in internal RAM, as for the Tama-Go. From
+  // PSRAM each instruction cost the board some 290 cycles (0.83 M instructions a second at 240 MHz, 17 December). The banks stay there.
+  static uint8_t *fixedCopy = (uint8_t *)heap_caps_malloc(0x4000, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (fixedCopy) {
+    memcpy(fixedCopy, romImage + 0x4000, 0x4000);
+    v3_set_fixed_copy(v3, fixedCopy);
+  }
+  v3->on_tone = onV3Tone;
+  const bool resumed = loadSave();  // (the v3 keeps its own game in its EEPROM; the .sav holds that and the clock, as for the Tama-Go)
+  v3->rom = romImage;
+  v3->on_tone = onV3Tone;
+  soundStartUs = esp_timer_get_time() - 1000000;
+  Lcd *lcd = &E->lcd;
+  lcd->sleep_out = true;
+  lcd->disp_on = true;
+  lcd->inverted = false;
+  lcd->madctl = 0;
+  E->stay_awake = true;
+  Serial.printf("[tamago] v3 core ready (%s), pc %04x\n", resumed ? "saved game" : "new game", (unsigned)v3->pc);
+}
+
+static void uraStart();
 void tamagoStart(bool restart) {
+  if (romIsUra) {
+    uraStart();
+    return;
+  }
+  if (isV3) {
+    v3Start();
+    return;
+  }
   core = (TamaGo *)heap_caps_calloc(1, sizeof(TamaGo), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);  // touched on every instruction
   if (!core || !romImage)
     fatalScreen("no memory for the game");
@@ -575,8 +709,27 @@ void tamagoStart(bool restart) {
                 (unsigned)core->pc);
 }
 
+TamagoGeometry tamagoGeometry() {
+  if (isV3)  // 32 x 30 drawn 9x = 288 x 270, the icon rows (48 px) in the 57 px left above and below
+    return {V3_LCD_W, V3_LCD_H, 9, 5, LCD_PX - 5 - TAMAGO_ICON_PX};
+  return {TAMAGO_W, TAMAGO_H, 8, TAMAGO_ICON_TOP, TAMAGO_ICON_BOTTOM};
+}
+
 void tamagoPicture(uint8_t *shades) {
-  if (core)
+  if (romIsUra) {  // 32 x 30 dots, 0 or full, in the middle of the 48 x 31 picture
+    memset(shades, 0, TAMAGO_W * TAMAGO_H);
+    if (ura) {
+      uint8_t dots[URA_W * URA_H];
+      ura_picture(ura, dots);
+      for (int y = 0; y < URA_H; y++)
+        for (int x = 0; x < URA_W; x++)
+          shades[y * TAMAGO_W + (TAMAGO_W - URA_W) / 2 + x] = dots[y * URA_W + x] ? 3 : 0;
+    }
+    return;
+  }
+  if (v3)
+    v3_render(v3, shades);
+  else if (core)
     tg_render(core, shades);
   else
     memset(shades, 0, TAMAGO_W * TAMAGO_H);
@@ -585,6 +738,8 @@ void tamagoPicture(uint8_t *shades) {
 void tamagoDrawDimmed(uint16_t *canvas) {
   uint8_t shades[TAMAGO_W * TAMAGO_H];
   tamagoPicture(shades);
+  const TamagoGeometry g = tamagoGeometry();
+  const int top = (LCD_PX - g.h * g.scale) / 2, left = (LCD_PX - g.w * g.scale) / 2;
   uint16_t dim[4];
   for (int s = 0; s < 4; s++)
     dim[s] = uiBlend(tamagoColour(s), 0, 10);
@@ -592,20 +747,25 @@ void tamagoDrawDimmed(uint16_t *canvas) {
     if (LCD_Y0 + y < uiClipTop() || LCD_Y0 + y >= uiClipBottom())
       continue;  // (only the rows being drawn: ui.h)
     uint16_t *row = canvas + (size_t)(LCD_Y0 + y) * UI_W + LCD_X0;
-    const int py = y - PICTURE_TOP;
-    for (int x = 0; x < LCD_PX; x++)
-      row[x] = (py >= 0 && py < TAMAGO_H * 8) ? dim[shades[(py / 8) * TAMAGO_W + x / 8]] : dim[0];
+    const int py = y - top;
+    for (int x = 0; x < LCD_PX; x++) {
+      const int px = x - left;
+      row[x] = (py >= 0 && py < g.h * g.scale && px >= 0 && px < g.w * g.scale) ? dim[shades[(py / g.scale) * g.w + px / g.scale]] : dim[0];
+    }
   }
 }
 
 void tamagoCopyPicture(uint16_t *image) {
   uint8_t shades[TAMAGO_W * TAMAGO_H];
   tamagoPicture(shades);
-  const int top = (128 - TAMAGO_H * 128 / TAMAGO_W) / 2, height = TAMAGO_H * 128 / TAMAGO_W;
+  const TamagoGeometry g = tamagoGeometry();
+  // the picture as big as fits 128 wide and 96 high, centred
+  const int width = g.w * 96 / g.h < 128 ? g.w * 96 / g.h : 128, height = g.h * width / g.w;
+  const int top = (128 - height) / 2, left = (128 - width) / 2;
   for (int y = 0; y < 128; y++) {
     for (int x = 0; x < 128; x++) {
-      const int py = y - top;
-      image[y * 128 + x] = (py >= 0 && py < height) ? tamagoColour(shades[(py * TAMAGO_H / height) * TAMAGO_W + x * TAMAGO_W / 128]) : tamagoColour(0);
+      const int py = y - top, px = x - left;
+      image[y * 128 + x] = (py >= 0 && py < height && px >= 0 && px < width) ? tamagoColour(shades[(py * g.h / height) * g.w + px * g.w / width]) : tamagoColour(0);
     }
   }
   uint8_t icons[TAMAGO_ICONS];  // the icon rows at a quarter of the size (12 x 12), above and below the picture
@@ -622,7 +782,11 @@ void tamagoCopyPicture(uint16_t *image) {
 }
 
 void tamagoBenchmark() {
-  if (!core)
+  if (v3) {
+    Serial.println("[tamago] the speed test is for the Tama-Go / Friends core (the v3 prints its speed every 5 s)");
+    return;
+  }
+  if (!core || romIsUra)
     return;
   TamaGo *copy = (TamaGo *)heap_caps_malloc(sizeof(TamaGo), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!copy) {
@@ -688,7 +852,7 @@ static void speedStats(uint64_t runStartUs, uint64_t cyclesRun, uint64_t instrRu
 static bool linkWasPolling = false;
 
 void tamagoLinkSet(bool on) {
-  if (!core)
+  if (!core || romIsUra)
     return;
   tg_link_enable(core, on);
   linkWasPolling = false;
@@ -747,7 +911,95 @@ static void linkPump() {
   }
 }
 
+// The v3's pass: the same timing, keys, screen and saves as the Tama-Go's below, without its start screen, test mode, figures and link.
+static void v3Loop() {
+  static uint64_t lastUs = 0, lastKeyPollUs = 0, lastRenderUs = 0, behindUs = 0;
+  static uint32_t keyHeldUntil[3] = {0, 0, 0};
+  static uint8_t keysDown = 0;
+  static uint32_t lastSaveMs = 0;
+
+  const uint64_t now = esp_timer_get_time();
+  if (resyncWanted || !lastUs) {
+    if (lastUs)
+      flushTones(v3Seconds(v3), true);
+    lastUs = now;
+    behindUs = 0;
+    resyncWanted = false;
+    toyOffset = wallSeconds() - (double)v3->cycles / V3_CLOCK_HZ;
+  }
+  uint64_t due = now - lastUs + behindUs;
+  if (due > CATCH_UP_MAX_US) {
+    statLostUs += due - CATCH_UP_MAX_US;
+    toyOffset += (due - CATCH_UP_MAX_US) / 1e6;
+    due = CATCH_UP_MAX_US;
+  }
+  behindUs = due > RUN_MAX_US ? due - RUN_MAX_US : 0;
+  if (due > RUN_MAX_US)
+    due = RUN_MAX_US;
+  lastUs = now;
+
+  const uint32_t ms = millis();
+  const bool dark = displayMonoScreenTick();
+  const uint8_t tapped = buttonsForGame();
+  uint8_t held = 0;
+  for (int i = 0; i < 3; i++) {
+    if ((tapped & (1 << i)) && !(keysDown & (1 << i)) && (int32_t)(keyHeldUntil[i] - ms) <= 0)
+      keyHeldUntil[i] = ms + KEY_HOLD_MS;
+    if ((tapped & (1 << i)) || (int32_t)(keyHeldUntil[i] - ms) > 0)
+      held |= (uint8_t)(1 << i);
+  }
+  keysDown = held;
+  if (keysWaitRelease) {
+    keysWaitRelease = held != 0;
+    held = 0;
+  }
+  v3_set_keys(v3, held);  // A, B, C = left, middle, right: the same bits
+  const uint64_t cyclesBefore = v3->cycles, instrBefore = v3->instr, runStartUs = esp_timer_get_time();
+  v3_run(v3, (uint32_t)(due * (V3_CLOCK_HZ / 1000000u)));
+  flushTones(v3Seconds(v3), false);
+  const bool keptUp = esp_timer_get_time() - runStartUs <= due + LATE_OK_US && !behindUs;  // (see the Tama-Go loop)
+  E->emu_secs = v3Seconds(v3) - SOUND_LOOKAHEAD;
+  // speedStats counts in Tama-Go cycles: the v3's master clock is half of that rate
+  speedStats(runStartUs, (v3->cycles - cyclesBefore) * (TG_CLOCK_HZ / V3_CLOCK_HZ), v3->instr - instrBefore);
+
+  if (now - lastKeyPollUs > 12000) {
+    batteryMeterTick();
+    lastKeyPollUs = now;
+    uint8_t pressed;
+    buttonsPoll(&pressed);
+  }
+  if (menuCheckHold())
+    resyncWanted = true;
+  if (now - lastRenderUs > 33000) {
+    lastRenderUs = now;
+    const uint64_t renderStartUs = esp_timer_get_time();
+    renderLcd(false);
+    statRenderUs += esp_timer_get_time() - renderStartUs;
+  }
+  if (v3->crashed) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      Serial.printf("[tamago] v3: unknown opcode %02x at %04x (bank %u)\n", v3->crash_op, v3->crash_pc, v3->bank);
+    }
+  }
+  if (ms - lastSaveMs > SAVE_EVERY_MS || cardSaveWaits()) {
+    lastSaveMs = ms;
+    tamagoSave();
+  }
+  powerMonoStep(dark, keptUp);
+}
+
+static void uraLoop();
 void tamagoLoop() {
+  if (romIsUra) {
+    uraLoop();
+    return;
+  }
+  if (v3) {
+    v3Loop();
+    return;
+  }
   static uint64_t lastUs = 0, lastKeyPollUs = 0, lastRenderUs = 0;
   static uint32_t keyHeldUntil[3] = {0, 0, 0};
   static uint8_t keysDown = 0;
@@ -807,7 +1059,11 @@ void tamagoLoop() {
     startScreenStep();
   endToneIfQuiet(core->cycles);  // a note whose wave stopped in this pass and nothing written since
   flushTones(toySeconds(core), false);
-  const bool keptUp = esp_timer_get_time() - runStartUs <= due && !behindUs;  // the core ran at least as fast as real time, nothing left to catch up
+  // Kept up: nothing left owed and this pass at most LATE_OK_US slower than the toy time it ran. A pass is often a little slower: at
+  // 80 MHz the toy's short wake-ups (twice a second on the set-clock / BIRTHDAY screen, to blink a digit) took 8-10 ms for 5 ms of toy
+  // time, the next pass catches it up, but counted as "behind" it put the clock back to 240 MHz for 4 s every few seconds with the
+  // board 4 % busy (COM7, 15 December). A toy that really cannot keep up at 80 MHz owes more every pass and soon passes the margin.
+  const bool keptUp = esp_timer_get_time() - runStartUs <= due + LATE_OK_US && !behindUs;
   linkPump();
   E->emu_secs = toySeconds(core) - SOUND_LOOKAHEAD;  // the audio task follows this clock: the toy's, as its notes are stamped, behind by what they wait
   speedStats(runStartUs, core->cycles - cyclesBefore, core->instr - instrBefore);
@@ -838,4 +1094,147 @@ void tamagoLoop() {
     tamagoSave();
   }
   powerMonoStep(dark, keptUp);  // rests (delay(1)); with the screen dark, a slower clock and on battery light sleep
+}
+
+// ---- the Uratama -------------------------------------------------------------------------------------------------------------------
+// Its own core (uratama/ura_core.h) behind the same screen, keys, sound path and saves. The game keeps its Tamagotchi in its 2 KB EEPROM
+// and its clock in RAM; the .sav holds the whole machine, so the clock and everything else come back as they were.
+
+static void uraSave() {
+  if (!ura || !cardReadyForSave())
+    return;
+  const uint32_t size = ura_state_size();
+  uint8_t *blob = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+  if (!blob)
+    return;
+  ura_state_save(ura, blob);
+  const int slot = cardSaveWrite(game.path, blob, size);
+  if (slot >= 0) {
+    ura->eeprom_dirty = 0;
+    Serial.printf("[uratama] saved (ok)\n");
+    cardSaveDone();
+  } else {
+    Serial.printf("[uratama] can't write the save: the one before it is kept\n");
+    cardSaveFailed("the saved game");
+  }
+  free(blob);
+}
+
+static void uraStart() {
+  ura = (Ura *)heap_caps_calloc(1, sizeof(Ura), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);  // touched on every instruction
+  if (!ura || !romImage)
+    fatalScreen("no memory for the game");
+  // (the ROM stays in PSRAM: the game sleeps most of the time and needs only ~0.15 M instructions a second)
+  memset(ura->eeprom, 0xFF, sizeof ura->eeprom);  // a new EEPROM is blank
+  ura_init(ura, romImage, romBytes);
+  const bool resumed = loadSave();
+  soundStartUs = esp_timer_get_time() - 1000000;
+  Lcd *lcd = &E->lcd;  // the panel code looks at these
+  lcd->sleep_out = true;
+  lcd->disp_on = true;
+  lcd->inverted = false;
+  lcd->madctl = 0;
+  E->stay_awake = true;
+  Serial.printf("[uratama] core ready (%s), pc %04x\n", resumed ? "saved game" : "new game", (unsigned)ura->pc);
+}
+
+static inline double uraSeconds() {
+  return toyOffset + (double)ura->cycles / URA_CLOCK_HZ;
+}
+
+// The tone generator is looked at after every millisecond of toy time: a change of pitch or silence becomes a note event, stamped in toy time.
+static uint32_t uraToneHz = 0;
+static void uraRun(uint32_t cycles) {
+  while (cycles) {
+    const uint32_t step = cycles < 1000 ? cycles : 1000;
+    ura_run(ura, step);
+    cycles -= step;
+    const uint32_t hz = ura_tone_hz(ura);
+    if (hz != uraToneHz) {
+      if (hz >= 60 && hz <= 12000)
+        pushTone(uraSeconds(), (float)hz, 1);
+      else if (uraToneHz)
+        pushTone(uraSeconds(), (float)uraToneHz, 0);
+      uraToneHz = (hz >= 60 && hz <= 12000) ? hz : 0;
+    }
+    if (ura->crashed)
+      break;
+  }
+}
+
+static void uraLoop() {
+  static uint64_t lastUs = 0, lastKeyPollUs = 0, lastRenderUs = 0, behindUs = 0;
+  static uint32_t keyHeldUntil[3] = {0, 0, 0};
+  static uint8_t keysDown = 0;
+  static uint32_t lastSaveMs = 0;
+
+  const uint64_t now = esp_timer_get_time();
+  if (resyncWanted || !lastUs) {
+    if (lastUs)
+      flushTones(uraSeconds(), true);
+    lastUs = now;
+    behindUs = 0;
+    resyncWanted = false;
+    toyOffset = wallSeconds() - (double)ura->cycles / URA_CLOCK_HZ;
+  }
+  uint64_t due = now - lastUs + behindUs;
+  if (due > CATCH_UP_MAX_US) {
+    statLostUs += due - CATCH_UP_MAX_US;
+    toyOffset += (due - CATCH_UP_MAX_US) / 1e6;
+    due = CATCH_UP_MAX_US;
+  }
+  behindUs = due > RUN_MAX_US ? due - RUN_MAX_US : 0;
+  if (due > RUN_MAX_US)
+    due = RUN_MAX_US;
+  lastUs = now;
+
+  const uint32_t ms = millis();
+  const bool dark = displayMonoScreenTick();
+  const uint8_t tapped = buttonsForGame();
+  uint8_t held = 0;  // a tap is held at least KEY_HOLD_MS (as tamagoLoop)
+  for (int i = 0; i < 3; i++) {
+    if ((tapped & (1 << i)) && !(keysDown & (1 << i)) && (int32_t)(keyHeldUntil[i] - ms) <= 0)
+      keyHeldUntil[i] = ms + KEY_HOLD_MS;
+    if ((tapped & (1 << i)) || (int32_t)(keyHeldUntil[i] - ms) > 0)
+      held |= (uint8_t)(1 << i);
+  }
+  keysDown = held;
+  if (keysWaitRelease) {
+    keysWaitRelease = held != 0;
+    held = 0;
+  }
+  ura_set_keys(ura, held);
+  const uint64_t cyclesBefore = ura->cycles, instrBefore = ura->instr, runStartUs = esp_timer_get_time();
+  uraRun((uint32_t)(due * (URA_CLOCK_HZ / 1000000u)));
+  flushTones(uraSeconds(), false);
+  const bool keptUp = esp_timer_get_time() - runStartUs <= due + LATE_OK_US && !behindUs;  // (see the Tama-Go loop)
+  E->emu_secs = uraSeconds() - SOUND_LOOKAHEAD;
+  speedStats(runStartUs, (ura->cycles - cyclesBefore) * (TG_CLOCK_HZ / URA_CLOCK_HZ), ura->instr - instrBefore);
+
+  if (now - lastKeyPollUs > 12000) {
+    batteryMeterTick();
+    lastKeyPollUs = now;
+    uint8_t pressed;
+    buttonsPoll(&pressed);
+  }
+  if (menuCheckHold())
+    resyncWanted = true;
+  if (now - lastRenderUs > 33000) {
+    lastRenderUs = now;
+    const uint64_t renderStartUs = esp_timer_get_time();
+    renderLcd(false);
+    statRenderUs += esp_timer_get_time() - renderStartUs;
+  }
+  if (ura->crashed) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      Serial.printf("[uratama] unknown opcode %02x at %04x: the toy stopped\n", ura->crash_op, ura->crash_pc);
+    }
+  }
+  if (ms - lastSaveMs > SAVE_EVERY_MS || cardSaveWaits()) {
+    lastSaveMs = ms;
+    uraSave();
+  }
+  powerMonoStep(dark, keptUp);
 }

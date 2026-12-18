@@ -46,7 +46,8 @@ void gameSetProfile(int profile) {
   game.configRow = p.configRow;
   game.isIdlFamily = strncmp(p.device, "plus-color", 10) != 0;
   game.isMeets = !strcmp(p.device, "meets");
-  game.isTamago = !strcmp(p.device, "tamago") || !strcmp(p.device, "friends");
+  game.isTamago = !strcmp(p.device, "tamago") || !strcmp(p.device, "friends") || !strcmp(p.device, "uratama") ||
+                  !strcmp(p.device, "v3");  // (the Uratama and the Connection v3: tamago.cpp, each with its own core)
   game.isE0c6 = !strcmp(p.device, "e0c6");
 }
 
