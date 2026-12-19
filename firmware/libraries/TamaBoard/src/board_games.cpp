@@ -702,6 +702,10 @@ static bool listRomFile(File &f, void *context) {
 // An app's slot, only if an app image is really in it. The Pix slot (app2) has been part of other areas (the end of app0, then the
 // end of "smartrom") and may still hold what they left: there the image's description block must be readable too (as the Tamagotchi app checks it).
 static const esp_partition_t *appPartition(BoardApp app) {
+#ifdef TAMA_BOARD_LCD154
+  if (app == BOARD_APP_SMART || app == BOARD_APP_PIX)
+    return NULL;  // not made for the 1.54: their games are not listed there
+#endif
   const esp_partition_subtype_t subtype = app == BOARD_APP_SMART ? ESP_PARTITION_SUBTYPE_APP_OTA_1
                                           : app == BOARD_APP_PIX ? ESP_PARTITION_SUBTYPE_APP_OTA_2
                                                                  : ESP_PARTITION_SUBTYPE_APP_OTA_0;

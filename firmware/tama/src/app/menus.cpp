@@ -55,6 +55,9 @@ constexpr uint32_t SERIAL_KEY_MS = 150;  // length of a key press injected over 
 static uint16_t *panelCache = nullptr;
 
 static void drawDimmedGame(uint16_t *canvas) {
+#ifdef TAMA_BOARD_LCD154
+  return;  // the sheet covers the whole screen there (ui.cpp): nothing of the game or its border is seen
+#endif
   // Only the rows being drawn: a strip of the screen (ui.h), or the band a key press changed.
   const int clipTop = uiClipTop(), clipBottom = uiClipBottom();
   if (clipBottom <= clipTop)
@@ -99,6 +102,9 @@ static void drawDimmedGame(uint16_t *canvas) {
 // (a border's picture, a game's preview) or for a border being chosen. With a big On game and a border loaded the menu runs without it.
 constexpr size_t CACHE_LEAVES = 150000;
 static uint16_t *cacheAlloc() {
+#ifdef TAMA_BOARD_LCD154
+  return nullptr;  // nothing behind the sheet to keep: drawPanel paints the changed rows black
+#endif
   if (uiStrips() || heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < CACHE_BYTES + CACHE_LEAVES)
     return nullptr;
   return (uint16_t *)heap_caps_malloc(CACHE_BYTES, MALLOC_CAP_SPIRAM);
@@ -367,10 +373,14 @@ static void drawPreview(uint16_t *canvas, int selected) {
   const bool shownOk = previewOk;
   constexpr int S = BOARD_PREVIEW_SIZE;
   if (shownOk) {
+#ifdef TAMA_BOARD_LCD154
+    uiPicture(PREVIEW_X, PREVIEW_Y, S, S, [image](int x, int y) { return image[y * S + x]; });
+#else
     for (int y = 0; y < S; y++) {
       if (PREVIEW_Y + y >= uiClipTop() && PREVIEW_Y + y < uiClipBottom())
         memcpy(canvas + (size_t)(PREVIEW_Y + y) * UI_W + PREVIEW_X, image + (size_t)y * S, S * 2);
     }
+#endif
   } else {  // never played here yet: an empty frame that says how it gets its picture
     uiStrokeRound(PREVIEW_X, PREVIEW_Y, S, S, MENU_BAR_RADIUS, 2, MENU_TRACK, 16);
     if (rowCount) {
@@ -1012,9 +1022,19 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
   UiDrawScope again([=](uint16_t *c) { drawSettings(c, selected, full); });
   uiSetTarget(canvas);
   drawPanel(canvas, full);
+#ifdef TAMA_BOARD_LCD154
+  // The sheet covers the frame and its meter: the meter is here, on the game's menu page, and the game's name is cut to the room beside it.
+  constexpr int BESIDE_METER = 230;
+  char title[64];
+  menuLookFit(UI_FONT_HEAD, onSettingsPage ? "Settings" : gameTitle(), onSettingsPage ? MENU_RIGHT - MENU_LEFT : BESIDE_METER, title, sizeof title);
+  menuLookTitle(title);
+  if (!onSettingsPage)
+    batteryMeterDrawInMenu();
+#else
   menuLookTitle(onSettingsPage ? "Settings" : gameTitle());  // the menu is the game's: its name is the title, and is said once
   if (!onSettingsPage && displayStretch())  // no frame round a stretched picture: the meter is here, on the game's menu page only
     batteryMeterDrawInMenu();
+#endif
   if (onSettingsPage)
     menuLookTitleNote("V" TAMA_EMU32_VERSION);  // version.h: it follows every published build
 
@@ -1104,6 +1124,13 @@ static int borderCount = 0;
 static void drawBorderPicture(uint16_t *canvas, int selected) {
   constexpr int S = BOARD_PREVIEW_SIZE;
   const bool have = selected > 0 && bezelPeek(borderNames[selected - 1]);
+#ifdef TAMA_BOARD_LCD154
+  uiPicture(PREVIEW_X, PREVIEW_Y, S, S, [have](int x, int y) -> uint16_t {
+    const int px = x * LCD_WIDTH / S, py = y * LCD_HEIGHT / S;
+    const bool game = px >= LCD_X0 && px < LCD_X0 + LCD_PX && py >= LCD_Y0 && py < LCD_Y0 + LCD_PX;
+    return game ? 0x2104 : have ? bezelDim(bezelPeekPixel(px, py)) : 0;
+  });
+#else
   for (int y = 0; y < S; y++) {
     if (PREVIEW_Y + y < uiClipTop() || PREVIEW_Y + y >= uiClipBottom())
       continue;
@@ -1115,6 +1142,7 @@ static void drawBorderPicture(uint16_t *canvas, int selected) {
       row[x] = game ? 0x2104 : have ? bezelDim(bezelPeekPixel(px, py)) : 0;
     }
   }
+#endif
   uiStrokeRound(PREVIEW_X, PREVIEW_Y, S, S, MENU_BAR_RADIUS, 2, MENU_TRACK, 16);
   if (!have)
     uiText(UI_FONT_SMALL, PREVIEW_X + 12, PREVIEW_Y + S - 20, selected ? "Can't read" : "No border", MENU_QUIET);

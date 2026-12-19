@@ -4,6 +4,7 @@
 import { SerialLink } from "./serial-link.js";
 import { Board, compareFirmware } from "./board.js";
 import { loadConfig, loadSource, fetchManifest } from "./updates.js";
+import { DEVICES, DEFAULT_DEVICE, deviceOf } from "./devices.js";
 import { serial as usbSerial } from "../vendor/web-serial-polyfill.js";
 
 const $ = (id) => document.getElementById(id);
@@ -380,8 +381,9 @@ function companionsOf(romPath) {
 
 // The latest release: from the GitHub folder config.json names (webapp/firmware in the repo, read at raw.githubusercontent.com: that works
 // when the repository is public). While it is private, or offline, the copy next to the page (firmware/manifest.json) is used instead.
-export async function latestRelease() {
-  const source = loadSource(await loadConfig());
+// `device`: whose release (devices.js); every device's has the same version number.
+export async function latestRelease(device) {
+  const source = { ...loadSource(await loadConfig()), folder: DEVICES[device || DEFAULT_DEVICE].folder };
   try {
     return { source, manifest: await fetchManifest(source) };
   } catch (error) {
@@ -406,7 +408,7 @@ async function showUpdateStatus(board) {
     return;
   }
   try {
-    const { manifest } = await latestRelease();
+    const { manifest } = await latestRelease(deviceOf(board));
     const behind = compareFirmware(board, manifest) < 0;
     line.textContent = behind ? `New version ${manifest.version} available.` : "Currently up to date.";
     needsInstall(behind, behind);

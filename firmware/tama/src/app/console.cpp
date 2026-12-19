@@ -40,6 +40,14 @@
 constexpr uint8_t BRIDGE_FRAME_START = 0xA5;  // a link record from the PC bridge: A5 5A + 16 bytes
 constexpr uint32_t BRIDGE_QUIET_MS = 3000;    // while bridge frames flow, only harmless commands are accepted
 
+// Which device this build is for, said with the build time: the web app installs the right firmware by it (webapp/js/devices.js). The 2.16
+// says nothing: firmware from 0.9.8 on without it is the 2.16's.
+#ifdef TAMA_BOARD_LCD154
+#define BUILT_FOR " for LCD-1.54"
+#else
+#define BUILT_FOR ""
+#endif
+
 static uint32_t lastInputMs = 0;
 constexpr uint32_t WEB_SESSION_MS = 8000;  // the web page repeats "@1" every 2 s; without it the notice goes away
 static uint32_t webSessionUntilMs = 0;
@@ -228,7 +236,7 @@ static void cmdVersion(int) {
 #endif
   Serial.printf("[mem] PSRAM free %u, largest block %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-  Serial.printf("[tama] Tama-emu32 %s, built %s %s, game %s (%s)\n", TAMA_EMU32_VERSION, __DATE__, __TIME__, gameName(),
+  Serial.printf("[tama] Tama-emu32 %s, built %s %s" BUILT_FOR ", game %s (%s)\n", TAMA_EMU32_VERSION, __DATE__, __TIME__, gameName(),
                 ROM_PROFILES[game.profile].title);
   Serial.printf("[keys] A pin %d, C pin %d (1 = up), held %u, io_mux %08x %08x, pin cfg %08x %08x (wake-up armed if not 0), gpio in %08x, "
                 "enable %08x\n",
@@ -732,7 +740,7 @@ bool consoleServeFromMenu(int key) {
       break;
     case 'v':
       if (game.profile < 0)  // no game (no card, or no ROM on it)
-        Serial.printf("[tama] Tama-emu32 %s, built %s %s, waiting for a ROM\n", TAMA_EMU32_VERSION, __DATE__, __TIME__);
+        Serial.printf("[tama] Tama-emu32 %s, built %s %s" BUILT_FOR ", waiting for a ROM\n", TAMA_EMU32_VERSION, __DATE__, __TIME__);
       else
         cmdVersion(0);
       break;
@@ -765,7 +773,7 @@ void consolePollWhileWaitingForRom() {
     else if (key == 'E')
       cardDeleteFile();
     else if (key == 'v')
-      Serial.printf("[tama] Tama-emu32 %s, built %s %s, waiting for a ROM\n", TAMA_EMU32_VERSION, __DATE__, __TIME__);
+      Serial.printf("[tama] Tama-emu32 %s, built %s %s" BUILT_FOR ", waiting for a ROM\n", TAMA_EMU32_VERSION, __DATE__, __TIME__);
     else if (key == 'J')
       cmdRomList(0);
     else if (key == 'h')

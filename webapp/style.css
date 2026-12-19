@@ -578,6 +578,32 @@ dialog button.primary {
   background: var(--accent);
 }
 
+/* Which device do you have?: the two screens at their true sizes beside each other */
+.device-choice {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.device-choice button {
+  display: grid;
+  justify-items: center;
+  align-items: end;
+  grid-template-rows: 9rem auto;
+  gap: 0.75rem;
+  padding: 1rem 0.5rem;
+}
+
+.device-picture {
+  width: min(8.5rem, 100%);
+  height: auto;
+  border-radius: 10%;
+}
+
+.device-picture.small {
+  width: min(6.06rem, 71.3%);   /* 1.54 to 2.16 */
+}
+
 /* Manage borders, Make a border */
 #borders-dialog {
   width: min(528px, calc(100vw - 2rem));

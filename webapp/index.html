@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Tamacube</title>
-  <meta name="description" content="Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16.">
+  <meta name="description" content="Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16 and LCD-1.54.">
   <link rel="icon" type="image/png" sizes="32x32" href="icon-32.png">
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
   <link rel="stylesheet" href="style.css">
@@ -13,7 +13,7 @@
   <p id="browser-banner" class="banner" role="alert" hidden>This browser cannot connect to the device. Use Chrome or Edge on a computer, or Chrome on Android.</p>
   <header>
     <h1><img src="pics/logo.png" alt="Tamacube" width="800" height="179"></h1>
-    <p class="tagline">Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16.</p>
+    <p class="tagline">Tamagotchi emulator for the Waveshare ESP32-S3-Touch-AMOLED-2.16 and LCD-1.54.</p>
     <div role="tablist" aria-label="Pages" class="tabs">
       <button type="button" role="tab" id="tab-home" aria-controls="panel-home" aria-selected="true">Home</button>
       <button type="button" role="tab" id="tab-dlc" aria-controls="panel-dlc" aria-selected="false" tabindex="-1">Load DLC</button>
@@ -25,7 +25,7 @@
     <div id="panel-home" role="tabpanel" aria-labelledby="tab-home">
       <section id="install" class="step">
         <h2>1. Install Tamacube</h2>
-        <p>Plug in the ESP32-S3 and press Install.</p>
+        <p>Plug in your device and press Install.</p>
         <p id="update-line">Connect your device to check for updates.</p>
         <p><button type="button" id="install-button" class="main">Install Tamacube</button></p>
         <progress id="install-progress" max="100" value="0" hidden></progress>
@@ -232,6 +232,15 @@
     <p class="buttons"><button type="button" id="border-save" class="main">Put on the device</button> <button type="button" id="border-close">Close</button></p>
     <div class="work" id="work-dialog" role="status" hidden><span class="work-text"></span><progress max="100" value="0"></progress></div>
     <p id="border-status" role="status"></p>
+  </dialog>
+
+  <dialog id="device-dialog" aria-labelledby="device-title">
+    <h3 id="device-title">Which device do you have?</h3>
+    <div class="device-choice">
+      <button type="button" data-device="amoled216"><img class="device-picture" src="pics/device.png" alt="" width="272" height="272">2.16-inch AMOLED</button>
+      <button type="button" data-device="lcd154"><img class="device-picture small" src="pics/device.png" alt="" width="272" height="272">1.54-inch LCD</button>
+    </div>
+    <p class="buttons"><button type="button" id="device-close">Cancel</button></p>
   </dialog>
 
   <dialog id="dialog" aria-labelledby="dialogTitle">

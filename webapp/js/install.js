@@ -6,9 +6,10 @@ import { page, latestRelease, openOn, releasePort, pickPort, portAgain, showConn
 import { fetchImage, offsetOf } from "./updates.js";
 import { compareFirmware } from "./board.js";
 import { md5 } from "./checksums.js";
+import { findDevice } from "./find-device.js";
+import { DEVICES, chooseDevice, deviceOf } from "./devices.js";
 
 const $ = (id) => document.getElementById(id);
-const IMAGES = [["bootloader", 0x0], ["partitions", 0x8000], ["tama", 0x10000], ["meets", 0x610000], ["pix", 0xB10000]];
 
 // Games whose "S" saves and answers. Not the Meets / On: there S is a test that blanks a page of the save (and the game saves itself as it goes).
 const SAVED_BY_S = /^(ps|idl|idl-15|idl-spacey|id|id-melody|4u|4u-plain|plus-color|plus-color-hexa|tamago|friends|e0c6)$/;
@@ -42,11 +43,11 @@ async function saveGame() {
   return saved ? null : "The device did not confirm that the game was saved.";
 }
 
-// The board this firmware is for: the Waveshare ESP32-S3-Touch-AMOLED-2.16, an ESP32-S3R8 (8 MB of PSRAM in the chip: the games' files and the
+// The boards this firmware is for: the Waveshare ESP32-S3-Touch-AMOLED-2.16 and ESP32-S3-Touch-LCD-1.54, each an ESP32-S3R8 (8 MB of PSRAM in the chip: the games' files and the
 // emulators' state live there) with 16 MB of flash (the partition table reaches the end of it). Checked in the chip's loader, before the firmware
 // is downloaded (29 November: it was downloaded first and only the chip's name was checked). The loader cannot see the screen, so this is the
-// board's chip, PSRAM and flash: anything else stops here. Returns what it found, as text; throws when it is not that board.
-const SUPPORTED_BOARD = "Tamacube runs on the Waveshare ESP32-S3-Touch-AMOLED-2.16.";
+// boards' chip, PSRAM and flash, the same on both: anything else stops here. Which of the two it is, its parts say (find-device.js) or the owner. Returns what it found, as text; throws when it is not that board.
+const SUPPORTED_BOARD = "Tamacube runs on the Waveshare ESP32-S3-Touch-AMOLED-2.16 and ESP32-S3-Touch-LCD-1.54.";
 async function checkDevice(session) {
   const stop = (found) => new Error(`${SUPPORTED_BOARD} This device ${found}. Nothing was downloaded or written.`);
   const chip = String(session.chip || "unknown");
@@ -66,7 +67,11 @@ async function checkDevice(session) {
 async function install() {
   if (page.busy || page.linking) return;
   if (!page.link && noSerial) { say(NO_SERIAL, "error"); return; }
-  if (page.fake) { say("This is the pretend device: there is nothing to install on."); return; }
+  if (page.fake) {
+    const device = deviceOf(page.board) || await chooseDevice();
+    say(device ? `This is a pretend ${DEVICES[device].name}: there is nothing to install on.` : "Nothing was installed.");
+    return;
+  }
   let port = null;
   if (!page.link) {   // asked for first: the browser only shows its chooser right after a click
     try {
@@ -80,15 +85,16 @@ async function install() {
   page.setBusy(true);
   let flashed = false;
   try {
-    say("Looking up the latest release...");
-    const { source, manifest } = await latestRelease();   // (its list only: the firmware itself is downloaded once the board has been checked)
     const { connectLoader, writeImages, blankOtadata, finish } = await import("./flasher.js");
 
     if (!page.link) {   // a board that is running answers here, and its game can be saved; a new one does not
       say("Looking at the device...");
       try { await openOn(port, { seconds: 5 }); } catch (error) { /* a new device: nothing to save */ }
     }
-    if (page.board && compareFirmware(page.board, manifest) >= 0) {
+    const said = deviceOf(page.board);
+    let { source, manifest } = await latestRelease(said);   // (its list only: the firmware itself is downloaded once the board has been checked)
+    const again = !!page.board && compareFirmware(page.board, manifest) >= 0;
+    if (again) {
       const same = compareFirmware(page.board, manifest) === 0;
       const question = same
         ? `Your device already has version ${manifest.version}.\n\nInstall it again anyway? Only parts that are different get written.`
@@ -105,14 +111,24 @@ async function install() {
     try {
       session = await connectLoader(port, () => {});
     } catch (error) {
-      throw new Error(`Could not reach the device's loader (${error.message}). Unplug it, hold A (BOOT) while you plug it back in, then press Install again.`);
+      throw new Error(`Could not reach the device's loader (${error.message}). Unplug it, hold ${said ? DEVICES[said].bootKey + " (BOOT)" : "the BOOT button"} while you plug it back in, then press Install again.`);
     }
     try {
       say("Checking the device...");
       const found = await checkDevice(session);
-      say(`Device: ${found}. Getting the firmware...`);
+      // Its parts say which device it is, whatever firmware is on it: a device that was given the other one's gets its own here. Asked only
+      // when they do not.
+      let device = null;
+      try { device = await findDevice(session.loader); } catch (error) { /* asked */ }
+      if (!device) {
+        say("");
+        device = await chooseDevice(said);
+        if (!device) { say("Nothing was installed."); return; }
+      }
+      if (device !== said) ({ source, manifest } = await latestRelease(device));
+      say(`Device: ${DEVICES[device].name}, ${found}. Getting the firmware...`);
       const images = [];
-      for (const [name, fallback] of IMAGES) {
+      for (const [name, fallback] of DEVICES[device].images) {
         images.push({ name, address: offsetOf(manifest, name, fallback), data: await fetchImage(source, manifest, name + ".bin") });
       }
       // The Smart app goes in only where the release has it: it is built from code made from a Smart dump, so the copy on GitHub leaves it out.
@@ -155,6 +171,49 @@ async function install() {
     if (!page.link) showConnection("Not connected.");
     page.setBusy(false);
   }
+}
+
+// For testing, on the page's address with ?check: a button that only looks. It says which device is plugged in (by its parts) and which version it
+// runs, and restarts it as it was; nothing is written to the chip.
+async function checkOnly() {
+  if (page.busy || page.linking) return;
+  let port = null, session = null;
+  if (!page.link) {
+    try { port = await pickPort(); } catch (error) { say(error && error.name === "NotFoundError" ? "No port chosen." : error.message); return; }
+  }
+  page.setBusy(true);
+  try {
+    const { connectLoader, finish } = await import("./flasher.js");
+    say("Looking at the device...");
+    if (!page.link) { try { await openOn(port, { seconds: 5 }); } catch (error) { /* a blank device */ } }
+    const version = page.board ? `version ${page.board.version}` : "no version (it did not answer)";
+    const unsure = page.board && await saveGame();
+    if (unsure && !confirm(`${unsure}\n\nCheck anyway? The device restarts.`)) { say("Nothing was checked."); return; }
+    port = (await releasePort()) || port;
+    say("Checking the device...");
+    session = await connectLoader(port, () => {});
+    await checkDevice(session);
+    const began = Date.now();
+    const device = await findDevice(session.loader);
+    const seconds = ((Date.now() - began) / 1000).toFixed(1);
+    await finish(session.loader, session.transport);
+    session = null;
+    say(`${device ? DEVICES[device].name : "Model not recognized"}, ${version}. Checked in ${seconds} s, nothing was installed.`);
+  } catch (error) {
+    say(error && error.message ? error.message : String(error), "error");
+  } finally {
+    if (session) await finish(session.loader, session.transport);
+    if (!page.link) showConnection("Not connected.");
+    page.setBusy(false);
+  }
+}
+if (new URLSearchParams(location.search).has("check") && !noSerial) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.id = "check-button";
+  button.textContent = "Check device";
+  button.addEventListener("click", checkOnly);
+  $("install-button").after(" ", button);
 }
 
 $("install-button").addEventListener("click", install);

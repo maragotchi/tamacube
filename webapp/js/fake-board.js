@@ -26,6 +26,7 @@ export class FakeBoard {
   constructor() {
     this.version = "0.9.0";
     this.built = "Dec  5 2026 12:00:00";
+    this.builtFor = new URLSearchParams(location.search).get("device") === "lcd154" ? "LCD-1.54" : null;   // ?fake&device=lcd154: a 1.54; else one that does not say
     this.silentCard = new URLSearchParams(location.search).has("silentcard");   // ?fake&silentcard: no game, and the card never answers
     this.unreadableCard = new URLSearchParams(location.search).has("unreadable");   // ?fake&unreadable: no game, and a card the device cannot read
     this.waitingForRom = this.silentCard || this.unreadableCard;

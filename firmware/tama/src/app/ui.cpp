@@ -1,7 +1,13 @@
 #include "ui.h"
 
 #include "display.h"
+#ifdef TAMA_BOARD_LCD154
+#include "../ui/ui_fonts_lcd154.h"  // made at the LCD's own size (tools/ui_font_lcd154.py): the 2.16's letters halved were blurry
+constexpr int FONT_PX = 2;           // canvas pixels for one of the font's: the panel's halving makes one LCD pixel of them again
+#else
 #include "../ui/ui_fonts.h"
+constexpr int FONT_PX = 1;
+#endif
 #include <board_loading.h>
 #include <board_menu_look.h>
 
@@ -12,6 +18,43 @@ constexpr int ROWS_PER_PUSH = 8;  // 480 x 8 pixels fit the display band buffer
 #endif
 
 static uint16_t *target = nullptr;
+
+// ---- the 1.54's larger menus --------------------------------------------------------------------------------------------------------
+// The menus are laid out on a sheet of 384 x 384 in the middle of the panel, over the game's picture. On the 1.54's small screen that was
+// tiny (the owner, 16 December), so there the sheet is the whole screen: every position and size is made a quarter larger on its way into
+// the canvas (384 -> 480), on even places so that an edge is a whole LCD pixel. The letters are made at that size (ui_fonts_lcd154.h).
+// Everywhere else the two are the same and nothing happens here.
+#ifdef TAMA_BOARD_LCD154
+static bool enlarged = true;  // not for the loading screen, which has its own places on the panel
+static int place(int v) {     // a position of the menus on the canvas (both ways: the sheet is square)
+  return enlarged ? (((v - MENU_SHEET_X) * 5 + 4) >> 3) * 2 : v;
+}
+static void placeRows(int &y, int &h) {
+  const int y0 = constrain(place(y), 0, UI_H), y1 = constrain(place(y + h), 0, UI_H);
+  y = y0;
+  h = y1 - y0;
+}
+static void placeRect(int &x, int &y, int &w, int &h) {  // by its edges: what touches in the menus touches here
+  const int x0 = place(x), y0 = place(y);
+  w = w > 0 ? max(2, place(x + w) - x0) : 0;
+  h = h > 0 ? max(2, place(y + h) - y0) : 0;
+  x = x0;
+  y = y0;
+}
+static void placeRound(int &x, int &y, int &w, int &h, int &radius) {  // by its size: a circle stays one
+  x = place(x);
+  y = place(y);
+  if (enlarged) {
+    w = ((w * 5 + 4) >> 3) * 2;
+    h = ((h * 5 + 4) >> 3) * 2;
+    radius = min(radius * 5 / 4, min(w, h) / 2);
+  }
+}
+#else
+static inline void placeRows(int &, int &) {}
+static inline void placeRect(int &, int &, int &, int &) {}
+static inline void placeRound(int &, int &, int &, int &, int &) {}
+#endif
 
 // ---- canvases, whole or a strip (ui.h) ----------------------------------------------------------------------------------------------
 struct CanvasInfo {
@@ -150,6 +193,7 @@ static void eachStrip(uint16_t *canvas, int rows, int y0, int h, Each each) {
 void uiPush(const uint16_t *canvas, int y0, int h) {
   if (replaying)
     return;  // a drawing function that pushes by itself, being run again for a strip: the strip is pushed by who runs it
+  placeRows(y0, h);
   const int rows = stripRows(canvas);
   if (!rows || rows >= UI_H) {
     pushRows(canvas, y0, h);
@@ -169,7 +213,9 @@ void uiRedrawRows(int y0, int y1) {
     replaying = true;  // the screen's own pushes and draw scopes stay out of it
     drawAgain(target);
     replaying = false;
-    pushRows(target, y0, y1 - y0);
+    int top = y0, h = y1 - y0;
+    placeRows(top, h);
+    pushRows(target, top, h);
   }
   uiClipRows(0, UI_H);
 }
@@ -201,8 +247,11 @@ void menuHoldRedraw() {
   if (!rows)
     return;  // not a menu canvas
   if (rows >= UI_H) {
-    if (menuLookCKeyRedraw())
-      pushRows(target, MENU_HOLD_ROWS_TOP, MENU_HOLD_ROWS_BOTTOM - MENU_HOLD_ROWS_TOP);
+    if (menuLookCKeyRedraw()) {
+      int top = MENU_HOLD_ROWS_TOP, h = MENU_HOLD_ROWS_BOTTOM - MENU_HOLD_ROWS_TOP;
+      placeRows(top, h);
+      pushRows(target, top, h);
+    }
   } else if (menuCKeyOnSheet) {
     uiRedrawRows(MENU_HOLD_ROWS_TOP, MENU_HOLD_ROWS_BOTTOM);
   }
@@ -240,7 +289,19 @@ uint16_t uiBlend(uint16_t a, uint16_t b, int t) {
                     ((ab * (16 - t) + bb * t) >> 4));
 }
 
+#ifdef TAMA_BOARD_LCD154
+void uiClipCanvasRows(int y0, int y1) {
+  userTop = max(0, y0);
+  userBottom = min(UI_H, y1);
+  applyClip();
+}
+#endif
+
 void uiClipRows(int y0, int y1) {
+#ifdef TAMA_BOARD_LCD154
+  y0 = place(y0);
+  y1 = place(y1);
+#endif
   userTop = max(0, y0);
   userBottom = min(UI_H, y1);
   applyClip();
@@ -255,6 +316,10 @@ int uiClipBottom() {
 static int clipLeft = 0, clipRight = UI_W;  // the columns drawn: uiClipCols
 
 void uiClipCols(int x0, int x1) {
+#ifdef TAMA_BOARD_LCD154
+  x0 = place(x0);
+  x1 = place(x1);
+#endif
   clipLeft = max(0, x0);
   clipRight = min(UI_W, x1);
 }
@@ -266,7 +331,27 @@ static inline void blendPixel(int x, int y, uint16_t colour, int t) {
   *p = t >= 16 ? colour : uiBlend(*p, colour, t);
 }
 
+#ifdef TAMA_BOARD_LCD154
+void uiFillCanvasRect(int x, int y, int w, int h, uint16_t colour) {
+  for (int j = max(y, clipTop); j < min(y + h, clipBottom); j++) {
+    for (int i = max(x, clipLeft); i < min(x + w, clipRight); i++)
+      target[j * UI_W + i] = colour;
+  }
+}
+
+void uiPicture(int x, int y, int w, int h, const std::function<uint16_t(int, int)> &pixel) {
+  int x0 = x, y0 = y, wide = w, high = h;
+  placeRect(x0, y0, wide, high);
+  for (int j = max(0, clipTop - y0); j < min(high, clipBottom - y0); j++) {
+    uint16_t *row = target + (y0 + j) * UI_W;
+    for (int i = max(0, clipLeft - x0); i < min(wide, clipRight - x0); i++)
+      row[x0 + i] = pixel(i * w / wide, j * h / high);
+  }
+}
+#endif
+
 void uiFillRect(int x, int y, int w, int h, uint16_t colour) {
+  placeRect(x, y, w, h);
   if (x < clipLeft) {
     w -= clipLeft - x;
     x = clipLeft;
@@ -335,6 +420,7 @@ static int roundCoverage(int i, int j, int w, int h, int radius) {
 }
 
 void uiFillRound(int x, int y, int w, int h, int radius, uint16_t colour, int alpha) {
+  placeRound(x, y, w, h, radius);
   const float x0 = x, y0 = y, x1 = x + w, y1 = y + h;
   const int j0 = max(0, clipTop - y), j1 = min(h, clipBottom - y);
   for (int j = j0; j < j1; j++) {
@@ -349,6 +435,7 @@ void uiFillRound(int x, int y, int w, int h, int radius, uint16_t colour, int al
 }
 
 void uiStrokeRound(int x, int y, int w, int h, int radius, int thickness, uint16_t colour, int alpha) {
+  placeRound(x, y, w, h, radius);
   const int innerRadius = radius > thickness ? radius - thickness : 0;
   const int j0 = max(0, clipTop - y), j1 = min(h, clipBottom - y);
   for (int j = j0; j < j1; j++) {
@@ -422,11 +509,29 @@ static int textWidth(const UiFont &f, const char *s) {
   while (*s) {
     const UiGlyph *g = glyphOrSubstitute(f, nextCodePoint(&s));
     if (g)
-      w += g->adv;
+      w += g->adv * FONT_PX;
   }
   return w;
 }
 
+#ifdef TAMA_BOARD_LCD154
+// Each of the glyph's pixels as a block of 2 x 2 that starts on an even column and row: one whole LCD pixel.
+static void drawGlyph(const UiFont &f, const UiGlyph *g, int x, int y, uint16_t colour) {
+  const int left = (x & ~1) + g->xo * FONT_PX, top = (y & ~1) + g->yo * FONT_PX;
+  if (top + g->h * FONT_PX <= clipTop || top >= clipBottom)
+    return;  // nothing of it in the rows being drawn
+  const uint8_t *bits = f.bits + g->off;
+  const int rowBytes = (g->w + 1) / 2;
+  for (int j = 0; j < g->h * FONT_PX; j++) {
+    for (int i = 0; i < g->w * FONT_PX; i++) {
+      const uint8_t v = bits[j / FONT_PX * rowBytes + i / FONT_PX / 2];
+      const int a = (i / FONT_PX & 1) ? v >> 4 : v & 15;
+      if (a)
+        blendPixel(left + i, top + j, colour, (a * 16 + 7) / 15);
+    }
+  }
+}
+#else
 static void drawGlyph(const UiFont &f, const UiGlyph *g, int x, int y, uint16_t colour) {
   if (y + g->yo + g->h <= clipTop || y + g->yo >= clipBottom)
     return;  // nothing of it in the rows being drawn
@@ -442,13 +547,44 @@ static void drawGlyph(const UiFont &f, const UiGlyph *g, int x, int y, uint16_t 
   }
 }
 
+#endif
+
+#ifdef TAMA_BOARD_LCD154
+// From a place on the canvas. The widths are the canvas's too, so a word ends exactly where it should.
+static void textOnCanvas(const UiFont &f, int x, int y, const char *s, uint16_t colour) {
+  while (*s) {
+    const UiGlyph *g = glyphOrSubstitute(f, nextCodePoint(&s));
+    if (g) {
+      drawGlyph(f, g, x, y, colour);
+      x += g->adv * FONT_PX;
+    }
+  }
+}
+
+void uiText(UiFontId id, int x, int y, const char *s, uint16_t colour) {
+  textOnCanvas(fontOf(id), place(x), place(y), s, colour);
+}
+
+int uiTextWidth(UiFontId id, const char *s) {  // in the menus' own pixels
+  const int w = textWidth(fontOf(id), s);
+  return enlarged ? (w * 4 + 4) / 5 : w;
+}
+
+void uiTextCentered(UiFontId id, int centreX, int y, const char *s, uint16_t colour) {
+  textOnCanvas(fontOf(id), place(centreX) - textWidth(fontOf(id), s) / 2, place(y), s, colour);
+}
+
+void uiTextRight(UiFontId id, int rightX, int y, const char *s, uint16_t colour) {
+  textOnCanvas(fontOf(id), place(rightX) - textWidth(fontOf(id), s), place(y), s, colour);
+}
+#else
 void uiText(UiFontId id, int x, int y, const char *s, uint16_t colour) {
   const UiFont &f = fontOf(id);
   while (*s) {
     const UiGlyph *g = glyphOrSubstitute(f, nextCodePoint(&s));
     if (g) {
       drawGlyph(f, g, x, y, colour);
-      x += g->adv;
+      x += g->adv * FONT_PX;
     }
   }
 }
@@ -464,6 +600,7 @@ void uiTextCentered(UiFontId id, int centreX, int y, const char *s, uint16_t col
 void uiTextRight(UiFontId id, int rightX, int y, const char *s, uint16_t colour) {
   uiText(id, rightX - textWidth(fontOf(id), s), y, s, colour);
 }
+#endif
 
 // ---- text outside the menus ---------------------------------------------------------------------------------------------------------
 
@@ -480,6 +617,9 @@ bool boardLoadingDrawWords(const char *text) {
   uint16_t *const targetBefore = target;
   const int userTopBefore = userTop, userBottomBefore = userBottom, bandTopBefore = bandTop, bandBottomBefore = bandBottom;
   target = band - (ptrdiff_t)TOP * UI_W;
+#ifdef TAMA_BOARD_LCD154
+  enlarged = false;
+#endif
   bandTop = 0;
   bandBottom = UI_H;
   uiClipRows(TOP, TOP + ROWS);
@@ -487,6 +627,9 @@ bool boardLoadingDrawWords(const char *text) {
   menuLookFit(UI_FONT_BODY, text, BOARD_LOADING_BAR_W, cut, sizeof cut);
   uiText(UI_FONT_BODY, BOARD_LOADING_X, BOARD_LOADING_BASELINE, cut, MENU_TEXT);
   pushRows(target, TOP, ROWS);
+#ifdef TAMA_BOARD_LCD154
+  enlarged = true;
+#endif
   target = targetBefore;
   userTop = userTopBefore;
   userBottom = userBottomBefore;

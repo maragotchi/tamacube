@@ -14,6 +14,8 @@ static bool keysSwapped = true;  // see buttons.h
 void buttonsReloadRotation() {
 #ifdef TAMA_BOARD_DEVKIT
   keysSwapped = false;  // the test unit's keys are wired in order, left to right
+#elif defined(TAMA_BOARD_LCD154)
+  keysSwapped = boardRotationFlipped();  // in order along the edge the default way up
 #else
   keysSwapped = !boardRotationFlipped();
 #endif

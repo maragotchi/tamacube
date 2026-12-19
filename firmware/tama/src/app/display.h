@@ -4,9 +4,12 @@
 
 #include "app.h"
 #include "devkit_panel.h"
+#include "lcd154_panel.h"
 
 #ifdef TAMA_BOARD_DEVKIT
 typedef DevkitPanel PanelGfx;  // the breadboard test unit's TFT, behind the same calls
+#elif defined(TAMA_BOARD_LCD154)
+typedef Lcd154Panel PanelGfx;  // the 1.54's LCD, halving what the app draws
 #else
 typedef Arduino_CO5300 PanelGfx;
 #endif

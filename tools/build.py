@@ -8,6 +8,10 @@
     python tools/build.py tama --board devkit
                                      the breadboard test unit (ESP32-S3 dev board + 1.8" ST7735, see board_pins.h); its files go to
                                      prebuilt/devkit/ and the release in prebuilt/ and web/ is left alone
+    python tools/build.py --board lcd154
+                                     the Touch-LCD-1.54: its Tamagotchi and Meets / On apps (or one of them: tama, meets). The builds are
+                                     in build/tama_lcd154 and build/meets_lcd154 (tools/webapp_release.py reads them there), the files
+                                     for install.py in prebuilt/lcd154/; the 2.16's are left alone
 
 Each image is checked against the size of its slot in the partition table (arduino-cli does not know the slots of a custom table).
 
@@ -38,6 +42,9 @@ APP_PARTITIONS = {"tama": "app0", "meets": "app3", "smart": "app1", "pix": "app2
 # The Meets / On app is the Tamagotchi app's sketch built a second time with a flag (firmware/tama/src/flavor.h says why).
 APP_SKETCH = {"meets": "tama"}  # app -> the sketch folder it is built from, where that is not its own name
 APP_FLAGS = {"meets": " -DTAMA_APP_MEETS"}
+BOARD_FLAGS = {"devkit": " -DTAMA_BOARD_DEVKIT", "lcd154": " -DTAMA_BOARD_LCD154"}  # (the 2.16 needs none)
+BOARD_BUILDS = {"waveshare": "%s", "devkit": "%s-devkit", "lcd154": "%s_lcd154"}  # an app's folder in build/
+LCD154_APPS = ["tama", "meets"]  # the Smart and Pix apps are the 2.16's only
 
 
 def read_partitions(path):
@@ -129,8 +136,8 @@ def sync_pix_core():
 
 def build(app, board="waveshare"):
     sketch = os.path.join(FIRMWARE, APP_SKETCH.get(app, app))
-    out = os.path.join(BUILD, app if board == "waveshare" else "%s-%s" % (app, board))
-    flags = FLAGS + APP_FLAGS.get(app, "") + (" -DTAMA_BOARD_DEVKIT" if board == "devkit" else "")
+    out = os.path.join(BUILD, BOARD_BUILDS[board] % app)
+    flags = FLAGS + APP_FLAGS.get(app, "") + BOARD_FLAGS.get(board, "")
     extra = []
     if os.path.exists(os.path.join(sketch, "hot.ld")):  # code placed in internal instruction RAM (smart: the translated firmware; pix: the ARM interpreter)
         extra = ["--build-property", "compiler.c.elf.extra_flags=-Wl,-T,%s" % os.path.join(sketch, "hot.ld").replace("\\", "/")]
@@ -139,6 +146,38 @@ def build(app, board="waveshare"):
         "--build-property", "build.extra_flags=" + flags, "--build-property", "compiler.optimization_flags=-Os", *extra, sketch)
     print("built %s in %.0f s" % (app, time.time() - start))
     return out
+
+
+def build_into(folder, apps, all_apps, board):
+    """Builds the apps, checks each against its slot, and puts them into the folder with a manifest. Returns the manifest."""
+    os.makedirs(folder, exist_ok=True)
+    name_of_folder = os.path.relpath(folder, ROOT).replace("\\", "/")
+    manifest_path = os.path.join(folder, "manifest.json")
+    manifest = json.load(open(manifest_path)) if os.path.exists(manifest_path) else {}
+    files = manifest.get("files", {})
+    for app in apps:
+        out = build(app, board)
+        image = os.path.join(out, "%s.ino.%s" % (APP_SKETCH.get(app, app), "bin"))
+        size, slot = os.path.getsize(image), int(SLOTS[app], 0)
+        print("%s: %d bytes of its %d-byte slot (%.0f%%, %d left)" % (app, size, slot, 100.0 * size / slot, slot - size))
+        if size > slot:  # not copied: the folder keeps the last image that fits
+            sys.exit("%s.bin is %d bytes too big for its slot %s (%s bytes)." % (app, size - slot, APP_PARTITIONS[app], SLOTS[app]))
+        shutil.copy(image, os.path.join(folder, "%s.bin" % app))
+        if app == "tama":  # the bootloader and the partition table are the same for every app
+            shutil.copy(os.path.join(out, "tama.ino.bootloader.bin"), os.path.join(folder, "bootloader.bin"))
+            shutil.copy(os.path.join(out, "tama.ino.partitions.bin"), os.path.join(folder, "partitions.bin"))
+    for name in ["bootloader.bin", "partitions.bin"] + ["%s.bin" % a for a in all_apps]:
+        path = os.path.join(folder, name)
+        if os.path.exists(path):
+            files[name] = {"bytes": os.path.getsize(path), "md5": md5(path)}
+    version = open(os.path.join(FIRMWARE, "tama", "src", "app", "version.h")).read().split('"')[1]
+    places = ["bootloader", "partitions", *all_apps]
+    manifest = {"version": version, "built": time.strftime("%Y-%m-%d %H:%M"), "offsets": {k: OFFSETS[k] for k in places},
+                "slots": {k: SLOTS[k] for k in all_apps}, "files": files}
+    with open(manifest_path, "w") as f:
+        json.dump(manifest, f, indent=2)
+    print("%s/ is up to date:" % name_of_folder, ", ".join(sorted(files)))
+    return manifest
 
 
 def publish_web(manifest):
@@ -157,7 +196,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("app", nargs="?", default="all", choices=["all", *APPS])
     ap.add_argument("--setup", action="store_true")
-    ap.add_argument("--board", default="waveshare", choices=["waveshare", "devkit"])
+    ap.add_argument("--board", default="waveshare", choices=["waveshare", "devkit", "lcd154"])
     ap.add_argument("--sync-pix-core", action="store_true", help="only copy the Pix core into firmware/pix, build nothing")
     args = ap.parse_args()
     if args.board == "devkit":
@@ -170,6 +209,8 @@ def main():
             shutil.copy(os.path.join(out, src), os.path.join(dest, name))
         print("prebuilt/devkit/ holds the test unit's firmware (flash: bootloader 0x0, partitions 0x8000, tama 0x10000)")
         return
+    if args.board == "lcd154" and args.app not in ("all", *LCD154_APPS):
+        sys.exit("The %s app is not made for the Touch-LCD-1.54: python tools/build.py tama --board lcd154 (or meets)" % args.app)
 
     sketches = [a for a in APPS if a not in APP_SKETCH]
     first = open(os.path.join(FIRMWARE, sketches[0], "partitions.csv")).read()
@@ -178,7 +219,9 @@ def main():
             sys.exit("firmware/%s/partitions.csv and firmware/%s/partitions.csv must be identical (the apps share the chip)." % (APPS[0], other))
     if args.setup:
         setup()
-    os.makedirs(PREBUILT, exist_ok=True)
+    if args.board == "lcd154":
+        build_into(os.path.join(PREBUILT, "lcd154"), LCD154_APPS if args.app == "all" else [args.app], LCD154_APPS, "lcd154")
+        return
     apps = list(APPS) if args.app == "all" else [args.app]
     if "smart" in apps and not os.path.exists(os.path.join(FIRMWARE, "smart", "src", "core", "smart_tr_gen.h")):
         if args.app == "smart":
@@ -190,29 +233,7 @@ def main():
         return
     if "pix" in apps:
         sync_pix_core()
-    manifest_path = os.path.join(PREBUILT, "manifest.json")
-    manifest = json.load(open(manifest_path)) if os.path.exists(manifest_path) else {}
-    files = manifest.get("files", {})
-    for app in apps:
-        out = build(app)
-        image = os.path.join(out, "%s.ino.%s" % (APP_SKETCH.get(app, app), "bin"))
-        size, slot = os.path.getsize(image), int(SLOTS[app], 0)
-        print("%s: %d bytes of its %d-byte slot (%.0f%%, %d left)" % (app, size, slot, 100.0 * size / slot, slot - size))
-        if size > slot:  # not copied: prebuilt/ keeps the last image that fits
-            sys.exit("%s.bin is %d bytes too big for its slot %s (%s bytes)." % (app, size - slot, APP_PARTITIONS[app], SLOTS[app]))
-        shutil.copy(image, os.path.join(PREBUILT, "%s.bin" % app))
-        if app == "tama":  # the bootloader and the partition table are the same for every app
-            shutil.copy(os.path.join(out, "tama.ino.bootloader.bin"), os.path.join(PREBUILT, "bootloader.bin"))
-            shutil.copy(os.path.join(out, "tama.ino.partitions.bin"), os.path.join(PREBUILT, "partitions.bin"))
-    for name in ["bootloader.bin", "partitions.bin"] + ["%s.bin" % a for a in APPS]:
-        path = os.path.join(PREBUILT, name)
-        if os.path.exists(path):
-            files[name] = {"bytes": os.path.getsize(path), "md5": md5(path)}
-    version = open(os.path.join(FIRMWARE, "tama", "src", "app", "version.h")).read().split('"')[1]
-    manifest = {"version": version, "built": time.strftime("%Y-%m-%d %H:%M"), "offsets": OFFSETS, "slots": SLOTS, "files": files}
-    with open(manifest_path, "w") as f:
-        json.dump(manifest, f, indent=2)
-    print("prebuilt/ is up to date:", ", ".join(sorted(files)))
+    manifest = build_into(PREBUILT, apps, APPS, "waveshare")
     if os.path.isdir(os.path.join(ROOT, "web")):  # the web manager's copy, where the project has the page
         publish_web(manifest)
 

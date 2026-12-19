@@ -23,6 +23,13 @@ struct Page {
   bool logo;             // the Welcome page: the Tamacube logo between the title and its line (the owner, 5 December)
 };
 
+// A shake counts once the device is held still after it, which nothing on the page said (the owner got two of the three dots, 16 December).
+#ifdef TAMA_BOARD_LCD154
+#define SHAKE_PAGE_FIRST_LINE "Shake, then hold still. 3 times."
+#else
+#define SHAKE_PAGE_FIRST_LINE "Calibrate shake sensitivity"
+#endif
+
 const Page PAGES[] = {
     {"Welcome!", {"Your device is nearly ready."}, 0, {}, false, false, false, true},  // ("almost" ran past the text's right edge)
     // "The menu" and "In the menus" as one page (the owner, 2 December): A and B lit with their words, C fills while it is held
@@ -30,7 +37,7 @@ const Page PAGES[] = {
      {"down", "select", "hold"}, true, false},
     {"Menu colour", {}, 0, {}, false, true},
     {"ROMs and DLC", {"They are on the microSD card.", "Add more with the web app", "or Load files via USB."}, 0, {}, false, false},
-    {"Shake to screenshot", {"Calibrate shake sensitivity", "Screenshots are taken by", "shaking the device.", "These are saved on the microSD card."}, 0, {}, false, false, true},
+    {"Shake to screenshot", {SHAKE_PAGE_FIRST_LINE, "Screenshots are taken by", "shaking the device.", "These are saved on the microSD card."}, 0, {}, false, false, true},
     {"Saving and power", {"Progress saves by itself.", "Power off is in the menu.", "B wakes it up."}, KEY_B, {nullptr, "wake", nullptr}, false, false},
     {"All set!", {"Have fun!", "Settings \xE2\x86\x92 Tutorial shows this again."}, 0, {}, false, false},
 };
@@ -46,10 +53,14 @@ constexpr int KEYS_TOP = 252, KEY_W = 64, KEY_H = 40;
 // The Welcome page: the logo as wide as the menus' text (TamaBoard's board_logo.h, the loading screen's), its line under it.
 constexpr int LOGO_TOP = 122, LOGO_LINE_Y = 240;
 void drawLogo(uint16_t *canvas) {
+#ifdef TAMA_BOARD_LCD154
+  uiPicture(MENU_LEFT, LOGO_TOP, BOARD_LOGO_W, BOARD_LOGO_H, [](int x, int y) { return BOARD_LOGO[(size_t)y * BOARD_LOGO_W + x]; });
+#else
   for (int y = 0; y < BOARD_LOGO_H; y++) {
     if (LOGO_TOP + y >= uiClipTop() && LOGO_TOP + y < uiClipBottom())  // (only the rows being drawn: ui.h)
       memcpy(canvas + (size_t)(LOGO_TOP + y) * UI_W + MENU_LEFT, BOARD_LOGO + (size_t)y * BOARD_LOGO_W, BOARD_LOGO_W * 2);
   }
+#endif
 }
 void drawKeys(const Page &p, float fill) {
   static const int X[3] = {MENU_KEY_A_X, MENU_KEY_B_X, MENU_KEY_C_X};
@@ -90,10 +101,12 @@ static void drawTutorialPage(uint16_t *canvas, int page, float fill = 0) {
   UiDrawScope again([=](uint16_t *c) { drawTutorialPage(c, page, fill); });
   uiSetTarget(canvas);
   const Page &p = PAGES[shownPages[page]];
+#ifndef TAMA_BOARD_LCD154  // (its rows on the canvas are not the menus': there the whole page is drawn, kept to the rows asked for)
   if (uiClipTop() >= KEYS_TOP - 2 && uiClipBottom() <= KEYS_TOP + KEY_H + 2) {  // only the keys' rows (showFill)
     drawKeys(p, fill);
     return;
   }
+#endif
   if (uiClipBottom() > uiClipTop())  // black around the sheet, as in the first-run setup
     memset(canvas + (size_t)uiClipTop() * UI_W, 0, (size_t)(uiClipBottom() - uiClipTop()) * UI_W * 2);
   menuLookSheet();

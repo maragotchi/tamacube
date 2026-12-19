@@ -103,6 +103,7 @@ export class Board {
     this.link = link;
     this.version = null;
     this.built = null;        // the build time as the device says it ("Dec  5 2026 15:07:56"); null: it said none
+    this.builtFor = null;     // the device its firmware says it was built for ("LCD-1.54"); null: it says nothing (devices.js)
     this.waitingForRom = false;
   }
 
@@ -126,7 +127,7 @@ export class Board {
             const match = line.match(versionLine);
             if (match) {
               this.version = match[1];
-              this.built = match[2];
+              [this.built, this.builtFor = null] = match[2].split(" for ");
               this.waitingForRom = match[3] === "waiting for a ROM";
               this.game = this.waitingForRom ? null : match[4];
               record.drop();

@@ -14,6 +14,14 @@ constexpr int METER_H = 32;
 constexpr int METER_X = 324;
 constexpr int METER_Y = 8;
 
+// Where the digits and the bolt start, and how thick the black outline is. The 1.54's LCD shows half as many pixels, each the average of
+// 2 x 2 of these: there everything stands on even places, or it comes out blurred.
+#ifdef TAMA_BOARD_LCD154
+constexpr int OUTLINE = 2, TEXT_SHIFT = 0, GLYPH_Y = 8, BOLT_X = 76;
+#else
+constexpr int OUTLINE = 1, TEXT_SHIFT = 1, GLYPH_Y = 9, BOLT_X = 77;
+#endif
+
 constexpr uint32_t READ_INTERVAL_MS = 10000;
 constexpr uint32_t PRETEND_READ_INTERVAL_MS = 1000;
 constexpr uint32_t PRETEND_DURATION_MS = 600000;
@@ -93,7 +101,7 @@ static void drawBitsPass(const uint8_t *rows, int rowCount, int width, int origi
         continue;
       const int x = originX + c * 2, y = originY + r * 2;
       if (pass == 0)
-        fillRect(x - 1, y - 1, x + 3, y + 3, BLACK);
+        fillRect(x - OUTLINE, y - OUTLINE, x + 2 + OUTLINE, y + 2 + OUTLINE, BLACK);
       else
         fillRect(x, y, x + 2, y + 2, colour);
     }
@@ -103,11 +111,11 @@ static void drawBitsPass(const uint8_t *rows, int rowCount, int width, int origi
 // White text with a black outline: the outlines of all characters first, then the characters.
 static void drawText(const char *text, int rightAlignX) {
   const int n = strlen(text);
-  const int originX = rightAlignX - n * 12 + 1;
+  const int originX = rightAlignX - n * 12 + TEXT_SHIFT;
   for (int pass = 0; pass < 2; pass++) {
     for (int k = 0; k < n; k++) {
       const int glyph = text[k] == '%' ? 10 : text[k] == '-' ? 11 : text[k] - '0';
-      drawBitsPass(GLYPHS[glyph], 7, 5, originX + k * 12, 9, WHITE, pass);
+      drawBitsPass(GLYPHS[glyph], 7, 5, originX + k * 12, GLYPH_Y, WHITE, pass);
     }
   }
 }
@@ -158,18 +166,18 @@ static void composeMeter() {
                               : battery.percent >= 40 ? COLOUR_GOOD
                               : battery.percent >= 20 ? COLOUR_LOW
                                                       : COLOUR_EMPTY;
-  fillRect(61, 5, 103, 27, BLACK);  // outline round the body and the nub
-  fillRect(103, 11, 109, 21, BLACK);
+  fillRect(62 - OUTLINE, 6 - OUTLINE, 102 + OUTLINE, 26 + OUTLINE, BLACK);  // outline round the body and the nub
+  fillRect(102 + OUTLINE, 12 - OUTLINE, 108 + OUTLINE, 20 + OUTLINE, BLACK);
   fillRect(62, 6, 102, 26, WHITE);  // white body and nub
   fillRect(102, 12, 108, 20, WHITE);
-  fillRect(65, 9, 99, 23, BLACK);  // dark cell
+  fillRect(66 - OUTLINE, 10 - OUTLINE, 98 + OUTLINE, 22 + OUTLINE, BLACK);  // dark cell
   int fillWidth = known ? 32 * battery.percent / 100 : 0;
   if (known && battery.percent > 0 && fillWidth < 2)
     fillWidth = 2;
   fillRect(66, 10, 66 + fillWidth, 22, fillColour);
   if (known && battery.charging) {
     for (int pass = 0; pass < 2; pass++)
-      drawBitsPass(BOLT, 7, 7, 77, 9, COLOUR_BOLT, pass);
+      drawBitsPass(BOLT, 7, 7, BOLT_X, GLYPH_Y, COLOUR_BOLT, pass);
   }
 
 }
@@ -216,7 +224,11 @@ void batteryMeterDrawInMenu() {
   for (int r = 0; r < METER_H; r++) {
     for (int c = 0; c < METER_W; c++) {
       if (icon[r * METER_W + c] != NOTHING)
+#ifdef TAMA_BOARD_LCD154  // beside the title, ending where the rows' values end (the menu fills the screen: no frame above it)
+        uiFillCanvasRect(340 + c, 24 + r, 1, 1, icon[r * METER_W + c]);
+#else
         uiFillRect(METER_X + c, METER_Y + r, 1, 1, icon[r * METER_W + c]);
+#endif
     }
   }
 }

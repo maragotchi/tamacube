@@ -13,13 +13,82 @@
 #define IIC_SCL -1
 #endif
 
+#ifdef TAMA_BOARD_LCD154
+// The 1.54's touch chip, a CST816: one finger, in the LCD's own pixels (0..239). Read here and not through SensorLib's driver for it:
+// left alone for a few seconds the chip stops answering, and that driver then waits a whole second for every read (Stream's timeout),
+// with the game standing still. Here an unanswered read is "no finger", at once.
+class Cst816 {
+ public:
+  bool begin() {
+    pinMode(TP_INT, INPUT_PULLUP);
+    wakeup();
+    delay(60);  // it answers about 50 ms after a reset
+    uint8_t id;
+    if (!read(0xA7, &id, 1))
+      return false;
+    Serial.printf("[touch] CST816, chip id %02x\n", id);
+    stayAwake();
+    return true;
+  }
+  uint8_t getPoint(int16_t *x, int16_t *y, uint8_t) {
+    if (!staysAwake)
+      stayAwake();
+    uint8_t r[5];  // 0x02: fingers, then x and y, high byte first (the high bytes' upper half holds other things)
+    if (!read(0x02, r, sizeof r) || r[0] == 0 || r[0] == 0xFF)
+      return 0;
+    x[0] = (int16_t)((r[1] & 0x0F) << 8 | r[2]);
+    y[0] = (int16_t)((r[3] & 0x0F) << 8 | r[4]);
+    return 1;
+  }
+  void sleep() {
+    write(0xE5, 0x03);
+  }
+  void wakeup() {
+    pinMode(TP_RST, OUTPUT);
+    digitalWrite(TP_RST, LOW);
+    delay(10);
+    digitalWrite(TP_RST, HIGH);
+    staysAwake = false;
+  }
+
+ private:
+  static constexpr uint8_t ADDRESS = 0x15;
+  bool staysAwake = false;  // since its last reset it has been told not to doze off by itself: touchSleep decides that
+  void stayAwake() {
+    staysAwake = write(0xFE, 0x01);
+  }
+  static bool read(uint8_t reg, uint8_t *out, uint8_t count) {
+    Wire.beginTransmission(ADDRESS);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0 || Wire.requestFrom(ADDRESS, count) != count)
+      return false;
+    for (uint8_t i = 0; i < count; i++)
+      out[i] = Wire.read();
+    return true;
+  }
+  static bool write(uint8_t reg, uint8_t value) {
+    Wire.beginTransmission(ADDRESS);
+    Wire.write(reg);
+    Wire.write(value);
+    return Wire.endTransmission() == 0;
+  }
+};
+static Cst816 chip;
+#else
 static TouchDrvCST92xx chip;
+#endif
 static bool online = false;
 static float affine[6];
 
 // Raw chip coordinates -> screen coordinates for the default screen direction: both axes run backwards. Read from a calibrated board
 // (serial K); the four-cross calibration refines it for each board.
+#ifdef TAMA_BOARD_LCD154
+// The chip counts from the LCD's corner in rotation 0 (Waveshare's examples); the default way up here is rotation 2, and the app's
+// drawing surface has two pixels for each of the LCD's.
+static const float FACTORY_AFFINE[6] = {-2, 0, 478, 0, -2, 478};
+#else
 static const float FACTORY_AFFINE[6] = {-0.894f, -0.016f, 451.9f, 0.021f, -0.987f, 469.9f};
+#endif
 
 constexpr const char *NVS_NAMESPACE = "tama";
 constexpr const char *NVS_KEY = "touchaff";
@@ -31,6 +100,12 @@ bool touchBegin() {
   Serial.println("[touch] this board has no touch screen");
   return false;  // stays offline: every other function here then does nothing
 #endif
+#ifdef TAMA_BOARD_LCD154
+  if (!chip.begin()) {
+    Serial.println("[touch] not online");
+    return false;
+  }
+#else
   chip.setPins(TP_RST, TP_INT);
   if (!chip.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
     Serial.println("[touch] not online");
@@ -42,6 +117,7 @@ bool touchBegin() {
   chip.setSwapXY(true);
   chip.setMirrorXY(true, false);
   attachInterrupt(digitalPinToInterrupt(TP_INT), onTouchInterrupt, FALLING);
+#endif
 
   Preferences nvs;
   const bool haveCalibration =
@@ -159,4 +235,11 @@ void touchForgetCalibration() {
 void touchPrintCalibration() {
   Serial.printf("[touch] affine %.5f %.5f %.3f  %.5f %.5f %.3f\n", affine[0], affine[1], affine[2], affine[3],
                 affine[4], affine[5]);
+#ifdef TAMA_BOARD_LCD154
+  int rx, ry, x, y;
+  if (touchReadRaw(&rx, &ry) && touchRead(&x, &y))
+    Serial.printf("[touch] finger at raw %d,%d -> screen %d,%d\n", rx, ry, x, y);
+  else
+    Serial.printf("[touch] no finger (chip %s)\n", !online ? "not found" : touchScanning() ? "awake" : "asleep");
+#endif
 }

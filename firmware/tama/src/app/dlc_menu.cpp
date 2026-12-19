@@ -326,6 +326,9 @@ static void drawThumb(uint16_t *canvas, const ItemLayout &layout) {
                     : thumbW <= MEDIUM_THUMB && thumbH <= MEDIUM_THUMB ? MEDIUM_THUMB_SCALE
                                                                        : layout.pictureScale;
   const int x0 = thumbW * scale > MENU_RIGHT - MENU_LEFT ? MENU_SHEET_X + (MENU_SHEET_W - thumbW * scale) / 2 : MENU_LEFT;
+#ifdef TAMA_BOARD_LCD154
+  uiPicture(x0, layout.pictureY, thumbW * scale, thumbH * scale, [scale](int x, int y) { return thumb[(size_t)(y / scale) * THUMB_MAX_W + x / scale]; });
+#else
   for (int y = 0; y < thumbH * scale; y++) {
     if (layout.pictureY + y < uiClipTop() || layout.pictureY + y >= uiClipBottom())
       continue;  // (only the rows being drawn: ui.h)
@@ -334,6 +337,7 @@ static void drawThumb(uint16_t *canvas, const ItemLayout &layout) {
     for (int x = 0; x < thumbW * scale; x++)
       row[x] = src[x / scale];
   }
+#endif
 }
 
 // ---- what is on the card -----------------------------------------------------------------------------------------------------
