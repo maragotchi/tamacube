@@ -1,15 +1,12 @@
 {
-  "version": "0.9.7",
-  "built": "2026-12-16 18:58",
+  "version": "0.9.8",
+  "built": "2026-12-19 23:18",
+  "device": "lcd154",
   "offsets": {
     "bootloader": "0x0",
     "partitions": "0x8000",
     "tama": "0x10000",
     "meets": "0x610000"
-  },
-  "slots": {
-    "tama": "0x2f0000",
-    "meets": "0x300000"
   },
   "files": {
     "bootloader.bin": {
@@ -21,12 +18,12 @@
       "md5": "aab636e3bcb3b37c05f1eaff65236773"
     },
     "tama.bin": {
-      "bytes": 1607904,
-      "md5": "a69fbb20829d9e856c8458c4665d6430"
+      "bytes": 2047232,
+      "md5": "9ca04ced2a80b163cd588fbc2c2c5c01"
     },
     "meets.bin": {
-      "bytes": 1924624,
-      "md5": "328c0d7e85097852cd72341337880e8e"
+      "bytes": 2366448,
+      "md5": "7375b246b07d48d5df41f617cf5606d9"
     }
   }
 }

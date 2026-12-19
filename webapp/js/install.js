@@ -82,6 +82,7 @@ async function install() {
       return;
     }
   }
+  const wasConnected = !!page.link;
   page.setBusy(true);
   let flashed = false;
   try {
@@ -100,6 +101,9 @@ async function install() {
         ? `Your device already has version ${manifest.version}.\n\nInstall it again anyway? Only parts that are different get written.`
         : `Your device has version ${page.board.version}, newer than this release (${manifest.version}).\n\nInstall the older one anyway?`;
       if (!confirm(question)) { say(`Your device already has version ${page.board.version}. Nothing was installed.`); return; }
+    } else if (page.board && !wasConnected) {   // the owner has not seen yet what is on it: an update starts only when Update is pressed
+      say(`Version ${manifest.version} is available. Your device has ${page.board.versionText}. Press Update Tamacube to install it.`);
+      return;
     }
     say("Saving the game...");
     const unsure = await saveGame();
