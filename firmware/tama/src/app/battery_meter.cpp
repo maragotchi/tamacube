@@ -23,6 +23,7 @@ constexpr int OUTLINE = 1, TEXT_SHIFT = 1, GLYPH_Y = 9, BOLT_X = 77;
 #endif
 
 constexpr uint32_t READ_INTERVAL_MS = 10000;
+constexpr uint32_t AUTO_READ_INTERVAL_MS = 2000;  // auto hide: a charger plugged in shows the icon soon
 constexpr uint32_t PRETEND_READ_INTERVAL_MS = 1000;
 constexpr uint32_t PRETEND_DURATION_MS = 600000;
 
@@ -45,6 +46,44 @@ static bool shown = false;  // is the icon on the panel right now
 static bool markShown = false;  // is the card mark
 static int pretendValue = -1;
 static uint32_t pretendUntilMs = 0;
+
+// ---- the setting ----------------------------------------------------------------------------------------------------------
+
+constexpr const char *ICON_KEY = "batt_icon";
+constexpr uint32_t WARN_BLINK_MS = 1000;  // the warning: this long on, this long off
+static bool warnBlinkedOff = false;
+constexpr uint32_t WAKE_SHOWN_MS = 2000;  // auto hide: the icon after the screen came on
+static bool wakeShown = true;  // from the screen going dark (or the start) until it has been lit that long: it is on the first picture
+static int iconChosen = -1;  // a BatteryIconMode, -1: not read from the settings yet
+
+BatteryIconMode batteryIconMode() {
+  if (iconChosen < 0) {
+    iconChosen = prefs.getUChar(ICON_KEY, BATTERY_ICON_AUTO);
+    if (iconChosen >= BATTERY_ICON_MODES)
+      iconChosen = BATTERY_ICON_AUTO;
+  }
+  return (BatteryIconMode)iconChosen;
+}
+
+const char *batteryIconModeName() {
+  const BatteryIconMode mode = batteryIconMode();
+  return mode == BATTERY_ICON_ALWAYS ? "Always on" : mode == BATTERY_ICON_AUTO ? "Auto hide" : "Off";
+}
+
+// The setting is Off and the battery is nearly flat, with no charger plugged in.
+static bool batteryWarning() {
+  return batteryIconMode() == BATTERY_ICON_OFF && battery.present && battery.percent >= 0 && battery.percent <= BATTERY_WARN_PERCENT &&
+         !battery.charging && !battery.vbus;
+}
+
+bool batteryIconWanted() {
+  if (batteryWarning())
+    return !warnBlinkedOff;
+  const BatteryIconMode mode = batteryIconMode();
+  if (mode == BATTERY_ICON_AUTO)
+    return battery.present && battery.percent >= 0 && (wakeShown || battery.charging || battery.percent < BATTERY_LOW_PERCENT);
+  return mode == BATTERY_ICON_ALWAYS;
+}
 
 static bool pretending(uint32_t nowMs) {
   return pretendValue >= 0 && (int32_t)(pretendUntilMs - nowMs) > 0;
@@ -123,37 +162,42 @@ static void drawText(const char *text, int rightAlignX) {
 // The card mark, left of the meter: a memory card with a red "!" on it, white with a black outline like the meter. Shown while the
 // card the game runs from does not answer, or a save has not reached it (romcard.cpp): until 4 December nothing on the screen said so,
 // and the game was lost from that moment at the next restart.
+static void composeCardMark(uint16_t *mark, uint16_t (*background)(int x, int y), bool on) {
+  for (int r = 0; r < METER_H; r++) {
+    for (int c = 0; c < MARK_W; c++)
+      mark[r * MARK_W + c] = background(MARK_X + c, METER_Y + r);
+  }
+  if (!on)
+    return;
+  const auto rect = [mark](int x0, int y0, int x1, int y1, uint16_t colour) {
+    for (int y = y0; y < y1; y++) {
+      for (int x = x0; x < x1; x++)
+        mark[y * MARK_W + x] = colour;
+    }
+  };
+  rect(3, 3, 25, 29, BLACK);  // outline
+  rect(4, 4, 24, 28, WHITE);  // the card
+  for (int i = 0; i < 7; i++) {  // its top-left corner cut off: the frame shows there, with a black edge
+    for (int x = 3; x < 10 - i; x++)
+      mark[(3 + i) * MARK_W + x] = background(MARK_X + x, METER_Y + 3 + i);
+    mark[(3 + i) * MARK_W + 10 - i] = BLACK;
+  }
+  rect(12, 9, 16, 20, COLOUR_EMPTY);   // "!"
+  rect(12, 22, 16, 26, COLOUR_EMPTY);
+}
+
 static void paintCardMark(bool on) {
   if (!displayBand || (!on && !markShown))
     return;
   uint16_t *mark = displayBand;
-  for (int r = 0; r < METER_H; r++) {
-    for (int c = 0; c < MARK_W; c++)
-      mark[r * MARK_W + c] = bezelBackground(MARK_X + c, METER_Y + r);
-  }
-  if (on) {
-    const auto rect = [mark](int x0, int y0, int x1, int y1, uint16_t colour) {
-      for (int y = y0; y < y1; y++) {
-        for (int x = x0; x < x1; x++)
-          mark[y * MARK_W + x] = colour;
-      }
-    };
-    rect(3, 3, 25, 29, BLACK);  // outline
-    rect(4, 4, 24, 28, WHITE);  // the card
-    for (int i = 0; i < 7; i++) {  // its top-left corner cut off: the frame shows there, with a black edge
-      for (int x = 3; x < 10 - i; x++)
-        mark[(3 + i) * MARK_W + x] = bezelBackground(MARK_X + x, METER_Y + 3 + i);
-      mark[(3 + i) * MARK_W + 10 - i] = BLACK;
-    }
-    rect(12, 9, 16, 20, COLOUR_EMPTY);   // "!"
-    rect(12, 22, 16, 26, COLOUR_EMPTY);
-  }
+  composeCardMark(mark, bezelBackground, on);
   gfx->draw16bitRGBBitmap(MARK_X, METER_Y, mark, MARK_W, METER_H);
   markShown = on;
 }
 
 // The meter's picture over what `icon` holds already: the percentage, the cell and its level, the bolt while charging.
-static void composeMeter() {
+// As a warning the cell itself is red: at 5% its level is too thin a line to be seen.
+static void composeMeter(bool warning) {
   const bool known = battery.present && battery.percent >= 0;  // without a gauge reading: "--%" and an empty cell
   char text[8];
   if (known)
@@ -168,8 +212,8 @@ static void composeMeter() {
                                                       : COLOUR_EMPTY;
   fillRect(62 - OUTLINE, 6 - OUTLINE, 102 + OUTLINE, 26 + OUTLINE, BLACK);  // outline round the body and the nub
   fillRect(102 + OUTLINE, 12 - OUTLINE, 108 + OUTLINE, 20 + OUTLINE, BLACK);
-  fillRect(62, 6, 102, 26, WHITE);  // white body and nub
-  fillRect(102, 12, 108, 20, WHITE);
+  fillRect(62, 6, 102, 26, warning ? COLOUR_EMPTY : WHITE);  // body and nub
+  fillRect(102, 12, 108, 20, warning ? COLOUR_EMPTY : WHITE);
   fillRect(66 - OUTLINE, 10 - OUTLINE, 98 + OUTLINE, 22 + OUTLINE, BLACK);  // dark cell
   int fillWidth = known ? 32 * battery.percent / 100 : 0;
   if (known && battery.percent > 0 && fillWidth < 2)
@@ -179,23 +223,78 @@ static void composeMeter() {
     for (int pass = 0; pass < 2; pass++)
       drawBitsPass(BOLT, 7, 7, BOLT_X, GLYPH_Y, COLOUR_BOLT, pass);
   }
+}
 
+// Only the meter's own pixels, in displayBand: NOTHING everywhere else.
+constexpr uint16_t NOTHING = 0x0821;  // a colour the pictures here never use
+static void composeMeterAlone(bool warning) {
+  icon = displayBand;
+  for (int i = 0; i < METER_W * METER_H; i++)
+    icon[i] = NOTHING;
+  composeMeter(warning);
+}
+
+// ---- over a stretched picture (display.h) ----------------------------------------------------------------------------------
+// There is no frame to hold the meter: the card mark and the meter are kept here as one picture, and display.cpp lays it over each band
+// on its way to the panel, so the game drawing under it never wipes it or makes it blink. Made by the main loop, read by the panel task:
+// the two never run at once (displayPushStart).
+constexpr int OVER_X = MARK_X, OVER_W = METER_X + METER_W - MARK_X;
+static uint16_t *over;  // OVER_W x METER_H pixels
+static bool overShown = false;
+
+static void makeOverPicture() {
+  static uint32_t made = 0;  // what `over` shows, one bit of it always set
+  const bool wanted = batteryIconWanted(), mark = cardTrouble();
+  const uint32_t now = 1 | (wanted ? 2 : 0) | (mark ? 4 : 0) | (batteryWarning() ? 32 : 0) |
+                       (wanted ? (battery.present ? 8 : 0) | (battery.charging ? 16 : 0) | ((uint32_t)(uint8_t)battery.percent << 8) : 0);
+  markShown = mark;
+  if (now == made || !displayBand)
+    return;
+  if (!over && (wanted || mark))
+    over = (uint16_t *)heap_caps_malloc((size_t)OVER_W * METER_H * 2, MALLOC_CAP_SPIRAM);
+  if (over) {
+    for (int i = 0; i < OVER_W * METER_H; i++)
+      over[i] = NOTHING;
+    if (mark) {
+      composeCardMark(displayBand, [](int, int) -> uint16_t { return NOTHING; }, true);
+      for (int r = 0; r < METER_H; r++)
+        memcpy(over + r * OVER_W, displayBand + r * MARK_W, MARK_W * 2);
+    }
+    if (wanted) {
+      composeMeterAlone(batteryWarning());
+      for (int r = 0; r < METER_H; r++)
+        memcpy(over + r * OVER_W + METER_X - OVER_X, displayBand + r * METER_W, METER_W * 2);
+    }
+  }
+  overShown = over && (wanted || mark);
+  made = now;
+  displayRedrawTop();  // the bands under it, with it or without it
+}
+
+static_assert(METER_Y + METER_H <= STRETCH_OVER_ROWS, "displayRedrawTop sends every band the meter is on");
+void batteryMeterOverStretched(uint16_t *rows, int y0, int count) {
+  if (!overShown)
+    return;
+  for (int y = max(y0, METER_Y); y < min(y0 + count, METER_Y + METER_H); y++) {
+    const uint16_t *in = over + (y - METER_Y) * OVER_W;
+    uint16_t *out = rows + (size_t)(y - y0) * LCD_WIDTH + OVER_X;
+    for (int x = 0; x < OVER_W; x++) {
+      if (in[x] != NOTHING)
+        out[x] = in[x];
+    }
+  }
 }
 
 static void drawMeter() {
-  if (!displayBand)
+  if (!displayBand || displayStretch())
     return;
-  if (displayStretch()) {  // no frame round the picture (display.h): no meter; only the card warning, over the picture
-    if (cardTrouble())
-      paintCardMark(true);
-    return;
-  }
   icon = displayBand;
   for (int r = 0; r < METER_H; r++) {
     for (int c = 0; c < METER_W; c++)
       icon[r * METER_W + c] = bezelBackground(METER_X + c, METER_Y + r);
   }
-  composeMeter();
+  if (batteryIconWanted())  // hidden: the frame alone, which also takes away the icon shown until now
+    composeMeter(batteryWarning());
   gfx->draw16bitRGBBitmap(METER_X, METER_Y, icon, METER_W, METER_H);
   paintCardMark(cardTrouble());
 }
@@ -216,11 +315,7 @@ static void clearMeter() {
 void batteryMeterDrawInMenu() {
   if (!displayBand)
     return;
-  constexpr uint16_t NOTHING = 0x0821;  // a colour the picture never uses
-  icon = displayBand;
-  for (int i = 0; i < METER_W * METER_H; i++)
-    icon[i] = NOTHING;
-  composeMeter();
+  composeMeterAlone(false);
   for (int r = 0; r < METER_H; r++) {
     for (int c = 0; c < METER_W; c++) {
       if (icon[r * METER_W + c] != NOTHING)
@@ -239,6 +334,14 @@ void batteryMeterInvalidate() {
   redrawWanted = true;
 }
 
+void batteryIconNextMode() {
+  iconChosen = (batteryIconMode() + 1) % BATTERY_ICON_MODES;
+  prefs.putUChar(ICON_KEY, (uint8_t)iconChosen);
+  redrawWanted = true;
+  if (displayStretch())  // ready before the menu closes: the picture comes back with the new choice on it
+    makeOverPicture();
+}
+
 void batteryMeterPaint() {
   if (battery.percent == -2 || !panelOn())  // never read yet (the tick draws it), or a picture taken of a dark screen
     return;
@@ -251,7 +354,15 @@ void batteryMeterTick() {
   static uint32_t bezelSeen = 0;
   const uint32_t ms = millis();
 
+  static uint32_t litSince = 0;
+  static bool litBefore = false;
   if (!panelOn()) {  // the handheld's screen is off: keep the whole panel dark (a lit icon all night costs battery)
+    litBefore = false;
+    if (!wakeShown) {
+      wakeShown = true;
+      if (displayStretch())  // ready for the first picture when the screen comes on
+        makeOverPicture();
+    }
     if (shown) {
       clearMeter();
       shown = false;
@@ -280,6 +391,8 @@ void batteryMeterTick() {
       readForWake = true;
       lastReadMs = ms;
       battery = readBattery();
+      if (displayStretch())
+        makeOverPicture();
     }
     redrawWanted = true;
     return;
@@ -289,17 +402,36 @@ void batteryMeterTick() {
     wasPretending = pretend;
     redrawWanted = true;
   }
+  if (!litBefore) {
+    litBefore = true;
+    litSince = ms;
+  }
+  if (wakeShown && ms - litSince >= WAKE_SHOWN_MS) {
+    wakeShown = false;
+    redrawWanted = true;
+  }
+  static uint32_t warnSince = 0;
+  if (!batteryWarning())
+    warnSince = ms;
+  const bool blinkedOff = ((ms - warnSince) / WARN_BLINK_MS) % 2 != 0;
+  if (blinkedOff != warnBlinkedOff) {  // (the battery is read again at each step, so a charger plugged in ends it at once)
+    warnBlinkedOff = blinkedOff;
+    redrawWanted = true;
+  }
   if (bezelDraws != bezelSeen) {  // the frame was just painted over the margin
     bezelSeen = bezelDraws;
     redrawWanted = true;
   }
-  if (!redrawWanted && ms - lastReadMs < (pretend ? PRETEND_READ_INTERVAL_MS : READ_INTERVAL_MS))
+  if (!redrawWanted && ms - lastReadMs < (pretend ? PRETEND_READ_INTERVAL_MS : batteryIconMode() == BATTERY_ICON_AUTO ? AUTO_READ_INTERVAL_MS : READ_INTERVAL_MS))
     return;
 
   lastReadMs = ms;
   battery = readBattery();
   redrawWanted = false;
-  drawMeter();  // redrawn at every read: whatever painted over it is put right
+  if (displayStretch())
+    makeOverPicture();
+  else
+    drawMeter();  // redrawn at every read: whatever painted over it is put right
   if (!shown)
     Serial.println("[batt] meter shown");
   shown = true;
@@ -316,7 +448,8 @@ void batteryMeterPrintStatus() {
   const BatteryStatus b = pmuReadBattery();
   Serial.printf(
       "[batt] present=%d pct=%d mv=%u charging=%d vbus=%d regs: s1=%02x s2=%02x lcd(sleep_out=%d disp_on=%d) shown=%d "
-      "pretend=%d\n",
+      "pretend=%d icon=%s (%s)\n",
       b.present, b.percent, b.millivolts, b.charging, b.vbus, pmuRead(0x00), pmuRead(0x01), (int)E->lcd.sleep_out,
-      (int)E->lcd.disp_on, (int)shown, pretendValue);
+      (int)E->lcd.disp_on, (int)shown, pretendValue,
+      batteryIconModeName(), batteryIconWanted() ? "on the screen" : "hidden");
 }

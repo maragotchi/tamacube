@@ -25,9 +25,12 @@ bool displayAllocFrameCopy();  // the "previous frame" copy in PSRAM (allocated 
 // In "Timer" screen mode a screen the game lights by itself (no key press, no sound) is kept dark, see below.
 bool panelOn();
 // Settings > Stretch to fit (NVS "stretch", off unless turned on): the game's picture fills the whole panel, 3.75 panel pixels to one
-// of the toy's (every fourth panel pixel and row is doubled), and nothing is drawn round it: no border, no battery meter.
+// of the toy's (every fourth panel pixel and row is doubled), and nothing is drawn round it: no border. The battery icon, when the
+// Battery icon setting shows it, lies over the picture (battery_meter.h).
 bool displayStretch();
 void displaySetStretch(bool on);
+constexpr int STRETCH_OVER_ROWS = 45;  // what lies over the stretched picture (the battery icon) is on these panel rows
+void displayRedrawTop();  // the next renderLcd sends the bands there again: what lies over them changed
 // The finger on the game's picture, in the places the picture has without the stretch (layout.h): what every reader of the game's
 // touches works with. False: no finger.
 bool displayGameTouch(int *x, int *y);

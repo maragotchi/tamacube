@@ -5,6 +5,7 @@
 
 Run it after tools/build.py (and tools/build.py --board lcd154, whose builds are in build/tama_lcd154 and build/meets_lcd154).
 A build made for the other device is refused, and so are two devices with different version numbers: the page knows one number. Raise the number in firmware/tama/src/app/version.h first: the page only sees that number.
+Write what is new in tools/release_note.txt, a sentence or two: the page shows it under the new version's number.
 The Smart app is included when it has been built (tools/smart/README.md), but never committed: it contains code generated from a
 Smart dump, and .gitignore keeps webapp/firmware/smart.bin out (the same rule as prebuilt/smart.bin).
 """
@@ -39,7 +40,7 @@ DEVICES = {"amoled216": (IMAGES, ""), "lcd154": (LCD154_IMAGES, "lcd154")}
 LCD154_MARK = b" for LCD-1.54"  # in the version line of the 1.54's apps (firmware/tama/src/app/console.cpp)
 
 
-def release(device, version):
+def release(device, version, note):
     images, folder = DEVICES[device]
     dest = os.path.join(DEST, folder) if folder else DEST
     loaded = {}
@@ -60,7 +61,7 @@ def release(device, version):
         with open(os.path.join(dest, name + ".bin"), "wb") as f:
             f.write(data)
         files[name + ".bin"] = {"bytes": len(data), "md5": hashlib.md5(data).hexdigest()}
-    manifest = {"version": version, "built": time.strftime("%Y-%m-%d %H:%M"), "device": device,
+    manifest = {"version": version, "built": time.strftime("%Y-%m-%d %H:%M"), "device": device, "note": note,
                 "offsets": {name: "0x%x" % offset for name, (_, offset) in images.items()}, "files": files}
     with open(os.path.join(dest, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
@@ -72,8 +73,10 @@ def main():
     if any(device not in DEVICES for device in wanted):
         sys.exit("devices: " + ", ".join(DEVICES))
     version = open(os.path.join(ROOT, "firmware", "tama", "src", "app", "version.h")).read().split('"')[1]
+    with open(os.path.join(ROOT, "tools", "release_note.txt"), encoding="utf-8") as f:
+        note = f.read().strip()
     for device in wanted:
-        release(device, version)
+        release(device, version, note)
     for device, (_, folder) in DEVICES.items():
         path = os.path.join(DEST, folder, "manifest.json")
         if not os.path.exists(path):

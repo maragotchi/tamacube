@@ -33,6 +33,10 @@
   }
 }
 
+#update-note {
+  white-space: pre-line;   /* the line breaks of tools/release_note.txt */
+}
+
 /* a style that sets display must not show what the page has hidden */
 [hidden] {
   display: none !important;

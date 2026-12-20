@@ -169,6 +169,13 @@ void displaySetStretch(bool on) {
   batteryMeterInvalidate();
 }
 
+static bool redrawTopAsked = false, redrawTop = false;  // asked for; and: in the picture being drawn now
+static_assert(STRETCH_OVER_ROWS % STRETCH_ROWS == 0, "whole bands");
+constexpr int OVER_PICTURE_ROWS = STRETCH_OVER_ROWS / STRETCH_ROWS * BAND_DST;  // the rows of the picture that fill them
+void displayRedrawTop() {
+  redrawTopAsked = true;
+}
+
 bool displayGameTouch(int *x, int *y) {
   if (!touchRead(x, y))
     return false;
@@ -207,6 +214,8 @@ static void pushGameBand(int top) {
       out[4] = in[3];
     }
   }
+  if (panelOn())
+    batteryMeterOverStretched(stretchBand, y0, rows);
   gfx->draw16bitRGBBitmap(0, y0, stretchBand, LCD_WIDTH, rows);
 }
 
@@ -388,7 +397,7 @@ static void renderTamago(bool force) {
   };
   for (int g = 0; g < BANDS; g++) {
     const int top = g * BAND_DST;
-    bool dirty = force || captureNow;
+    bool dirty = force || captureNow || (redrawTop && top < OVER_PICTURE_ROWS);
     for (int r = 0; r < BAND_DST && !dirty; r++) {
       const int key = rowKey(top + r);
       if (key >= 1000 ? iconsChanged : key >= 0 && memcmp(&picture[key * W], &previous[key * W], W))
@@ -506,7 +515,7 @@ static void renderE0c6(bool force) {
   };
   for (int g = 0; g < BANDS; g++) {
     const int top = g * BAND_DST;
-    bool dirty = force || captureNow;
+    bool dirty = force || captureNow || (redrawTop && top < OVER_PICTURE_ROWS);
     for (int r = 0; r < BAND_DST && !dirty; r++) {
       const int key = rowKey(top + r);
       if (key >= 1000 ? iconsChanged : key >= 0 && memcmp(&picture[key * E0C6_W], &previous[key * E0C6_W], E0C6_W))
@@ -712,6 +721,8 @@ void renderLcd(bool force) {
       monoPaintedDark = false;
       force = true;
     }
+    redrawTop = redrawTopAsked;
+    redrawTopAsked = false;
     hidePainting(comingOn);
     if (game.isTamago)
       renderTamago(force);
@@ -731,6 +742,9 @@ void renderLcd(bool force) {
     force = true;
     prevFlags = flags;
   }
+  redrawTop = redrawTopAsked && lit;
+  if (redrawTop)
+    redrawTopAsked = false;
   if (captureNow)  // a capture takes every band: drawing only the changed ones never reached the last on a still picture (30 November)
     force = true;
   if (!lit && !force && !captureNow)  // dark and already painted black: nothing the game does can change the panel
@@ -739,7 +753,7 @@ void renderLcd(bool force) {
   constexpr int BANDS = PANEL_H / BAND_SRC;
   for (int g = 0; g < BANDS; g++) {
     const int y0 = g * BAND_SRC;
-    if (!force && !memcmp(&lcd->gram[y0][0], &prevFrame[y0][0], BAND_SRC * GRAM_W * 2))
+    if (!force && !(redrawTop && g * BAND_DST < OVER_PICTURE_ROWS) && !memcmp(&lcd->gram[y0][0], &prevFrame[y0][0], BAND_SRC * GRAM_W * 2))
       continue;
     memcpy(&prevFrame[y0][0], &lcd->gram[y0][0], BAND_SRC * GRAM_W * 2);
 

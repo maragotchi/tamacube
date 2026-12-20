@@ -1,5 +1,5 @@
 // Where firmware comes from: the copy shipped with this page (web/firmware/) or a GitHub repository's web/firmware/ folder.
-// Both have a manifest.json: {version, built, device, offsets, files: {name: {bytes, md5}}}. The folder itself is the 2.16's release; another
+// Both have a manifest.json: {version, built, device, note (what is new, one or two sentences), offsets, files: {name: {bytes, md5}}}. The folder itself is the 2.16's release; another
 // device's is in a folder of its own inside it (devices.js), which `source.folder` names.
 import { md5 } from "./checksums.js";
 

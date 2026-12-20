@@ -397,7 +397,8 @@ export async function latestRelease(device) {
 // install (no board read yet, a new version, or the check failed) and a plain one once the board is known to be up to date. With a new
 // version for a board that runs an older one it says "Update Tamacube".
 async function showUpdateStatus(board) {
-  const line = $("update-line");
+  const line = $("update-line"), note = $("update-note");
+  note.hidden = true;
   const needsInstall = (yes, update = false) => {
     $("install-button").classList.toggle("main", yes);
     $("install-button").textContent = update ? "Update Tamacube" : "Install Tamacube";
@@ -411,6 +412,8 @@ async function showUpdateStatus(board) {
     const { manifest } = await latestRelease(deviceOf(board));
     const behind = compareFirmware(board, manifest) < 0;
     line.textContent = behind ? `New version ${manifest.version} available.` : "Currently up to date.";
+    note.textContent = behind && manifest.note ? manifest.note : "";   // what is new in it (tools/release_note.txt)
+    note.hidden = !note.textContent;
     needsInstall(behind, behind);
   } catch (error) {
     line.textContent = "Could not check for updates.";

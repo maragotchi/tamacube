@@ -1,7 +1,8 @@
 {
-  "version": "0.9.8",
-  "built": "2026-12-19 23:18",
+  "version": "0.9.9",
+  "built": "2026-12-20 20:10",
   "device": "lcd154",
+  "note": "Battery icon options added. Always on, Auto-hide and Off now supported. This update will set all devices to Auto-hide by default, the option is in the menu.\nAuto-hide displays battery when low (<20%) and on wake (2s).\nOff displays battery only at critical level (\u22645%).",
   "offsets": {
     "bootloader": "0x0",
     "partitions": "0x8000",
@@ -18,12 +19,12 @@
       "md5": "aab636e3bcb3b37c05f1eaff65236773"
     },
     "tama.bin": {
-      "bytes": 2047232,
-      "md5": "9ca04ced2a80b163cd588fbc2c2c5c01"
+      "bytes": 2048720,
+      "md5": "6f8abfaeca244402251ba462b6dfe1a7"
     },
     "meets.bin": {
-      "bytes": 2366448,
-      "md5": "7375b246b07d48d5df41f617cf5606d9"
+      "bytes": 2367952,
+      "md5": "fda4c15b6a58aebb69af98c8fea988eb"
     }
   }
 }

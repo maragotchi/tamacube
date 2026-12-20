@@ -35,6 +35,11 @@ Per game (settings are keyed by the ROM's path): 15 bezel themes drawn procedura
 screen mode — "Timer" lets the handheld's own screen sleep (then the whole panel goes dark and the battery meter hides) and wakes it for an attention call by
 pressing C for you; "Always on" keeps it lit.
 
+*Settings -> Battery icon* is one setting for every game: *Always on*, *Auto hide* (shown for two seconds each time the screen comes on, while charging, and below 20%) or *Off* (nothing until
+5%, then a blinking red icon until a charger is plugged in). With *Stretch to fit* on, the icon
+lies over the game's picture. Until one is chosen, it is *Auto hide*. The menu's first page
+shows the battery whenever the game's screen does not.
+
 ## Switching games
 
 *Menu -> Game selection* lists every ROM on the card. Choosing one saves the running game (snapshot + changed pages), restarts, restores the other game's
