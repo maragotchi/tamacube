@@ -2,7 +2,7 @@
   "version": "0.9.9",
   "built": "2026-12-20 20:10",
   "device": "amoled216",
-  "note": "Battery icon options added. Always on, Auto-hide and Off now supported. This update will set all devices to Auto-hide by default, the option is in the menu.\nAuto-hide displays battery when low (<20%) and on wake (2s).\nOff displays battery only at critical level (\u22645%).",
+  "note": "Battery icon options added. Always on, Auto-hide and Off now supported.",
   "offsets": {
     "bootloader": "0x0",
     "partitions": "0x8000",

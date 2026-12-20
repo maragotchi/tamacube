@@ -396,8 +396,11 @@ export async function latestRelease(device) {
 // Compares the version the board runs with the latest release. The Install button is the coloured one while there may be something to
 // install (no board read yet, a new version, or the check failed) and a plain one once the board is known to be up to date. With a new
 // version for a board that runs an older one it says "Update Tamacube".
+// What is new in the newest release (tools/release_note.txt) shows under the line all the time, from the moment the page opens, except
+// for a connected device that already has that version.
+let updateCheck = 0;   // the newest call: an older one that answers late changes nothing
 async function showUpdateStatus(board) {
-  const line = $("update-line"), note = $("update-note");
+  const line = $("update-line"), note = $("update-note"), check = ++updateCheck;
   note.hidden = true;
   const needsInstall = (yes, update = false) => {
     $("install-button").classList.toggle("main", yes);
@@ -406,16 +409,25 @@ async function showUpdateStatus(board) {
   if (!board || !board.version) {
     line.textContent = "Connect your device to check for updates.";
     needsInstall(true);
+    try {
+      const { manifest } = await latestRelease(null);
+      if (check !== updateCheck) return;
+      line.textContent = `New version ${manifest.version} is now available.`;
+      note.textContent = manifest.note || "";
+      note.hidden = !note.textContent;
+    } catch (error) { /* offline: the line asks for the device as before */ }
     return;
   }
   try {
     const { manifest } = await latestRelease(deviceOf(board));
+    if (check !== updateCheck) return;
     const behind = compareFirmware(board, manifest) < 0;
-    line.textContent = behind ? `New version ${manifest.version} available.` : "Currently up to date.";
-    note.textContent = behind && manifest.note ? manifest.note : "";   // what is new in it (tools/release_note.txt)
+    line.textContent = behind ? `New version ${manifest.version} is now available.` : "Currently up to date.";
+    note.textContent = behind && manifest.note ? manifest.note : "";
     note.hidden = !note.textContent;
     needsInstall(behind, behind);
   } catch (error) {
+    if (check !== updateCheck) return;
     line.textContent = "Could not check for updates.";
     needsInstall(true);
   }
@@ -781,3 +793,4 @@ const drop = $("files");
 drop.addEventListener("dragover", (event) => { event.preventDefault(); });
 drop.addEventListener("drop", (event) => { event.preventDefault(); uploadFiles(event.dataTransfer.files); });
 render();
+showUpdateStatus(null);   // the newest release and what is new in it, before any device is connected

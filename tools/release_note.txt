@@ -1,3 +1,1 @@
-Battery icon options added. Always on, Auto-hide and Off now supported. This update will set all devices to Auto-hide by default, the option is in the menu.
-Auto-hide displays battery when low (<20%) and on wake (2s).
-Off displays battery only at critical level (≤5%).
+Battery icon options added. Always on, Auto-hide and Off now supported.
