@@ -1,4 +1,5 @@
 #include "tamago.h"
+#include "mono_lcd.h"
 #include "tamago_icons.h"
 #include "v3_icons.h"
 
@@ -67,6 +68,9 @@ static uint16_t rgb(int r, int g, int b) {
   return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 uint16_t tamagoColour(int shade) {
+  return tamagoColour(shade, MonoLcd::current.theme);
+}
+uint16_t tamagoColour(int shade, uint8_t theme) {
   static const uint16_t PALETTE[4] = {rgb(206, 218, 176), rgb(148, 164, 128), rgb(84, 100, 82), rgb(26, 32, 28)};
   if (romIsUra) {  // the real Uratama: blue dots on a grey-white panel (uratama/ura_face.h)
     static const uint16_t URA[4] = {URA_FACE_PANEL, 0, 0, URA_FACE_INK};
@@ -74,6 +78,8 @@ uint16_t tamagoColour(int shade) {
       return uiBlend(URA_FACE_PANEL, URA_FACE_INK, (shade & 3) == 1 ? 5 : 11);
     return URA[shade & 3];
   }
+  if (theme)
+    return MonoLcd::colour(theme, shade);
   return PALETTE[shade & 3];
 }
 const uint16_t *tamagoFace() {

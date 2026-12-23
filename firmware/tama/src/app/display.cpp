@@ -1,4 +1,5 @@
 #include "display.h"
+#include "mono_lcd.h"
 
 #include <board_panel.h>
 
@@ -381,6 +382,12 @@ static void renderTamago(bool force) {
     iconColour[s] = palette[s];
   const uint16_t gridColour = uiBlend(palette[0], palette[1], 3);
   const uint16_t *face = tamagoFace();  // the Uratama: its own face behind the dots (stars, bands), dots with a 1 px gap like its LCD
+  const bool softLcd = !face && MonoLcd::current.mode == MonoLcd::Soft;  // (LCD style: the Uratama keeps its own face)
+  if (softLcd) {
+    static MonoLcd::Decay decay;
+    decay.update(picture, previous, sizeof picture, millis(), force);
+    MonoLcd::tiles.prepare(MonoLcd::current, SC, palette, uiBlend);
+  }
 
   // what a panel row shows: a picture row, a row of icon art (1000 + art row: top icons, 2000 + art row: bottom icons) or nothing
   // (the same key twice = copy the row above)
@@ -408,6 +415,12 @@ static void renderTamago(bool force) {
     for (int r = 0; r < BAND_DST; r++) {
       const int key = rowKey(top + r);
       uint16_t *row = displayBand + (size_t)r * LCD_PX;
+      if (softLcd && key >= 0 && key < 1000) {
+        for (int x = 0; x < PICTURE_LEFT; x++)
+          row[x] = row[LCD_PX - 1 - x] = palette[0];
+        MonoLcd::tiles.row(row + PICTURE_LEFT, &picture[key * W], W, (top + r - PICTURE_TOP) % SC, true);
+        continue;
+      }
       if (r > 0 && !face && key == rowKey(top + r - 1)) {
         memcpy(row, row - LCD_PX, LCD_PX * 2);
         continue;
@@ -460,8 +473,8 @@ static void renderTamago(bool force) {
         }
       }
     }
-    if (face)
-      ;  // (the Uratama's face shows between its dots)
+    if (face || MonoLcd::current.mode != MonoLcd::Original)
+      ;  // (the Uratama's face shows between its dots; Soft LCD and Clean draw their own)
     else if (PICTURE_LEFT == 0)
       applyPixelGrid(top, SC, 2, PICTURE_TOP, PICTURE_H, gridColour);
     else
@@ -500,6 +513,12 @@ static void renderE0c6(bool force) {
   for (int s = 1; s < 4; s++)
     iconColour[s] = palette[s];
   const uint16_t gridColour = uiBlend(palette[0], palette[1], 3);
+  const bool softLcd = MonoLcd::current.mode == MonoLcd::Soft;
+  if (softLcd) {
+    static MonoLcd::Decay decay;
+    decay.update(picture, previous, sizeof picture, millis(), force);
+    MonoLcd::tiles.prepare(MonoLcd::current, E0C6_SCALE, palette, uiBlend);
+  }
 
   // what a panel row shows: a picture row, a row of icon art (1000 + art row: top icons, 2000 + art row: bottom icons) or nothing
   constexpr int iconArt = E0C6_ICON_ART, iconScale = E0C6_ICON_SCALE;  // (the art is 48 x 48, drawn one to one)
@@ -526,6 +545,10 @@ static void renderE0c6(bool force) {
     for (int r = 0; r < BAND_DST; r++) {
       const int key = rowKey(top + r);
       uint16_t *row = displayBand + (size_t)r * LCD_PX;
+      if (softLcd && key >= 0 && key < 1000) {
+        MonoLcd::tiles.row(row, &picture[key * E0C6_W], E0C6_W, (top + r - E0C6_PICTURE_TOP) % E0C6_SCALE, true);
+        continue;
+      }
       if (r > 0 && key == rowKey(top + r - 1)) {
         memcpy(row, row - LCD_PX, LCD_PX * 2);
         continue;
@@ -557,7 +580,8 @@ static void renderE0c6(bool force) {
         }
       }
     }
-    applyPixelGrid(top, E0C6_SCALE, 3, E0C6_PICTURE_TOP, E0C6_PICTURE_H, gridColour);
+    if (MonoLcd::current.mode == MonoLcd::Original)
+      applyPixelGrid(top, E0C6_SCALE, 3, E0C6_PICTURE_TOP, E0C6_PICTURE_H, gridColour);
     if (overlay && overlayActive && *overlayActive)
       overlay(displayBand, LCD_Y0 + top);
     if (captureNow) {

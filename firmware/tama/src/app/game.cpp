@@ -1,4 +1,5 @@
 #include "game.h"
+#include "mono_lcd.h"
 
 #include "../core/pc_waitfix.h"
 #include "bezel.h"
@@ -129,6 +130,8 @@ void gameSetBorderShared(bool shared) {
 }
 
 void gameApplyConfig() {
+  if (game.isTamago || game.isE0c6)
+    MonoLcd::current = MonoLcd::Style::unpack(gameLoadSetting("lcd", 0));
   const GameConfig &c = GAME_CONFIGS[game.configRow];
   E->hle = c.hle;
   if (game.configRow == CONFIG_ID_4U && !hle_select_layout(ROM_PROFILES[game.profile].device))
