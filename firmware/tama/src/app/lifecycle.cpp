@@ -14,6 +14,7 @@
 #include "game.h"
 #include "meets.h"
 #include "preview.h"
+#include "power.h"
 #include "romcard.h"
 #include "snapshot.h"
 #include "e0c6.h"
@@ -242,6 +243,9 @@ static void showSwitching(const SwitchRequest &request) {
 void lifecycleSwitch(const SwitchRequest &request) {
   const bool app = isOtherApp(request.kind);  // the Smart or the Pix: another program on the chip
   const bool reload = request.kind == SWITCH_RELOAD;
+  // The restart keeps the panel as it is, for the loading screen (BoardPanel), and the next game takes it to be awake: switched over the
+  // cable behind a dark screen, the panel stayed asleep and the next game played on with nothing to see (COM7, 22 December).
+  powerWakePanel();
   Serial.printf("[swap] saving %s, switching to %s%s\n", gameName(), app ? "Tamagotchi " : "",
                 app ? otherAppName(request.kind) : request.path);
   if (!app)

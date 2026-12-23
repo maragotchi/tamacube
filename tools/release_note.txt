@@ -1,1 +1,1 @@
-Battery icon options added. Always on, Auto-hide and Off now supported.
+Longer battery life and a more accurate battery percentage. New LCD styles for black-and-white games, a tidier menu, quicker hold C to go back, and a fix for the Friends PC login code.

@@ -38,10 +38,13 @@ struct BatteryStatus {
   bool present;    // a cell is fitted
   bool charging;   // charge state "charging"
   bool vbus;       // USB power is good
-  int8_t percent;  // fuel gauge, -1 when no cell is fitted
+  int8_t percent;  // what is left, worked out from the voltage (battery_level.h); -1 when no cell is fitted
   uint16_t millivolts;
+  int8_t gaugePercent;  // the power chip's own number, for the logs only; -1 on boards without one
 };
 BatteryStatus pmuReadBattery();
+// Is the screen lit: it pulls the battery's voltage down a little, which the percentage allows for. Taken as lit until told.
+void pmuBatteryScreenLit(bool lit);
 // Why the power chip last switched on and off (its status registers 0x20 and 0x21).
 void pmuReadPowerReasons(uint8_t *on, uint8_t *off);
 

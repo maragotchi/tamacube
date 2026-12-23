@@ -5,6 +5,7 @@
 #include <driver/gpio.h>
 #include <soc/gpio_struct.h>
 
+#include "battery_level.h"
 #include "es8311/es8311.h"
 
 #ifndef TAMA_BOARD_DEVKIT
@@ -13,7 +14,8 @@
 // ---- AXP2101 registers used here ----------------------------------------------------------------------------------
 namespace {
 constexpr uint8_t REG_STATUS1 = 0x00;        // bit 3 battery present, bit 5 VBUS good
-constexpr uint8_t REG_STATUS2 = 0x01;        // bits 7:5 charge state (1 = charging)
+constexpr uint8_t REG_STATUS2 = 0x01;        // bits 7:5 charge state (1 = charging), bits 2:0 the charger's stage
+constexpr uint8_t CHARGE_DONE = 4;           // that stage: the cell is full
 constexpr uint8_t REG_POWER_ON_REASON = 0x20, REG_POWER_OFF_REASON = 0x21;  // why the chip last switched on / off
 constexpr uint8_t REG_COMMON_CONFIG = 0x10;  // bit 0 = soft power off
 constexpr uint8_t REG_ADC_ENABLE = 0x30;     // bit 0 = battery voltage ADC
@@ -42,14 +44,73 @@ void pmuWrite(uint8_t reg, uint8_t value) {
   Wire.endTransmission();
 }
 
+// The percentage shown last, kept through a restart of the program (a game switch); a power-off clears it, and it starts from the voltage.
+constexpr uint32_t LEVEL_KEPT = 0xBA77E201;
+RTC_NOINIT_ATTR static uint32_t levelKept, levelTenths, levelCheck;
+static volatile bool batteryScreenLit = true;
+
+void pmuBatteryScreenLit(bool lit) {
+  batteryScreenLit = lit;
+}
+
+// What this board measured on its cell (battery_level.h): one byte each in its settings, in steps of 2 mV.
+constexpr const char *SAG_KEY = "batt_sag", *LIFT_KEY = "batt_lift";
+constexpr int MEASURED_STEP_MV = 2, MEASURED_NEWS = 3;  // written again only when it moved by more than this many steps
+
+static int batteryPercent(const BatteryStatus &b, bool chargeDone) {
+  static BatteryLevel level;
+  static int sagKept = -1, liftKept;
+  static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;  // the game's loop and the USB drive's task both read the battery
+  const auto steps = [](float mv) { return (int)(mv / MEASURED_STEP_MV + 0.5f); };
+  if (sagKept < 0) {
+    int sag = steps(level.measuredSag()), lift = steps(level.measuredLift());
+    Preferences nvs;
+    if (nvs.begin("tama", true)) {
+      sag = nvs.getUChar(SAG_KEY, sag);
+      lift = nvs.getUChar(LIFT_KEY, lift);
+    }
+    nvs.end();
+    level.setMeasured(sag * MEASURED_STEP_MV, lift * MEASURED_STEP_MV);
+    if (levelKept == LEVEL_KEPT && levelTenths <= 1000 && levelCheck == ~levelTenths)
+      level.resume(levelTenths / 10.0f);
+    liftKept = lift;
+    sagKept = sag;
+  }
+  portENTER_CRITICAL(&lock);
+  const int percent = level.update(millis(), {b.millivolts, batteryScreenLit, b.vbus, b.charging, chargeDone});
+  if (percent >= 0) {
+    levelTenths = (uint32_t)(level.exact() * 10 + 0.5f);
+    levelCheck = ~levelTenths;
+    levelKept = LEVEL_KEPT;
+  }
+  const int sag = steps(level.measuredSag()), lift = steps(level.measuredLift());
+  const bool news = abs(sag - sagKept) > MEASURED_NEWS || abs(lift - liftKept) > MEASURED_NEWS;
+  if (news) {
+    sagKept = sag;
+    liftKept = lift;
+  }
+  portEXIT_CRITICAL(&lock);
+  if (news) {  // rarely: a new cell or another charger
+    Preferences nvs;
+    if (nvs.begin("tama", false)) {
+      nvs.putUChar(SAG_KEY, (uint8_t)sag);
+      nvs.putUChar(LIFT_KEY, (uint8_t)lift);
+    }
+    nvs.end();
+    Serial.printf("[batt] this cell: the screen pulls it down %d mV, the charger lifts it %d mV\n", sag * MEASURED_STEP_MV, lift * MEASURED_STEP_MV);
+  }
+  return percent;
+}
+
 BatteryStatus pmuReadBattery() {
   const uint8_t s1 = pmuRead(REG_STATUS1), s2 = pmuRead(REG_STATUS2), percent = pmuRead(REG_GAUGE_PERCENT);
   BatteryStatus b;
   b.present = (s1 & 0x08) != 0;
   b.vbus = (s1 & 0x20) != 0;
   b.charging = (s2 >> 5) == 1;
-  b.percent = !b.present ? -1 : (percent > 100 ? 100 : (int8_t)percent);
+  b.gaugePercent = !b.present ? -1 : (percent > 100 ? 100 : (int8_t)percent);
   b.millivolts = (uint16_t)(((pmuRead(REG_VBAT_HIGH) & 0x1F) << 8) | pmuRead(REG_VBAT_LOW));
+  b.percent = b.present ? (int8_t)batteryPercent(b, b.vbus && (s2 & 0x07) == CHARGE_DONE) : -1;
   return b;
 }
 
@@ -226,8 +287,11 @@ BatteryStatus pmuReadBattery() {
   b.vbus = usbPowered();
   b.charging = digitalRead(PIN_CHG_STAT) == LOW;
   b.percent = b.present ? (int8_t)percentFromMillivolts(b.millivolts) : -1;
+  b.gaugePercent = -1;
   return b;
 }
+
+void pmuBatteryScreenLit(bool) {}
 
 void pmuReadPowerReasons(uint8_t *on, uint8_t *off) {
   *on = 0;
@@ -424,8 +488,11 @@ BatteryStatus pmuReadBattery() {
   b.vbus = true;
   b.percent = -1;
   b.millivolts = 0;
+  b.gaugePercent = -1;
   return b;
 }
+
+void pmuBatteryScreenLit(bool) {}
 
 void pmuSoftOff() {}  // nothing to cut: the caller goes on to deep sleep (A or C wakes it)
 

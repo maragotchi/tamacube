@@ -1,8 +1,8 @@
 {
-  "version": "0.9.9",
-  "built": "2026-12-20 20:10",
+  "version": "0.9.10",
+  "built": "2026-12-23 21:04",
   "device": "amoled216",
-  "note": "Battery icon options added. Always on, Auto-hide and Off now supported.",
+  "note": "Longer battery life and a more accurate battery percentage. New LCD styles for black-and-white games, a tidier menu, quicker hold C to go back, and a fix for the Friends PC login code.",
   "offsets": {
     "bootloader": "0x0",
     "partitions": "0x8000",
@@ -21,12 +21,12 @@
       "md5": "aab636e3bcb3b37c05f1eaff65236773"
     },
     "tama.bin": {
-      "bytes": 2110448,
-      "md5": "4c8bb7c6307dd163d1f19cb604851e8d"
+      "bytes": 2117824,
+      "md5": "19f5f5dba888044ea002dfdddd583172"
     },
     "meets.bin": {
-      "bytes": 2429728,
-      "md5": "6bbc99de149f62b559389b9201a3b894"
+      "bytes": 2437168,
+      "md5": "bf5a1ab6957a072ede3b215e09db4464"
     },
     "pix.bin": {
       "bytes": 949600,

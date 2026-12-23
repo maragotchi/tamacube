@@ -7,3 +7,5 @@
 // Takes over the panel until the last page is passed or the tour is skipped. `canvas`: an existing menu canvas, or null to allocate one.
 // `askColour` false: without the Menu colour page (the first-run setup has just asked).
 void tutorialRun(uint16_t *canvas = nullptr, bool askColour = true);
+// The Shake page alone (Settings > Device > Shake calibration): shake three times, B leaves, held C leaves early.
+void tutorialShakeRun(uint16_t *canvas);

@@ -34,13 +34,12 @@ constexpr uint16_t COLOUR_GOOD = 0x07E0;
 constexpr uint16_t COLOUR_LOW = 0xFD20;
 constexpr uint16_t COLOUR_EMPTY = 0xF800;
 constexpr uint16_t COLOUR_BOLT = 0xFFE0;
-constexpr uint16_t ZERO_PERCENT_MAX_MV = 3500;  // a gauge reading of 0% above this voltage is a misread
 
 constexpr int MARK_W = 28;  // the card mark (paintCardMark): left of the meter, as high as it
 constexpr int MARK_X = METER_X - MARK_W - 4;
 static_assert(MARK_X % 2 == 0 && MARK_W % 2 == 0, "the CO5300 ignores odd drawing windows");
 
-static BatteryStatus battery = {false, false, false, -2, 0};
+static BatteryStatus battery = {false, false, false, -2, 0, -1};
 static bool redrawWanted = true;
 static bool shown = false;  // is the icon on the panel right now
 static bool markShown = false;  // is the card mark
@@ -90,17 +89,8 @@ static bool pretending(uint32_t nowMs) {
 }
 
 static BatteryStatus readBattery() {
+  pmuBatteryScreenLit(panelOn());
   BatteryStatus b = pmuReadBattery();
-  // A failed I2C read comes back as 0 (pmuRead), and the icon showed 0% now and then on a charged battery (20 November). A cell
-  // really at 0% sits between about 3.0 and 3.5 V: a 0 the voltage does not back up (outside that, a failed voltage read too) keeps the last
-  // good reading.
-  static int8_t lastGood = -1;
-  if (b.present && b.percent == 0 && (b.millivolts < 2500 || b.millivolts > ZERO_PERCENT_MAX_MV) && lastGood > 0) {
-    Serial.printf("[batt] gauge read 0%% at %u mV: taken as a misread, still %d%%\n", (unsigned)b.millivolts, lastGood);
-    b.percent = lastGood;
-  } else if (b.present && b.percent >= 0) {
-    lastGood = b.percent;
-  }
   if (pretending(millis())) {
     b.present = true;
     b.charging = pretendValue > 100;
@@ -447,9 +437,9 @@ void batteryMeterPretend(int value) {
 void batteryMeterPrintStatus() {
   const BatteryStatus b = pmuReadBattery();
   Serial.printf(
-      "[batt] present=%d pct=%d mv=%u charging=%d vbus=%d regs: s1=%02x s2=%02x lcd(sleep_out=%d disp_on=%d) shown=%d "
+      "[batt] present=%d pct=%d (the chip says %d) mv=%u charging=%d vbus=%d regs: s1=%02x s2=%02x lcd(sleep_out=%d disp_on=%d) shown=%d "
       "pretend=%d icon=%s (%s)\n",
-      b.present, b.percent, b.millivolts, b.charging, b.vbus, pmuRead(0x00), pmuRead(0x01), (int)E->lcd.sleep_out,
+      b.present, b.percent, b.gaugePercent, b.millivolts, b.charging, b.vbus, pmuRead(0x00), pmuRead(0x01), (int)E->lcd.sleep_out,
       (int)E->lcd.disp_on, (int)shown, pretendValue,
       batteryIconModeName(), batteryIconWanted() ? "on the screen" : "hidden");
 }

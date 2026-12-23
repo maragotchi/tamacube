@@ -18,7 +18,11 @@ bool menuHoldStep(uint32_t heldMs, uint32_t holdMs, uint32_t nowMs) {
   const uint32_t dt = holdLastMs ? nowMs - holdLastMs : 0;
   holdLastMs = nowMs ? nowMs : 1;
   holdDrain -= dt / (float)MENU_HOLD_DRAIN_MS;
-  const float reached = heldMs >= MENU_HOLD_SHOW_MS ? heldMs / (float)holdMs : 0;
+  // From empty the moment it shows, to full at the hold's end: it used to count from the key going down, so at 0.6 s the box came up a
+  // quarter full and jumped (the owner, 20 December: "fix the back animation").
+  const float reached = heldMs >= MENU_HOLD_SHOW_MS && holdMs > MENU_HOLD_SHOW_MS
+                            ? 0.02f + 0.98f * (heldMs - MENU_HOLD_SHOW_MS) / (float)(holdMs - MENU_HOLD_SHOW_MS)
+                            : 0;
   float level = reached > holdDrain ? reached : holdDrain;
   level = level < 0 ? 0 : level > 1 ? 1 : level;
   holdDrain = level;
@@ -92,8 +96,13 @@ uint8_t menuKeysPollWith(MenuKeys *k, uint8_t keys) {
     k->upArmed = false;
     events |= MENU_BACK;
   }
-  if (events & MENU_BACK) {  // done: the box goes (the screen usually goes with it)
+  if (events & MENU_BACK) {  // done: the box seen full for a moment, then it goes (the screen usually goes with it)
     const bool shown = menuBackHoldFill > 0;
+    if (shown) {
+      menuBackHoldFill = 1;
+      menuHoldRedraw();
+      delay(MENU_HOLD_FULL_MS);
+    }
     menuHoldReset();
     if (shown)
       menuHoldRedraw();

@@ -52,14 +52,17 @@ struct Decay {
       if (!reset && dt <= 240) {
         const unsigned old = previous[i], level = old & 63;
         if (level > target) {
-          // Darkening is immediate. Retain one third of the difference on
-          // release, then lose a third of the remainder per 33 ms frame.
+          // Darkening is immediate. Retain a fifth of the difference on
+          // release, then lose half of the remainder per 33 ms frame: a faint
+          // trace for about 0.1 s. (A third, then a third per frame, left the
+          // last screen readable behind the next for a quarter of a second:
+          // the owner, 21 December, "small ghosting effects".)
           unsigned tail = level - target;
           if ((old >> 6) != shade) {
-            tail /= 3;
+            tail /= 5;
           } else {
             for (unsigned t = 0; t < ticks && tail; ++t)
-              tail = tail * 2 / 3;
+              tail /= 2;
           }
           density += tail;
         }

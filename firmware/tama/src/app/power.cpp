@@ -28,6 +28,7 @@ constexpr uint32_t LOW_LOAD_BEFORE_SLEEP_MS = 2000;
 constexpr uint32_t NO_SLEEP_AFTER_BOOT_MS = 10000;
 constexpr uint32_t NO_SLEEP_AFTER_SERIAL_MS = 3000;
 constexpr uint32_t BATTERY_CHECK_MS = 2000;
+constexpr uint32_t LEVEL_READ_MS = 60000;  // the voltage, for the percentage
 constexpr uint32_t LIGHT_SLEEP_US = 50000;
 constexpr uint32_t FORCED_SLEEP_MS = 40000;
 constexpr uint64_t WINDOW_US = 1000000;
@@ -210,6 +211,12 @@ void powerWakePanel() {
 // key, or the screen waking up, brings it back. The brightness is written again each time the screen comes on: the panel loses it
 // while it sleeps.
 static void updateDimming(bool onBattery, uint32_t ms) {
+  static uint32_t levelReadAt = 0;
+  pmuBatteryScreenLit(panelOn());
+  if (!levelReadAt || ms - levelReadAt > LEVEL_READ_MS) {  // the percentage goes on falling (or charging) while nothing shows it
+    levelReadAt = ms ? ms : 1;
+    pmuReadBattery();
+  }
   static bool dimmed = false, wasLit = false;
   static uint32_t litSince = 0;
   if (displayPaintHidden())  // the screen is being painted out of sight: its brightness is not this function's for the moment
@@ -464,7 +471,7 @@ void powerTestLogTick() {
   if (ms - lineStart >= LINE_MS && count) {
     char line[192];
     snprintf(line, sizeof line, "%lu,%lu,%u,%u,%d,%u,%lu,%u,%lu,%.0f,%s\n", (unsigned long)(ms / 1000), (unsigned long)(sum / count), lo, hi,
-             b.percent, (unsigned)getCpuFrequencyMhz(), (unsigned long)(100 * lit / count), (unsigned)gameSettings.brightness,
+             b.gaugePercent, (unsigned)getCpuFrequencyMhz(), (unsigned long)(100 * lit / count), (unsigned)gameSettings.brightness,
              (unsigned long)keys, 100.0 * (double)(lightSleepTotalUs - sleepAtLineStart) / ((ms - lineStart) * 1000.0), gameName(), powerTestPhase);
     powerTestPending += line;
     sum = count = lit = keys = 0;

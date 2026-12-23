@@ -31,6 +31,7 @@ static void setAsleep(bool now) {
     setCpuFrequencyMhz(AWAKE_CPU_MHZ);
   soundSetAsleep(now);
   screenSetAsleep(now);
+  pmuBatteryScreenLit(!now);
   if (now)
     setCpuFrequencyMhz(SLEEP_CPU_MHZ);
   Serial.printf("[power] game %s\n", now ? "asleep" : "awake");

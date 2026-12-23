@@ -911,14 +911,14 @@ enum SettingsRow {
   ROW_GAME,
   ROW_DOWNLOADS,  // P's (VDP pierces are among them), iD L, iD and 4U, from the card only
   ROW_FIGURE,     // Tama-Go only: the figure stage
+  ROW_LCD_STYLE,  // the monochrome games only, for this game (mono_lcd.h): with the game's own rows, not under Settings (the owner, 20 December)
   ROW_USB,        // "Load files via USB": the card as a drive on a PC (above Settings: the owner, 27 November)
   ROW_SETTINGS,   // opens the settings page
   ROW_POWER_OFF,
   ROW_CLOSE,      // "Back": on with the game, as holding C does (the owner, 24 November: a row for it in every app's menu, the last one)
-  // the settings page
+  // the settings rows (which page each is on: PAGE_ROWS)
   ROW_SCREEN,  // the toy's own screen sleep; the Tama-Go and first-generation games get the board's one-minute timer
   ROW_BRIGHTNESS,
-  ROW_LCD_STYLE,
   ROW_VOLUME,  // for every game (one setting for the board, as in the Smart and Pix apps)
   ROW_LANGUAGE,  // the Japanese classic games with English words only (e0c6_text.h): English or the game's own Japanese (the owner, 1 December)
   ROW_CPU_SPEED,  // the Angel only: the toy's processor at its own speed, or fast menus (the owner, 2 December)
@@ -934,10 +934,31 @@ enum SettingsRow {
   ROW_TOUCH_CAL,  // the touch calibration, under it (the owner, 30 November); only while the touch screen is in use (TOUCH_FEATURE)
   ROW_TUTORIAL,   // the short tour of the first start again (tutorial.h)
   ROW_BACK,
+  // rows that open a page (the owner, 20 December: the game's own things on a page of their own, Settings in short pages)
+  ROW_THIS_GAME,
+  ROW_GROUP_SCREEN,
+  ROW_GROUP_BORDER,
+  ROW_GROUP_DEVICE,
+  ROW_SHAKE_CAL,  // the tutorial's Shake page on its own (tutorialShakeRun); the Tutorial row is gone from the menu (the owner, 20 December)
   ROW_COUNT
 };
-constexpr int FIRST_SETTINGS_ROW = ROW_SCREEN;
-static bool onSettingsPage = false;
+// The pages, and the rows on each in order: the menu (hold C), "Game specific settings", Settings, and Settings' three short pages.
+enum MenuPage { PAGE_MAIN, PAGE_GAME, PAGE_SETTINGS, PAGE_SCREEN, PAGE_BORDER, PAGE_DEVICE, PAGE_COUNT };
+constexpr int PAGE_ROWS_MAX = 9;
+static const int8_t PAGE_ROWS[PAGE_COUNT][PAGE_ROWS_MAX] = {
+    {ROW_GAME, ROW_THIS_GAME, ROW_SETTINGS, ROW_USB, ROW_POWER_OFF, ROW_CLOSE, -1},
+    {ROW_DOWNLOADS, ROW_FIGURE, ROW_LCD_STYLE, ROW_LANGUAGE, ROW_CPU_SPEED, ROW_TOUCH_OFF, ROW_BACK, -1},
+    {ROW_GROUP_SCREEN, ROW_GROUP_BORDER, ROW_GROUP_DEVICE, ROW_BACK, -1},
+    {ROW_BRIGHTNESS, ROW_SCREEN, ROW_VOLUME, ROW_STRETCH, ROW_BATTERY_ICON, ROW_DIRECTION, ROW_BACK, -1},
+    {ROW_BEZEL, ROW_BEZEL_LEVEL, ROW_BEZEL_SHARED, ROW_BACK, -1},
+    {ROW_MENU_COLOUR, ROW_SHAKE_SHOT, ROW_SHAKE_CAL, ROW_TOUCH_CAL, ROW_BACK, -1},
+};
+static const char *const PAGE_TITLES[PAGE_COUNT] = {nullptr, "Game settings", "Settings", "Screen & sound", "Border", "Device"};
+// Each page's way in: the page it is opened from (Back goes there), and the row that opens it (selected on the way back).
+static const MenuPage PAGE_PARENT[PAGE_COUNT] = {PAGE_MAIN, PAGE_MAIN, PAGE_MAIN, PAGE_SETTINGS, PAGE_SETTINGS, PAGE_SETTINGS};
+static const int PAGE_OPENED_BY[PAGE_COUNT] = {-1, ROW_THIS_GAME, ROW_SETTINGS, ROW_GROUP_SCREEN, ROW_GROUP_BORDER, ROW_GROUP_DEVICE};
+static MenuPage menuPage = PAGE_MAIN;
+#define onSettingsPage (menuPage != PAGE_MAIN)
 static int scrollTop = 0;  // the first row shown when the page has more rows than fit
 static bool powerOffArmed = false;  // "Power off" was pressed once: B again does it
 static bool downloadsAvailable = false;  // looked up once each time the menu opens: it asks the card
@@ -945,39 +966,68 @@ static bool downloadsAvailable = false;  // looked up once each time the menu op
 // The rows of the page shown.
 static int visibleRows[ROW_COUNT];
 static int visibleCount = 0;
+static bool rowShown(int r);
+// "Game specific settings" stands for the game's own rows: left out for a game with none, and a game with only one gets that row itself on the
+// menu, not a page holding one row (the owner, 20 December).
+static int gamePageRows(int *only) {
+  int n = 0;
+  for (int i = 0; i < PAGE_ROWS_MAX && PAGE_ROWS[PAGE_GAME][i] >= 0; i++)
+    if (PAGE_ROWS[PAGE_GAME][i] != ROW_BACK && rowShown(PAGE_ROWS[PAGE_GAME][i])) {
+      *only = PAGE_ROWS[PAGE_GAME][i];
+      n++;
+    }
+  return n;
+}
 static void buildVisibleRows() {
   visibleCount = 0;
-  const int first = onSettingsPage ? FIRST_SETTINGS_ROW : 0, end = onSettingsPage ? ROW_COUNT : FIRST_SETTINGS_ROW;
-  for (int r = first; r < end; r++) {
-    if (r == ROW_LCD_STYLE && (game.profile < 0 || !(game.isTamago || game.isE0c6)))
-      continue;
-    if (r == ROW_FIGURE && !(game.isTamago && tamagoHasFigures()))
-      continue;
-    if (r == ROW_DOWNLOADS && !downloadsAvailable)
-      continue;
-    if (r == ROW_TOUCH_OFF && !gameIs4U())
-      continue;
-    if (r == ROW_LANGUAGE && !(game.isE0c6 && e0c6HasEnglish()))
-      continue;
-    if (r == ROW_CPU_SPEED && !(game.isE0c6 && e0c6HasFastMenus()))
-      continue;
-    if (r == ROW_TOUCH_CAL && !TOUCH_FEATURE)
-      continue;
-    if (r == ROW_SHAKE_SHOT && !shakeAvailable())
-      continue;
-    visibleRows[visibleCount++] = r;
+  for (int i = 0; i < PAGE_ROWS_MAX && PAGE_ROWS[menuPage][i] >= 0; i++) {
+    const int r = PAGE_ROWS[menuPage][i];
+    if (r == ROW_THIS_GAME) {
+      int only = -1;
+      const int n = gamePageRows(&only);
+      if (n == 1)
+        visibleRows[visibleCount++] = only;
+      if (n < 2)
+        continue;
+    }
+    if (rowShown(r))
+      visibleRows[visibleCount++] = r;
   }
+}
+static bool rowShown(int r) {
+  {
+    if (r == ROW_LCD_STYLE && (game.profile < 0 || !(game.isTamago || game.isE0c6) || (game.isTamago && tamagoIsUratama())))  // (the Uratama keeps its own look)
+      return false;
+    if (r == ROW_FIGURE && !(game.isTamago && tamagoHasFigures()))
+      return false;
+    if (r == ROW_DOWNLOADS && !downloadsAvailable)
+      return false;
+    if (r == ROW_TOUCH_OFF && !gameIs4U())
+      return false;
+    if (r == ROW_LANGUAGE && !(game.isE0c6 && e0c6HasEnglish()))
+      return false;
+    if (r == ROW_CPU_SPEED && !(game.isE0c6 && e0c6HasFastMenus()))
+      return false;
+    if (r == ROW_TOUCH_CAL && !TOUCH_FEATURE)
+      return false;
+    if ((r == ROW_SHAKE_SHOT || r == ROW_SHAKE_CAL) && !shakeAvailable())
+      return false;
+  }
+  return true;
 }
 
 // Shows the settings page, or the menu again with "Settings" selected.
-static void openPage(bool settings, int *selected) {
-  onSettingsPage = settings;
+// Opens a page; going back, the row that opened the page left is selected.
+static void openPage(MenuPage page, int *selected) {
+  const MenuPage from = menuPage;
+  const bool goingBack = page == PAGE_PARENT[from] && from != PAGE_MAIN;
+  menuPage = page;
   buildVisibleRows();
   scrollTop = 0;
   powerOffArmed = false;
   *selected = 0;
-  for (int i = 0; i < visibleCount && !settings; i++) {
-    if (visibleRows[i] == ROW_SETTINGS)
+  for (int i = 0; i < visibleCount && goingBack; i++) {
+    if (visibleRows[i] == PAGE_OPENED_BY[from])
       *selected = i;
   }
 }
@@ -989,10 +1039,10 @@ static bool downloadsHavePierces() {
 
 // The menu's own page has room for all its rows; the settings page shows MENU_LIST_ROWS and scrolls, the selection in the middle.
 static int settingsRowH() {
-  return onSettingsPage ? MENU_LIST_ROW_H : MENU_PAGE_ROW_H;
+  return visibleCount > 6 ? MENU_LIST_ROW_H : MENU_PAGE_ROW_H;  // the big rows on a page of six or fewer
 }
 static int shownRows() {
-  return min(visibleCount, onSettingsPage ? MENU_LIST_ROWS : 6);
+  return min(visibleCount, visibleCount > 6 ? MENU_LIST_ROWS : 6);
 }
 static void keepSelectionShown(int selected) {
   scrollTop = menuLookScroll(selected, shownRows(), visibleCount);
@@ -1031,24 +1081,25 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
   // The sheet covers the frame and its meter: the meter is here, on the game's menu page, and the game's name is cut to the room beside it.
   constexpr int BESIDE_METER = 230;
   char title[64];
-  menuLookFit(UI_FONT_HEAD, onSettingsPage ? "Settings" : gameTitle(), onSettingsPage ? MENU_RIGHT - MENU_LEFT : BESIDE_METER, title, sizeof title);
+  menuLookFit(UI_FONT_HEAD, onSettingsPage ? PAGE_TITLES[menuPage] : gameTitle(), onSettingsPage ? MENU_RIGHT - MENU_LEFT : BESIDE_METER, title, sizeof title);
   menuLookTitle(title);
   if (!onSettingsPage)
     batteryMeterDrawInMenu();
 #else
-  menuLookTitle(onSettingsPage ? "Settings" : gameTitle());  // the menu is the game's: its name is the title, and is said once
+  menuLookTitle(onSettingsPage ? PAGE_TITLES[menuPage] : gameTitle());  // the menu is the game's: its name is the title, and is said once
   // No frame round a stretched picture, or one that may be hidden (the Battery icon setting): the meter is here, on the game's menu page only, so
   // the level can always be looked up.
   if (!onSettingsPage && (displayStretch() || batteryIconMode() != BATTERY_ICON_ALWAYS))
     batteryMeterDrawInMenu();
 #endif
-  if (onSettingsPage)
+  if (menuPage == PAGE_SETTINGS)
     menuLookTitleNote("V" TAMA_EMU32_VERSION);  // version.h: it follows every published build
 
   static const char *const LABELS[ROW_COUNT] = {
-      "Game selection", "DLC", "Load figure", "Load files via USB", "Settings", "Power off", "Back",
-      "Screen", "Brightness", "LCD style", "Volume", "Language", "Processor speed", "Disable touch screen", "Stretch to fit", "Battery icon", "Border", "Border brightness", "Border for", "Menu colour",
-      "Shake screenshot", "Screen direction", "Touch calibration", "Tutorial", "Back"};
+      "Game selection", "DLC", "Load figure", "LCD style", "Load files via USB", "Settings", "Power off", "Back",
+      "Screen", "Brightness", "Volume", "Language", "Processor speed", "Disable touch screen", "Stretch to fit", "Battery icon", "Border", "Border brightness", "Border for", "Menu colour",
+      "Shake screenshot", "Screen direction", "Touch calibration", "Tutorial", "Back",
+      "Game specific settings", "Screen & sound", "Border", "Device", "Shake calibration"};
   keepSelectionShown(selected);
   const int rowH = settingsRowH();
   menuLookScrollBar(SETTINGS_ROW_TOP, shownRows() * rowH, shownRows(), visibleCount, scrollTop);
@@ -1265,7 +1316,8 @@ static void drawLcdStyle(uint16_t *canvas, MonoLcd::Style draft, int selected, b
   drawPanel(canvas, false);
   menuLookTitle("LCD style");
   menuLookTitleNote(failed ? "Save failed" : "This game");
-  const int w = game.isTamago ? TAMAGO_W : E0C6_W, h = game.isTamago ? TAMAGO_H : E0C6_H;
+  const TamagoGeometry geo = tamagoGeometry();  // (the Connection v3 is 32 x 30)
+  const int w = game.isTamago ? geo.w : E0C6_W, h = game.isTamago ? geo.h : E0C6_H;
   const int scale = game.isTamago ? 5 : 9;
   const int left = (UI_W - w * scale) / 2, top = 108 + (156 - h * scale) / 2;
   if (top < uiClipBottom() && top + h * scale > uiClipTop()) {
@@ -1447,7 +1499,7 @@ bool menuRun(SwitchRequest *request) {
   powerOffArmed = false;
   menuNote = nullptr;
   downloadsAvailable = dlcAvailable();  // before the rows are chosen: the Downloads row needs it
-  onSettingsPage = false;
+  menuPage = PAGE_MAIN;
   buildVisibleRows();
   scrollTop = 0;
   Serial.printf("[settings] menu open, PSRAM free %u, largest block %u\n",
@@ -1499,8 +1551,13 @@ bool menuRun(SwitchRequest *request) {
         redrawAll = true;
       } else if (row == ROW_CLOSE) {
         back = true;  // the menu's own Back: closes it
-      } else if (row == ROW_SETTINGS || row == ROW_BACK) {
-        openPage(row == ROW_SETTINGS, &selected);
+      } else if (row == ROW_BACK) {
+        openPage(PAGE_PARENT[menuPage], &selected);
+        newTitle = true;
+      } else if (row == ROW_SETTINGS || row == ROW_THIS_GAME || row == ROW_GROUP_SCREEN || row == ROW_GROUP_BORDER || row == ROW_GROUP_DEVICE) {
+        for (int pg = 0; pg < PAGE_COUNT; pg++)
+          if (PAGE_OPENED_BY[pg] == row)
+            openPage((MenuPage)pg, &selected);
         newTitle = true;
       } else if (row == ROW_GAME) {
         picked = runGameList(canvas, request, true);  // backing out of the list returns here
@@ -1534,6 +1591,10 @@ bool menuRun(SwitchRequest *request) {
           menuNote = NO_MEMORY_NOTE;  // (it could not open: until 5 December the key press simply did nothing)
         menuKeysBegin(&keys);
         redrawAll = true;
+      } else if (row == ROW_SHAKE_CAL) {
+        tutorialShakeRun(canvas);
+        menuKeysBegin(&keys);
+        redrawAll = true;
       } else if (row == ROW_DIRECTION || row == ROW_TOUCH_CAL || row == ROW_TUTORIAL) {
         if (row == ROW_DIRECTION)
           setupDirectionRun(canvas);  // takes over the panel
@@ -1550,8 +1611,8 @@ bool menuRun(SwitchRequest *request) {
       }
       redraw = true;
     }
-    if (back && onSettingsPage) {  // back from the settings page goes to the menu, not out of it
-      openPage(false, &selected);
+    if (back && onSettingsPage) {  // back from a page goes to the page it was opened from, not out of the menu
+      openPage(PAGE_PARENT[menuPage], &selected);
       back = false;
       redraw = newTitle = true;
     }

@@ -64,14 +64,15 @@ There are three buttons on the device, and they're coded to be as similar to the
 - Meets / On can connect to Mixing Meets and MyMeets. Only the official applications for Mixing Meets have been tested. Marriage (up to 25 generations), item transfer and gotchi transfer have been tested.
 - 4U/4U+ supports NFC touch spots by replacing the NFC requirement with a touch requirement instead. This can be turned on/off as needed in settings.
 - The iD, iD L, P's, 4U and 4U+ can have their DLC added to the device (via the web app) and installed directly without any Wi-Fi or Bluetooth required. Meets / On are excluded from this to respect MyMeets + Mixing Meets development.
-- On classic monochrome games, Tama-Go and Friends, **hold C → Settings → LCD style** to preview the paused game.
+- On classic monochrome games, Tama-Go and Friends, **hold C → LCD style** (under *Game specific settings* for a game with
+  more settings of its own) to preview the paused game.
   Press **B** on *Mode* to cycle through *Original* (the existing grid), *Soft LCD* (thin gaps and a short afterimage)
   and *Clean* (no grid). Press **B** on *Palette* to change colours. Select *Save* for this game or hold **C** to cancel.
   Choose *Original* and *Default* to restore the original look.
 - Tama-Go figures can be added to the device and utilized in play.
 - Saves from tamaemu (`.bin.sav` files) can be added like any ROM. They show in the game list with an *Emu* tag.
 - Borders can be made from any picture in the web app (*Border manager*) and picked on the device under *Settings*, *Border*.
-- The Tamagotchi Angel has a "speed up" (*Settings*, *Processor speed*) that just speeds up menuing. This is not implemented in all classic models, but this makes the Angel less of a pain in the ass to play.
+- The Tamagotchi Angel has a "speed up" (*Game specific settings*, *Processor speed*) that just speeds up menuing. This is not implemented in all classic models, but this makes the Angel less of a pain in the ass to play.
 
 ## Troubleshooting
 
@@ -79,7 +80,7 @@ There are three buttons on the device, and they're coded to be as similar to the
 - **"Can't read the microSD card":** the card is in the device but isn't one it can read. Take it out and put it back in. If it still isn't read, format it as FAT32 (or MS-DOS (FAT) on a Mac). *Load files via USB* on the device shows the card on your computer, so no card reader is needed. Formatting erases the card.
 - **A card icon with a red exclamation mark next to the battery icon:** a save hasn't reached the microSD card. If the card has been removed, reinsert it to save the game.
 - **"Can't save" when powering off or switching games:** the microSD card isn't answering. This happens when either the microSD card is removed OR something happened to corrupt the microSD card. If the microSD card has been removed, put the card back in. If the microSD card HASN'T been removed, try reseating it.
-- **The picture is upside down:** menu, *Screen direction*.
+- **The picture is upside down:** menu, *Settings*, *Screen & sound*, *Screen direction*.
 - **USB removed before installation done:** Refresh your page and plug the device back in to start the installation process again.
 - **The device won't connect to the installer:** close any serial monitor and unplug it. Turn it off (menu, *Power off*). Hold **A** (**C** on the 1.54) and plug it back in, then try again.
 - **The device isn't showing as an option to connect to the installer:** Ensure there are no other applications using the serial monitor. If you're unsure, restart your computer. If it still does not show, try another USB-C cable and ensure you're using Chrome or Edge. Firefox works, but requires the latest version.

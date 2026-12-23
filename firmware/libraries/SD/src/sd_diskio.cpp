@@ -461,6 +461,12 @@ struct AcquireSPI {
     card->spi->beginTransaction(SPISettings(frequency, MSBFIRST, SPI_MODE0));
   }
   ~AcquireSPI() {
+    // Tamacube (22 December 2026): the library ends an access by raising the select line and nothing else, but a card needs at least
+    // eight more clocks to finish and drop to its standby. Without them a 32 GB card went on drawing about 8 mA for as long as the
+    // board slept. The card stays started: the next access needs nothing extra.
+    static const uint8_t IDLE[10] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    digitalWrite(card->ssPin, HIGH);
+    card->spi->writeBytes(IDLE, sizeof IDLE);
     card->spi->endTransaction();
   }
 

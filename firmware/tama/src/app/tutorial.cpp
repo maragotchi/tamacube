@@ -39,7 +39,7 @@ const Page PAGES[] = {
     {"ROMs and DLC", {"They are on the microSD card.", "Add more with the web app", "or Load files via USB."}, 0, {}, false, false},
     {"Shake to screenshot", {SHAKE_PAGE_FIRST_LINE, "Screenshots are taken by", "shaking the device.", "These are saved on the microSD card."}, 0, {}, false, false, true},
     {"Saving and power", {"Progress saves by itself.", "Power off is in the menu.", "B wakes it up."}, KEY_B, {nullptr, "wake", nullptr}, false, false},
-    {"All set!", {"Have fun!", "Settings \xE2\x86\x92 Tutorial shows this again."}, 0, {}, false, false},
+    {"All set!", {"Have fun!", "Shake calibration is under", "Settings \xE2\x86\x92 Device."}, 0, {}, false, false},  // (no Tutorial row any more)
 };
 constexpr int ALL_PAGES = sizeof PAGES / sizeof PAGES[0];
 // The pages of this run, in order: all of them, or all but the Menu colour (tutorialRun), and the Shake page only with the sensor.
@@ -159,15 +159,25 @@ static void showFill(uint16_t *canvas, int page, float fill) {
   uiClipRows(0, UI_H);
 }
 
+static bool shakeOnly = false;  // tutorialShakeRun: the Shake page alone
+
+void tutorialShakeRun(uint16_t *canvas) {
+  shakeOnly = true;
+  tutorialRun(canvas, false);
+  shakeOnly = false;
+}
+
 void tutorialRun(uint16_t *given, bool askColour) {
   uint16_t *canvas = given ? given : uiCanvasAlloc();
   if (!canvas)
     return;
   PAGE_COUNT = 0;
   for (int i = 0; i < ALL_PAGES; i++) {
-    if ((askColour || !PAGES[i].colour) && (!PAGES[i].shake || shakeAvailable()))
+    if (shakeOnly ? PAGES[i].shake : (askColour || !PAGES[i].colour) && (!PAGES[i].shake || shakeAvailable()))
       shownPages[PAGE_COUNT++] = (uint8_t)i;
   }
+  if (!PAGE_COUNT)
+    return;
   Serial.printf("[tutorial] start, %d pages\n", PAGE_COUNT);
   int page = 0;
   showPage(canvas, page);

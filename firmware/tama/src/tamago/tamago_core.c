@@ -233,6 +233,12 @@ static uint8_t reg_read(TamaGo *t, int r) {
     case 0xB7: return spi_have(t) ? 0x04 : 0x00;
     case 0x32: timers_sync(t, t->cycles); return (uint8_t)t->t0;
     case 0x33: timers_sync(t, t->cycles); return (uint8_t)(t->t0 >> 8);
+    /* A nibble helper: the game writes a byte to $3080 and reads it back as its two halves ($3082 the high one, $3083 the low one) or
+     * with them swapped ($308A). The Friends builds its PC login code with it and reads the logout code back through it; read as 0, the
+     * first line of the login code was always zeros (the owner, 21 December). The Tama-Go uses it too. */
+    case 0x82: return (uint8_t)(t->reg[0x80] >> 4);
+    case 0x83: return (uint8_t)(t->reg[0x80] & 0x0F);
+    case 0x8A: return (uint8_t)(t->reg[0x80] << 4 | t->reg[0x80] >> 4);
     default:
         if (t->trace_regs && !(t->reg_seen[r >> 5] & (1u << (r & 31)))) {
             t->reg_seen[r >> 5] |= 1u << (r & 31);
