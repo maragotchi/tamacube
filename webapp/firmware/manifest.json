@@ -1,8 +1,8 @@
 {
-  "version": "0.9.10",
-  "built": "2026-12-23 21:04",
+  "version": "0.9.11",
+  "built": "2026-12-23 21:40",
   "device": "amoled216",
-  "note": "Longer battery life and a more accurate battery percentage. New LCD styles for black-and-white games, a tidier menu, quicker hold C to go back, and a fix for the Friends PC login code.",
+  "note": "A more accurate battery percentage. New LCD styles for black-and-white games, a tidier menu, quicker hold C to go back, and a fix for the Friends PC login code.",
   "offsets": {
     "bootloader": "0x0",
     "partitions": "0x8000",
@@ -21,12 +21,12 @@
       "md5": "aab636e3bcb3b37c05f1eaff65236773"
     },
     "tama.bin": {
-      "bytes": 2117824,
-      "md5": "19f5f5dba888044ea002dfdddd583172"
+      "bytes": 2117792,
+      "md5": "27f556faca8080b8b2fa8dfe92557c3a"
     },
     "meets.bin": {
-      "bytes": 2437168,
-      "md5": "bf5a1ab6957a072ede3b215e09db4464"
+      "bytes": 2437136,
+      "md5": "0dc07b1701558dbf1e67e96ceba6819e"
     },
     "pix.bin": {
       "bytes": 949600,
