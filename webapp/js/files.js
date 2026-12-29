@@ -62,6 +62,7 @@ export const page = {
 // For borders.js: what is on the card, read it again, and a job that keeps the other buttons off meanwhile.
 export const cardEntries = () => state.entries;
 export const refreshCard = () => refresh();
+export const forgetEntry = (path) => { state.entries = state.entries.filter((entry) => entry.path !== path); };   // deleted: no need to read the card again
 export const runJob = (text, job, where = "games") => work(text, job, where);
 export const connectBoard = (where = "dialog") => connect(false, where);
 export const disconnectBoard = () => disconnect();   // the browser's port chooser: call it straight from a click
@@ -76,7 +77,7 @@ export function showConnection(text) {
 // "games" (step 2), "borders" (step 3's list), "dialog" (the border window), "multi" (the multiplayer tab). Each has a plain bar ("Working...
 // 42 %") and a message line; nothing shows anywhere else. The bar only moves forward: steps that know how far they are set it, and between
 // them it creeps on towards 90 %, so it never stands still while the device works.
-const MESSAGE_IDS = { games: "file-message", borders: "border-list-status", dialog: "border-status", gallery: "gallery-status", multi: "multi-message", dlc: "dlc-message" };
+const MESSAGE_IDS = { games: "file-message", borders: "border-list-status", dialog: "border-status", gallery: "gallery-status", multi: "multi-message", dlc: "dlc-message", shots: "shots-message" };
 let place = "games";
 let barCeiling = 90;
 // The connection's own steps use this much of the bar: all of it, or the first part when the multiplayer tab copies the game afterwards.
@@ -449,7 +450,7 @@ function connectionLost(text) {
 
 // showGames: the games list opens with the connection (Connect board in step 2); from the border window it stays folded.
 // What the bar says while a connection is made, by the section it was made from (the owner, 26 November).
-const CONNECT_LABELS = { games: "Reading your games", borders: "Reading your borders", gallery: "Reading your borders", dialog: "Connecting to your device", multi: "Connecting to your device", dlc: "Checking your game" };
+const CONNECT_LABELS = { games: "Reading your games", borders: "Reading your borders", gallery: "Reading your borders", dialog: "Connecting to your device", multi: "Connecting to your device", dlc: "Checking your game", shots: "Looking for screenshots" };
 
 async function connect(showGames = true, where = "games") {
   const connecting = CONNECT_LABELS[where] || "Connecting to your device";
@@ -544,6 +545,7 @@ export async function openOn(port, { plain = false, seconds = 30 } = {}) {
 // list (the owner, 26 November). Its boot line is noticed among the lines nobody asked for; once the game has loaded it is read again.
 let restartTimer = null;
 function noticeBoardLine(line) {
+  tell("line", line);   // (a screenshot just taken shows at once)
   if (!/\[tama\] Tama-emu32 \S+ boot/.test(line) || !state.board) return;
   clearTimeout(restartTimer);
   restartTimer = setTimeout(readAgainAfterRestart, 6000);   // (a game takes a few seconds to load before the device answers)
@@ -758,6 +760,7 @@ function drawGames(body) {
 
 function render() {
   const connected = !!state.board;
+  tell("state");   // (the tabs' own buttons)
   each(".connect-button", (b) => { b.hidden = connected; b.disabled = locked(); });
   each(".disconnect-button", (b) => { b.hidden = !connected; b.disabled = state.busy; });
   $("install-button").disabled = locked();
@@ -783,7 +786,7 @@ function render() {
 
 // ---- wiring -------------------------------------------------------------------------------------------------------------------------
 
-each(".connect-button", (b) => b.addEventListener("click", () => connect(true, b.closest("#panel-multiplayer") ? "multi" : b.closest("#panel-dlc") ? "dlc" : "games")));
+each(".connect-button", (b) => b.addEventListener("click", () => connect(true, b.closest("#panel-multiplayer") ? "multi" : b.closest("#panel-dlc") ? "dlc" : b.closest("#panel-screenshots") ? "shots" : "games")));
 $("show-games").addEventListener("click", () => { state.showGames = true; render(); });
 each(".disconnect-button", (b) => b.addEventListener("click", disconnect));
 $("refresh-button").addEventListener("click", () => work("Reading your games", refresh));

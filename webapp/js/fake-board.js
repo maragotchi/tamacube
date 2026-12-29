@@ -22,6 +22,24 @@ function fakeBorder(n) {
   return out;
 }
 
+// A screenshot (screenshots.js): the game's name and the number on two colours, 384 x 384.
+function fakeShot(game, n) {
+  const canvas = document.createElement("canvas"), g = canvas.getContext("2d");
+  canvas.width = canvas.height = 384;
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 8; x++) {
+      g.fillStyle = `hsl(${(n * 70 + game.length * 40) % 360} 60% ${(x + y) % 2 ? 62 : 55}%)`;
+      g.fillRect(x * 48, y * 48, 48, 48);
+    }
+  }
+  g.fillStyle = "#fff";
+  g.font = "bold 40px system-ui, sans-serif";
+  g.textAlign = "center";
+  g.fillText(game, 192, 170);
+  g.fillText(String(n), 192, 250);
+  return Uint8Array.from(atob(canvas.toDataURL("image/png").split(",")[1]), (c) => c.charCodeAt(0));
+}
+
 export class FakeBoard {
   constructor() {
     this.version = "0.9.0";
@@ -54,12 +72,21 @@ export class FakeBoard {
       this.data.set(path, fakeBorder(i));
       add(path, this.data.get(path).length);
     }
+    const shotCount = Number(new URLSearchParams(location.search).get("shots") ?? 5);   // ?fake&shots=40: that many of the first game, fewer of the others
+    for (const [game, count] of [["plus_color", shotCount], ["ONMagic", Math.ceil(shotCount / 2)], ["tamago", Math.min(1, shotCount)]]) {
+      for (let n = 1; n <= count; n++) {
+        const path = `/screenshots/${game}_${String(n).padStart(4, "0")}.png`;
+        this.data.set(path, fakeShot(game, n));
+        add(path, this.data.get(path).length);
+      }
+    }
+    if (shotCount) { this.data.set("/screenshots/friends_0001.png", new Uint8Array(9)); add("/screenshots/friends_0001.png", 9); }   // not a picture
     this.kinds = new Map();   // what each game file is (the real board reads it from the file's content, not its name)
     for (const path of this.files.keys()) {
       const name = path.split("/").pop().replace(/\.bin(\.sav)?$/i, "");
       if (/\.bin(\.sav)?$/i.test(path)) this.kinds.set(path, TITLES[name] || (path.startsWith("/roms/Meets/") ? ["ON Magic", "meets"] : null));
     }
-    this.folders = new Set(["/backups", "/borders", "/backups/idl", "/dlc", "/dlc/Games", "/overlays", "/roms", "/roms/iD L", "/roms/iD", "/roms/4U", "/roms/Plus Color", "/roms/P's", "/roms/Meets", "/roms/ON", "/roms/SOME", "/roms/Classic", "/roms/Tama-Go", "/roms/Friends"]);
+    this.folders = new Set(["/backups", "/borders", "/screenshots", "/backups/idl", "/dlc", "/dlc/Games", "/overlays", "/roms", "/roms/iD L", "/roms/iD", "/roms/4U", "/roms/Plus Color", "/roms/P's", "/roms/Meets", "/roms/ON", "/roms/SOME", "/roms/Classic", "/roms/Tama-Go", "/roms/Friends"]);
   }
 
   async listAll() {

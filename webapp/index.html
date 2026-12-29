@@ -17,6 +17,7 @@
     <div role="tablist" aria-label="Pages" class="tabs">
       <button type="button" role="tab" id="tab-home" aria-controls="panel-home" aria-selected="true">Home</button>
       <button type="button" role="tab" id="tab-dlc" aria-controls="panel-dlc" aria-selected="false" tabindex="-1">Load DLC</button>
+      <button type="button" role="tab" id="tab-screenshots" aria-controls="panel-screenshots" aria-selected="false" tabindex="-1">Screenshots</button>
       <button type="button" role="tab" id="tab-multiplayer" aria-controls="panel-multiplayer" aria-selected="false" tabindex="-1">Simulate multiplayer (beta)</button>
     </div>
   </header>
@@ -127,6 +128,31 @@
       </section>
     </div>
 
+    <div id="panel-screenshots" role="tabpanel" aria-labelledby="tab-screenshots" hidden>
+      <section class="step">
+        <h2>Screenshots</h2>
+        <p>Shake your device while you play to take one.</p>
+        <p id="shots-hint">Press Connect device to see the ones on your device.</p>
+        <p class="connect-row">
+          <button type="button" class="connect-button">Connect device</button>
+          <button type="button" id="shots-refresh" hidden>Refresh</button>
+          <button type="button" class="disconnect-button" hidden>Disconnect</button>
+          <span class="connection-status" role="status">Not connected.</span>
+        </p>
+        <div class="work" id="work-shots" role="status" hidden><span class="work-text"></span><progress max="100" value="0"></progress></div>
+        <p id="shots-message" role="status"></p>
+        <div id="shots" hidden>
+          <div id="shots-bar" class="buttons">
+            <label><input type="checkbox" id="shots-all"> Select all</label>
+            <span id="shots-count" class="quiet"></span>
+            <button type="button" id="shots-save" class="main">Save all</button>
+            <button type="button" id="shots-delete" hidden>Delete</button>
+          </div>
+          <div id="shots-games"></div>
+        </div>
+      </section>
+    </div>
+
     <div id="panel-multiplayer" role="tabpanel" aria-labelledby="tab-multiplayer" hidden>
       <section id="connectivity" class="step">
         <h2>Simulate multiplayer (beta)</h2>
@@ -202,6 +228,19 @@
     <p>Tamagotchi is a trademark of Bandai. Non-commercial project. <a href="https://github.com/maragotchi/tamacube">GitHub</a></p>
   </footer>
 
+  <dialog id="viewer" aria-labelledby="viewer-title" closedby="any">
+    <h3><span id="viewer-title"></span> <span id="viewer-place" class="quiet"></span></h3>
+    <div id="viewer-picture"></div>
+    <p class="buttons">
+      <button type="button" id="viewer-previous">Previous</button>
+      <button type="button" id="viewer-next">Next</button>
+      <button type="button" id="viewer-save" class="main">Save</button>
+      <button type="button" id="viewer-delete">Delete</button>
+      <button type="button" id="viewer-close">Close</button>
+    </p>
+    <p id="viewer-message" role="status"></p>
+  </dialog>
+
   <dialog id="borders-dialog" aria-labelledby="borders-title">
     <h3 id="borders-title">Manage borders</h3>
     <p id="borders-hint">The borders on your device.</p>
@@ -265,5 +304,6 @@
   <script type="module" src="js/borders.js"></script>
   <script type="module" src="js/multiplayer.js"></script>
   <script type="module" src="js/dlc.js"></script>
+  <script type="module" src="js/screenshots.js"></script>
 </body>
 </html>

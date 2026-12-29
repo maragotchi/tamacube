@@ -100,6 +100,7 @@ export class SerialLink {
 
   // Runs `work` with nothing else reading the port.
   async exclusive(work) {
+    this.logIdleBytes();   // what the device said just before (a screenshot saved): what follows throws unread lines away
     this.busy++;
     this.partialLine = "";
     try { return await work(); } finally { this.busy--; }

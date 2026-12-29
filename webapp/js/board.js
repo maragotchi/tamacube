@@ -313,7 +313,11 @@ export class Board {
     return link.exclusive(async () => {
       link.discardInput();
       await link.write(`E${path}\n`);
-      const reply = await link.waitForLine(/^\[sdrm\] (.*)$/, 10000);
+      // The answer names the file. One that names another is a late answer to an earlier delete, not to this one.
+      const name = path.replace(/[^\x20-\x7e]/g, "").trim(), until = Date.now() + 10000;   // (as readLine gives a line)
+      let reply;
+      do reply = await link.waitForLine(/^\[sdrm\] (.*)$/, until - Date.now());
+      while (reply && / \//.test(reply[1]) && !reply[1].endsWith(" " + name));
       if (!reply) throw new Error("The device did not answer.");
       if (!/^deleted /.test(reply[1])) throw new Error("The device said: " + reply[1]);
     });

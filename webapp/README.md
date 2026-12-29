@@ -1,6 +1,7 @@
 # Tamacube web app
 
-A plain web page for the board, from Chrome or Edge on a computer (Web Serial). Three tabs: **Home**, **Load DLC** and **Simulate multiplayer** (beta).
+A plain web page for the board, from Chrome or Edge on a computer (Web Serial). Four tabs: **Home**, **Load DLC**, **Screenshots** and
+**Simulate multiplayer** (beta). They share one connection to the board.
 
 ## Running it
 
@@ -13,7 +14,7 @@ runs the newest scripts (with the plain server Chrome kept old copies of the pag
 `localhost` / `127.0.0.1`.
 
 To try the page without a board: http://127.0.0.1:8210/?fake (a pretend board in memory, `js/fake-board.js`); `?fake=tamago`, `?fake=idl`,
-`?fake=p1_japan` ... make that game the one "playing"; `?fake&device=lcd154` is a 1.54.
+`?fake=p1_japan` ... make that game the one "playing"; `?fake&device=lcd154` is a 1.54; `?fake&shots=40` has that many screenshots.
 
 ## Home
 
@@ -38,6 +39,18 @@ To try the page without a board: http://127.0.0.1:8210/?fake (a pretend board in
    and Delete; **Browse borders** shows the borders that come with the web app (`webapp/borders/`: one `.bdr` each, named in `list.json` with an
    optional `"by"` and `"link"` for who made it: said once in the window when all have the same maker, else under each picture) and puts the ticked ones, or all, on the card. The ones the card already has
    (by name) say "Already on your device" over their picture and cannot be added again, and the device lists at most 40.
+
+## Screenshots
+
+The pictures in the card's `/screenshots`, by game and the newest first (`js/screenshots.js`): save them (one as it is, several as one ZIP file:
+`js/zip.js`), delete them, see them large.
+
+* All of them are copied once the list is there. The bar counts the bytes that have arrived, of all there are to copy. What someone looks at large
+  comes first, then what is to be saved, then what is in sight; "Save all" may be pressed at once and waits for the rest.
+* About 5 MB a minute: 50 pictures of today's kind (PNG, 10 to 30 KB) take seconds, one BMP from before 30 November (442 KB) takes two or three.
+* A screenshot taken while the page is open appears by itself (the device prints `[shake] screenshot saved ...`).
+* Delete asks first ("Sure?") and deletes only what it asked about: when another picture comes into view, the question is taken back. The device uses
+  the number of a deleted picture again, so the card is read before a delete, and a file that is another one by now stays.
 
 ## Load DLC
 
@@ -99,11 +112,11 @@ said 1.2.0 (Tama-emu32's last number); the page tells them by their build time a
 * `js/files.js`: the connection, the progress bars, the update line and the games / file browser.
 * `js/install.js`: Install. `js/flasher.js` + `vendor/esptool-js.js`: writing the chip.
 * `js/borders.js`: Border manager (make, list, rename, delete, browse).
-* `js/dlc.js`: Load DLC.
+* `js/dlc.js`: Load DLC. `js/screenshots.js` with `zip.js`: Screenshots.
 * `js/multiplayer.js` with `partner.js`, `partner-link.js`, `tamago-link.js`, `link-frames.js`, `poll-split.js`, `ps-characters.js`,
   `idl-characters.js`, `wasm/partner.wasm`, `wasm/tamago.wasm`: Simulate multiplayer.
 * `js/board.js`, `js/serial-link.js`, `js/checksums.js`, `js/updates.js`: the board's serial protocol and the update source.
-* `js/tabs.js`: the three tabs. `js/fake-board.js`: the pretend board for `?fake`.
+* `js/tabs.js`: the four tabs. `js/fake-board.js`: the pretend board for `?fake`.
 * `img/*-characters.png` (not in the repository: cut from the game files, see below) for the character pickers. Make them from your own dumps with
   `node tools/make_art.mjs` (P's, iD L, Plus Color) and `python tools/make_tamago_art.py` (Tama-Go), then copy `web/img/*.png` here. Without
   them the pickers show names only.
