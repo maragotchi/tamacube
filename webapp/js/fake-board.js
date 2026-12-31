@@ -169,6 +169,12 @@ export class FakeBoard {
     if (/\.bin(\.sav)?$/i.test(path) && !["/smart.bin", "/pix_party.bin", "/pix_v3.bin"].includes(path)) this.kinds.set(path, ["Plus Color", "plus-color"]);   // pretend every uploaded ROM is recognised
   }
 
+  async fileStart(path, bytes, progress) {
+    await new Promise((r) => setTimeout(r, 120));
+    if (progress) progress(1, 2);
+    return (this.data.get(path) || new Uint8Array(Math.min(bytes, this.files.get(path) || 0))).slice(0, bytes);
+  }
+
   async download(path, progress) {
     await new Promise((r) => setTimeout(r, 300));   // (a border takes about this long on a real board)
     const data = this.data.get(path) || new Uint8Array(10);

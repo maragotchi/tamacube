@@ -5,6 +5,7 @@ import { PATH_BYTES, PATH_BYTES_EARLIER, FIRST_VERSION_WITH_LONG_NAMES } from ".
 const CHUNK = 4096;
 const UPLOAD_TRIES = 3;
 const CREDITS_IN_FLIGHT = 3;
+const FIRST_VERSION_THAT_STOPS = "0.9.12";   // sending a file, when the page asks for something else
 const FIRST_VERSION_WITH_FILE_COMMANDS = "1.1.0";   // (of the numbers before Tamacube's own, see fromBeforeOwnNumbers)
 
 export function compareVersions(a, b) {
@@ -341,6 +342,30 @@ export class Board {
       const mine = hex32(crc32(out));
       if (crc !== mine) throw new Error(`Checksum mismatch (device ${crc}, received ${mine}). Try again.`);
       if (progress) progress(size, size);
+      return out;
+    });
+  }
+
+  // The first `bytes` of a file, to tell what it is: a whole one takes minutes. Null: a firmware from before 0.9.12, which cannot be stopped
+  // half-way (it takes any byte as the page asking for more).
+  async fileStart(path, bytes, progress) {
+    if (fromBeforeOwnNumbers(this) || compareVersions(this.version, FIRST_VERSION_THAT_STOPS) < 0) return null;
+    const link = this.link;
+    return link.exclusive(async () => {
+      link.discardInput();
+      await link.write(`f${path}\n`);
+      const ready = await link.waitForLine(/^\[sdget\] (ready (\d+)|.*)$/, 20000);
+      if (!ready) throw new Error("The device did not answer.");
+      if (!ready[2]) throw new Error("The device said: " + ready[0].replace("[sdget] ", ""));
+      const size = Number(ready[2]), pieces = Math.ceil(Math.min(bytes, size) / CHUNK), out = new Uint8Array(Math.min(pieces * CHUNK, size));
+      for (let i = 0; i < Math.min(CREDITS_IN_FLIGHT, pieces); i++) await link.write("n");
+      for (let i = 0; i < pieces; i++) {
+        out.set(await link.readExact(Math.min(CHUNK, size - i * CHUNK), 15000), i * CHUNK);
+        if (i + CREDITS_IN_FLIGHT < pieces) await link.write("n");
+        if (progress && i % 8 === 0) progress(i, pieces);
+      }
+      if (out.length < size) await link.write("x");   // enough: the device stops
+      if (!(await link.waitForLine(/^\[sdget\] (done|FAILED)\b.*$/, 8000))) throw new Error("The device did not answer.");
       return out;
     });
   }

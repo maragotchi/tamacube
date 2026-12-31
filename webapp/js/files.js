@@ -252,10 +252,13 @@ async function work(startText, job, where = "games") {
 }
 
 // The games of the other apps on the chip, by the names they load (firmware/smart romcache.cpp, TamaBoard board_games.cpp).
+const onCard = (path) => state.entries.find((e) => e.type === "file" && e.path.toLowerCase() === path);
+const appGame = (path) => APP_GAMES.find(([own]) => own === path)[1];
 const APP_GAMES = [["/smart.bin", "Smart", "smart"], ["/pix_party.bin", "Pix Party", "pix"], ["/pix_v3.bin", "Pix", "pix"]];
 // The order of the list (the owner, 26 November): Classic, Tama-Go, Plus Color, iD L, P's, then Meets / On, Smart, Pix; each family by name.
 const FAMILIES = [/^e0c6$/, /^tamago$/, /^friends$/, /^plus-color/, /^(idl|id)/, /^ps$/, /^4u/, /^meets$/, /^smart$/, /^pix$/];
 function familyOrder(rom) {
+  if (rom.own && !onCard(rom.own)) return -1;   // it waits for "Add to games": first
   if (!rom.game) return FAMILIES.length + 1;   // a file the board does not know as a game: after the games
   const i = FAMILIES.findIndex((re) => re.test(rom.device || ""));
   return i < 0 ? FAMILIES.length : i;
@@ -311,7 +314,7 @@ function tellListing(listing) {
   else tell("listing", listing);
 }
 
-async function refresh() {
+async function refresh(afterPlacing = false) {
   let noCard = false, cardListed = true, cardUnreadable = false;
   try {
     stepBar(undefined, 0.75);
@@ -339,9 +342,9 @@ async function refresh() {
   // lost lines on the way). What a file is, is the board's reading of its content, not its name; a file it does not know says so.
   const known = new Map(listing.files.filter((f) => f.game).map((f) => [f.path.toLowerCase(), f]));
   const sizeOf = (f) => (f.size != null ? f.size : (state.entries.find((e) => e.path === f.path) || {}).size || 0);
-  const onCard = state.entries.length ? state.entries.filter((e) => e.type === "file") : listing.files;   // (no card listing: the board's own)
+  const cardFiles = state.entries.length ? state.entries.filter((e) => e.type === "file") : listing.files;   // (no card listing: the board's own)
   state.roms = [];
-  for (const file of onCard) {
+  for (const file of cardFiles) {
     if (!isGameFile(file.path)) continue;
     const key = file.path.toLowerCase();
     const is = known.get(key);
@@ -357,6 +360,13 @@ async function refresh() {
     const kind = state.meetsKind.get(rom.path.toLowerCase());
     if (kind) rom.meetsKind = kind;
   }
+  await lookAtUnknown();
+  const placed = afterPlacing ? [] : await placeByItself();
+  if (placed.length) {
+    await refresh(true);
+    if (place === "games" && !state.listUnanswered) say(`${placed.join(", ").replace(/, ([^,]*)$/, " and $1")} ${placed.length > 1 ? "are" : "is"} in your games now.`);
+    return;
+  }
   state.roms.sort((a, b) => familyOrder(a) - familyOrder(b) || baseName(a.path).localeCompare(baseName(b.path), undefined, { sensitivity: "base" }));
   if (noCard) { say("No microSD card found. Put one in, then press Refresh."); return; }
   // Re-seating comes first: a good card can fail to start once, and nobody should format one for that.
@@ -368,6 +378,62 @@ async function refresh() {
   }
   if (place !== "games") return;   // (read again after a border was put on: the games' own line stays as it was)
   say(state.roms.length ? "" : "No ROMs on the microSD card yet. Press Upload ROM to add one.");
+}
+
+// A Pix or a Smart someone copied onto the card under a name of its own, or into a folder (30 December: "Not recognised", for people whose files
+// were fine). Their apps look for one name in the card's top folder, so the page puts the file there by itself (placeByItself), and asks where
+// there is something to choose: several files for one game, or that game on the card already (the button, addToGames).
+// rom.own: that name. rom.unsupported: a Pix that cannot be played. What a file is, is read once.
+const looked = new Map();
+async function lookAtUnknown() {
+  if (state.listUnanswered) return;   // (no file is known then)
+  for (const rom of state.roms) {
+    if (rom.game || (rom.size !== PIX_SIZE && rom.size !== SMART_SIZE)) continue;
+    const key = `${rom.path} ${rom.size}`;
+    if (!looked.has(key)) {
+      try {
+        let start = await state.board.fileStart(rom.path, 0x1000);
+        if (!start) return;   // an older firmware
+        const begins = (word) => String.fromCharCode(...start.subarray(0, word.length)) === word;
+        let is = {};
+        if (rom.size === SMART_SIZE && begins(SMART_HEADER)) is = { own: SMART_PATH };
+        else if (rom.size === PIX_SIZE && begins(PIX_OTHER_CHIP[0])) is = { unsupported: true };
+        else if (rom.size === PIX_SIZE && begins(PIX_HEADER)) {
+          start = await state.board.fileStart(rom.path, PIX_CODE[1]);
+          const own = pixPath(start);
+          is = own ? { own } : { unsupported: true };
+        }
+        looked.set(key, is);
+      } catch (error) {
+        if (!state.board) throw error;
+        console.warn(`${rom.path}: ${error.message}`);   // (it stays "Not recognised")
+        continue;
+      }
+    }
+    Object.assign(rom, looked.get(key));
+  }
+}
+
+// The one file for a game the card does not have yet goes to its place without a question (the owner, 30 December). Returns the games' names.
+async function placeByItself() {
+  const placed = [];
+  for (const [own, name] of APP_GAMES) {
+    const found = state.roms.filter((rom) => rom.own === own && !rom.game);
+    if (found.length !== 1 || onCard(own)) continue;
+    const [rom] = found, seen = looked.get(`${rom.path} ${rom.size}`);
+    if (seen.kept) continue;   // it did not work before: the button is there
+    try {
+      if (own === SMART_PATH && !isKnownSmart(await state.board.fileStart(rom.path, SMART_CODE[1]))) { seen.kept = true; continue; }
+      await state.board.move(rom.path, own);
+      looked.delete(`${rom.path} ${rom.size}`);
+      placed.push(name);
+    } catch (error) {
+      if (!state.board) throw error;
+      seen.kept = true;
+      console.warn(`${rom.path}: ${error.message}`);
+    }
+  }
+  return placed;
 }
 
 // Is this the game the board is playing? By its path when the board gives it (firmware of 24 November on), else by its name, which the board
@@ -453,6 +519,7 @@ async function showUpdateStatus(board) {
 // ---- connecting -------------------------------------------------------------------------------------------------------------------
 
 function connectionLost(text) {
+  looked.clear();   // the next card may have another file under the same name
   state.link = null;
   state.board = null;
   state.entries = [];
@@ -572,6 +639,7 @@ async function readAgainAfterRestart() {
 export async function releasePort() {
   const link = state.link;
   if (!link) return null;
+  looked.clear();
   state.link = null;
   state.board = null;
   state.entries = [];
@@ -630,13 +698,14 @@ const PIX_SIZE = 0x800000, PIX_HEADER = "SNC7320A", PIX_CODE = [0x1000, 0x21000]
 const PIX_KNOWN = { "58dbbbd0": "/pix_party.bin", "81450a54": "/pix_v3.bin" };
 const PIX_OTHER_CHIP = ["PGpssiipps", 0x80000, "YKP_HEAD"];   // how a dump of that one begins, and what stands further on
 const PIX_UNSUPPORTED = "This version of the Pix is not supported. Pix Party and Pix wave 2 work.";
+const pixPath = (bytes) => PIX_KNOWN[hex32(crc32(bytes.subarray(...PIX_CODE)))];
 function pixOf(bytes) {
   const has = (at, word) => String.fromCharCode(...bytes.subarray(at, at + word.length)) === word;
   const [start, at, mark] = PIX_OTHER_CHIP;
   if (has(0, start) && has(at, mark)) return { problem: PIX_UNSUPPORTED };
   if (!has(0, PIX_HEADER)) return null;
   if (bytes.length !== PIX_SIZE) return { problem: "This Pix ROM is damaged, pieces of it are missing. Dump it again." };
-  const path = PIX_KNOWN[hex32(crc32(bytes.subarray(...PIX_CODE)))];
+  const path = pixPath(bytes);
   return path ? { path } : { problem: PIX_UNSUPPORTED };
 }
 
@@ -692,7 +761,7 @@ async function uploadFiles(fileList) {
         before += file.size;
         continue;
       }
-      if (there && !confirm(own ? `The ${APP_GAMES.find(([path]) => path === own)[1]} is already on the card. Replace it?\n\nYour save will also be lost.` : `${path} is already on the card. Replace it?`)) { before += file.size; continue; }
+      if (there && !confirm(own ? replaceQuestion(own) : `${path} is already on the card. Replace it?`)) { before += file.size; continue; }
       if (smart && !isKnownSmart(bytes)) notes.push("This version of the Smart will run slowly.");
       if (bytes.length >= MEETS_BUILD_OFFSET + 4) {
         const word = new DataView(bytes.buffer).getUint32(MEETS_BUILD_OFFSET, true);
@@ -701,6 +770,7 @@ async function uploadFiles(fileList) {
       if (files.length > 1) barLabel = `Uploading ${i + 1} of ${files.length}`;
       await state.board.upload(path, bytes, (done) => setProgress("", (before + done) / total * 0.95));
       before += file.size;
+      looked.delete(`${path} ${bytes.length}`);
       sent.push(path.toLowerCase());
     }
     if (!sent.length) {
@@ -722,6 +792,28 @@ async function uploadFiles(fileList) {
     if (unknown.length) say(`Uploaded, but the device does not know ${unknown.join(", ")} as a game: it will not be in its game list.${where}${more}`, "error");
     else say("Uploaded." + where + more);
     pointToDlc(dlc);
+  });
+}
+
+const replaceQuestion = (own) => `The ${appGame(own)} is already on the card. Replace it?\n\nYour save will also be lost.`;
+
+// A Pix or a Smart that lies elsewhere on the card goes to the one place its app looks in (lookAtUnknown).
+async function addToGames(rom) {
+  const there = onCard(rom.own), name = appGame(rom.own);
+  if (there && !confirm(replaceQuestion(rom.own))) return;
+  await work("Adding to your games", async () => {
+    if (rom.own === SMART_PATH) {
+      const start = await state.board.fileStart(rom.path, SMART_CODE[1], (done, all) => stepBar(done / all * 0.7, 0.7));
+      if (!isKnownSmart(start)) {   // damaged, or another version: only the whole file tells
+        say("This Smart ROM may be damaged. Press Upload ROM and choose it on your computer, so all of it gets checked.", "error");
+        return false;
+      }
+    }
+    if (there) await state.board.remove(there.path);
+    await state.board.move(rom.path, rom.own);
+    looked.delete(`${rom.path} ${rom.size}`);
+    await refresh();
+    say(`${name} is in your games now.`);
   });
 }
 
@@ -807,8 +899,12 @@ function drawGames(body) {
     }
     const kind = tr.insertCell();
     kind.className = "kind";
-    kind.textContent = rom.game ? gameKind(rom) + (playing ? " (playing)" : "") : state.listUnanswered ? "" : "Not recognised";
-    if (!rom.game && !state.listUnanswered) {
+    kind.textContent = rom.game ? gameKind(rom) + (playing ? " (playing)" : "") : state.listUnanswered ? "" : rom.own ? appGame(rom.own) : rom.unsupported ? "Not supported" : "Not recognised";
+    if (rom.unsupported) {
+      kind.classList.add("unknown");
+      kind.title = PIX_UNSUPPORTED;
+      kind.setAttribute("aria-description", kind.title);
+    } else if (!rom.game && !rom.own && !state.listUnanswered) {
       kind.classList.add("unknown");
       kind.title = "The device does not know this file as a game, so it is not in its game list.";
       kind.setAttribute("aria-description", kind.title);   // (a title alone is only there for a mouse)
@@ -825,6 +921,14 @@ function drawGames(body) {
     else if (rom.app) rename.title = `The ${rom.device === "smart" ? "Smart" : "Pix"} app looks for this exact name`;
     for (const b of [rename, del]) if (b.title) b.setAttribute("aria-description", b.title);
     actions.append(rename, " ", del);
+    if (rom.own && !rom.game) {
+      const there = onCard(rom.own);
+      const add = button("Add to games", () => addToGames(rom), locked() || (!!there && isPlaying(there)));
+      add.classList.toggle("main", !there);   // (yellow while the device has none)
+      add.setAttribute("aria-label", `Add ${name.firstChild.textContent} to games`);
+      actions.prepend(add, " ");
+      tr.className = "waiting";
+    }
   }
 }
 
