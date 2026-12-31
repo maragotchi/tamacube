@@ -14,7 +14,7 @@ export const DEVICES = {
     name: "1.54-inch LCD",
     bootKey: "C",
     folder: "lcd154/",
-    images: [["bootloader", 0x0], ["partitions", 0x8000], ["tama", 0x10000], ["meets", 0x610000]],
+    images: [["bootloader", 0x0], ["partitions", 0x8000], ["tama", 0x10000], ["meets", 0x610000], ["pix", 0xB10000]],
   },
 };
 export const DEFAULT_DEVICE = "amoled216";

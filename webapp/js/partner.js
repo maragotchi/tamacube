@@ -1,6 +1,9 @@
 // A second Tamagotchi Plus Color running inside the page (the board's emulator core built for WebAssembly, web/wasm/partner.c), for the
 // board to link with. It plays the ROM from the board's card; the page shows its screen and passes its link records to the board.
 import { RECORD_SIZE } from "./link-frames.js";
+import { everyBeat } from "./link-clock.js";
+import { wasmModule } from "./wasm-modules.js";
+import { starterSave } from "./starter-saves.js";
 
 // The game's characters, in the order of its table: the number is what the game keeps in RAM at SPECIES_ADDRESS.
 export const CHARACTERS = [
@@ -15,16 +18,17 @@ export const GAME_PLUS_COLOR = 0, GAME_ID_L = 1, GAME_PS = 2;
 // The English P's keeps its Tamagotchi's character number (an index into the game's own list of 31, see ps-characters.js) in RAM here; it is sent to the other handheld in a link,
 // and the other handheld draws that character when this one visits it.
 const PS_SPECIES = 0x13f2;
-const PS_PATIENCE = 0x3f1a, PS_PATIENCE_FULL = 492;   // the English P's: the guest's "is the host still there" countdown (16 bits) and the value it is reloaded to
-const ROM_8MB = 0x800000;
+const ROM_4MB = 0x400000, ROM_8MB = 0x800000;
 const IDL_SAVE_PAGE = 0xe000, IDL_RECORD = 0x4e4;   // the iD L (and P's) save: three copies of a 1252-byte record in one 4 KB page
 const SCREEN = 128;
 const SLICE_S = 0.004;      // emulated seconds per step of the run loop
-const TICK_MS = 8;
 
-// The seven system calls the module makes: clocks, stdout, nothing else.
+// The seven system calls the module makes: clocks, stdout, nothing else. The clock is read at every tick of the game, by up to three games at once, and took a third
+// of the page's time in a P's link of four: while one of them has its turn (tick) it stands still, at `turnAt`.
+let turnAt = 0;
 function wasiImports(getMemory) {
-  const view = () => new DataView(getMemory().buffer);
+  let seen = null;
+  const view = () => (seen && seen.buffer === getMemory().buffer ? seen : (seen = new DataView(getMemory().buffer)));   // (a memory that grows gets a new buffer)
   return {
     wasi_snapshot_preview1: {
       fd_close: () => 0,
@@ -38,8 +42,9 @@ function wasiImports(getMemory) {
       environ_sizes_get: (countPtr, sizePtr) => { view().setUint32(countPtr, 0, true); view().setUint32(sizePtr, 0, true); return 0; },
       environ_get: () => 0,
       clock_time_get: (id, precision, out) => {
-        const ns = BigInt(Math.round((id === 0 ? Date.now() : performance.now()) * 1e6));
-        view().setBigUint64(out, ns, true);
+        const ns = Math.round((id === 0 ? Date.now() : turnAt || performance.now()) * 1e6), v = view();
+        v.setUint32(out, ns % 4294967296, true);
+        v.setUint32(out + 4, Math.floor(ns / 4294967296), true);
         return 0;
       },
       proc_exit: () => { throw new Error("the partner exited"); },
@@ -52,15 +57,40 @@ export function psNameBytes(name) {
   return Uint8Array.from([...String(name).toUpperCase().replace(/[^A-Z]/g, "").padEnd(5, " ").slice(0, 5)].map((c) => (c >= "A" && c <= "Z" ? 0xe0 + c.charCodeAt(0) - 65 : 0x6c)));
 }
 const PS_NAME_OFFSET = 0x5f;
+// A P's host finds its friends by their ids: it calls the sixteen values of the id's lower half one after the other ("who ends in 0, in 1 ..."), then those of its
+// upper half if two answered together, and so on. The page's friends are copies of one save and would all have its id: at the first call they answered on top of
+// each other, or were found late. So each has its own, different in both halves. The lower half is late in the row because a friend that has just heard the first
+// call cannot answer for another 1.2 s; by then the host is at 6 or 7. Friend 1 is always found first, so it is the one that comes when the device invites one.
+const PS_ID_OFFSET = 0x32;
+const psId = (place) => 0x0d + 0x11 * place;
 // The iD L keeps its own name in the record at 0x59 (the byte before it is the character), and each friend in its FRIENDS list as the same
 // block (friend 1's name at 0xAC). Found 28 November on the PC: CIPT written at 0xAC shows in FRIENDS; a friend made by an earlier link with a
 // pretend iD L (a copy of the board's file) carries that file's own name from 0x59. The game stores a short name centred ("  A  ").
 const IDL_NAME_OFFSET = 0x59;
-// The pretend iD L is a copy of the board's own save, so it can load up hungry, with poop and ill (gloom lines by its face). An ill iD L
-// ignores B on Link and never reaches STAND BY, and the board then waits for an answer that never comes. So the copy (never the card) is
-// made healthy: in the record, 0x01 is hunger (0-4, 4 = full), 0x0D illness (0x81 when ill, 0 when well), 0x18 the number of poops (a bath
-// clears only that). Found 9 December by changing one byte at a time on an ill save and looking at the room and the meter.
-const IDL_HEALTHY = [[0x01, 4], [0x0d, 0], [0x18, 0]];
+// The pretend Tamagotchi is a copy of the one saved in the card's game file, so it can load up ill, asleep (the save holds the game's clock too: at night
+// from 19:00, the Plus Color's from 21:00, until 7:00) or with its birthday party about to start. None of those get to the link screen, and the board then
+// waits for an answer that never comes. So the copy (never the card) is made ready: well, awake at midday, its birthday just gone; the iD L's and the P's
+// without poop and the iD L's fed. Found on 9 and 25 December by changing one byte at a time and looking at the room.
+const NOON = 12;
+const READY = {
+  [GAME_PLUS_COLOR]: { illness: [0x0d, 0], hoursOfThisYear: [0x06, 0], hour: [0x4d, NOON] },
+  [GAME_ID_L]: { illness: [0x0d, 0], hoursOfThisYear: [0x06, 0], hour: [0x61, NOON], hunger: [0x01, 4], poops: [0x18, 0] },   // (hunger: 4 is full)
+  [GAME_PS]: { illness: [0x11, 0], hoursOfThisYear: [0x0a, 0], hour: [0x67, NOON], poops: [0x1c, 0] },
+};
+
+// Where the game file keeps its saved Tamagotchi: one record in the Plus Color, up to three in the iD L and the P's. Erased flash is 0xFF.
+function savedRecords(image, game) {
+  if (game === GAME_PLUS_COLOR) return image[SAVE_PAGE] < CHARACTERS.length ? [SAVE_PAGE] : [];
+  return [0, 1, 2].map((copy) => IDL_SAVE_PAGE + copy * IDL_RECORD).filter((record) => image[record] !== 0xff);
+}
+
+// How much a whole link moves, always the same: what each of the other Tamagotchis has sent and received at its end (pulses for the Plus Color, bytes
+// for the others; for the P's by the number of friends, each of whom hears what the host says to all, and a little more with some of its games).
+// Measured on the PC on 25 December with many characters and saves. A link that fails stops far short of at least one of the two.
+// The Plus Color: two packets of 162 pulses each way. Every call that the friend lets pass adds one to what it has received (with 484 here, for one such call, the
+// page said "failed" when the friend had answered the first call and was already visiting on the device).
+const WHOLE_LINK = { [GAME_PLUS_COLOR]: [[324, 324]], [GAME_ID_L]: [[17006, 17160]], [GAME_PS]: [[15296, 25180], [13496, 31020], [13496, 36240]] };
+const NEARLY = 0.98;   // (a call that was missed, a friend that woke up a little later)
 function idlNameBytes(name) {
   const letters = String(name).toUpperCase().replace(/[^A-Z]/g, "").slice(0, 5);
   const left = Math.floor((5 - letters.length) / 2);
@@ -69,9 +99,10 @@ function idlNameBytes(name) {
 }
 
 export class Partner {
+  // A new one for every link: one that has been through a link keeps something of it, and the iD L's next link always failed after a tenth of the way (25 December).
   static async create(wasmUrl = "wasm/partner.wasm") {
     let memory;
-    const { instance } = await WebAssembly.instantiateStreaming(fetch(wasmUrl), wasiImports(() => memory));
+    const instance = await WebAssembly.instantiate(await wasmModule(wasmUrl), wasiImports(() => memory));
     memory = instance.exports.memory;
     instance.exports._initialize();
     return new Partner(instance.exports);
@@ -80,7 +111,7 @@ export class Partner {
   constructor(exports) {
     this.x = exports;
     this.running = false;
-    this.timer = null;
+    this.endClock = null;
     this.onRecords = () => {};
     this.canvas = null;
     this.wallStart = 0;
@@ -117,7 +148,7 @@ export class Partner {
 
   playTones() {
     const x = this.x, s = this.sound, count = x.p_tone_count();
-    if (!s) { this.toneSeen = count; return; }
+    if (!s || count < this.toneSeen) { this.toneSeen = count; return; }   // (fewer than seen: the game has started again)
     const ring = x.p_tone_ring();
     if (count - this.toneSeen > ring) this.toneSeen = count - ring / 2;
     while (this.toneSeen !== count) {
@@ -152,36 +183,25 @@ export class Partner {
   }
 
   // Loads the game from `rom` and takes it to the Link screen, waiting for the board. `species` is an index into CHARACTERS (null = keep the saved one).
+  // The Tamagotchi is the one saved in the file (options.starter: the page's own small one instead, as when the file has none).
+  // options.name: what it goes by (iD L and P's). options.species, options.place: the P's character, and which of the friends it is (0 to 2).
   start(rom, species, game = 0, options = {}) {
+    this.stop();   // (one that still played on after the last link: its clock and its sounds would run into this one, and the page hung)
+    this.error = null;
     const x = this.x;
-    const size = game === GAME_PLUS_COLOR ? rom.length : ROM_8MB;   // the 8 MB games are a few bytes short in some dumps: the rest reads as erased flash
+    const size = game === GAME_PLUS_COLOR ? ROM_4MB : ROM_8MB;   // some dumps are a few bytes short: the rest reads as erased flash
     const ptr = x.p_rom_alloc(size);
     const image = new Uint8Array(x.memory.buffer, ptr, size);
     image.fill(0xff);
     image.set(rom.subarray(0, size));
-    if (species != null && game === GAME_ID_L) {   // the iD L's saved Tamagotchi: its character number is the first byte of the record, kept three times
-      if (rom.length < IDL_SAVE_PAGE + 0x1000) throw new Error("This game file has no saved Tamagotchi where it was expected, so the character cannot be chosen.");
-      for (let copy = 0; copy < 3; copy++) image[IDL_SAVE_PAGE + copy * IDL_RECORD] = species;
-    }
-    if (species != null && game === GAME_PLUS_COLOR) {  // the copy in this page only: the card is not touched
-      if (rom.length < SAVE_PAGE + 0x1000 || image[SAVE_PAGE] >= CHARACTERS.length) throw new Error("This game file has no saved Tamagotchi where it was expected, so the character cannot be chosen.");
-      image[SAVE_PAGE] = species;
-    }
-    if (game === GAME_ID_L && rom.length >= IDL_SAVE_PAGE + 0x1000) {   // fed, cleaned, well: see IDL_HEALTHY
-      for (let copy = 0; copy < 3; copy++) {
-        const record = IDL_SAVE_PAGE + copy * IDL_RECORD;
-        if (image[record] !== 0xff) for (const [offset, value] of IDL_HEALTHY) image[record + offset] = value;
-      }
-    }
-    if (game === GAME_ID_L && options.name) {   // the name the board keeps this pretend Tamagotchi under in its FRIENDS list
-      if (rom.length < IDL_SAVE_PAGE + 0x1000) throw new Error("This game file has no saved Tamagotchi where it was expected, so its name cannot be set.");
-      const bytes = idlNameBytes(options.name);
-      for (let copy = 0; copy < 3; copy++) if (image[IDL_SAVE_PAGE + copy * IDL_RECORD] !== 0xff) image.set(bytes, IDL_SAVE_PAGE + copy * IDL_RECORD + IDL_NAME_OFFSET);
-    }
-    if (game === GAME_PS && options.name) {   // the name this pretend Tamagotchi goes by (the host tells its friends apart by it)
-      if (rom.length < IDL_SAVE_PAGE + 0x1000) throw new Error("This game file has no saved Tamagotchi where it was expected, so its name cannot be set.");
-      const bytes = psNameBytes(options.name);
-      for (let copy = 0; copy < 3; copy++) image.set(bytes, IDL_SAVE_PAGE + copy * IDL_RECORD + PS_NAME_OFFSET);
+    // The saved Tamagotchi, in this copy only: the card is not touched.
+    if (options.starter || !savedRecords(image, game).length) image.set(starterSave(game), game === GAME_PLUS_COLOR ? SAVE_PAGE : IDL_SAVE_PAGE);
+    for (const record of savedRecords(image, game)) {
+      for (const [offset, value] of Object.values(READY[game])) image[record + offset] = value;
+      if (species != null) image[record] = species;   // its character is the first byte
+      if (options.name && game === GAME_ID_L) image.set(idlNameBytes(options.name), record + IDL_NAME_OFFSET);   // the name the board keeps it under in its FRIENDS list
+      if (options.name && game === GAME_PS) image.set(psNameBytes(options.name), record + PS_NAME_OFFSET);
+      if (game === GAME_PS) image[record + PS_ID_OFFSET] = psId(options.place || 0);
     }
     this.game = game;
     if (!x.p_init(game)) throw new Error("The game could not start.");
@@ -195,7 +215,7 @@ export class Partner {
     this.psSpecies = game === GAME_PS && options.species != null ? options.species : null;
     this.applySpecies();
     this.characterPicture = this.picture(); // what the game shows of it, for the page when the wiki's picture is missing
-    if (game !== GAME_PLUS_COLOR) return;   // iD L's STAND BY screen only lasts about ten seconds: enterLinkScreen() goes there when the board is ready
+    if (game !== GAME_PLUS_COLOR) return;
     this.enterLinkScreen(game);
   }
 
@@ -206,7 +226,8 @@ export class Partner {
     this.runFor(0.5);
   }
 
-  // Takes the loaded game to the screen where it waits for the other handheld.
+  // Takes the loaded game to the screen where it waits for the other handheld. That screen lasts ten seconds (Plus Color), nine (iD L) or fifty (P's)
+  // of the game's time, and no time passes for it before go().
   enterLinkScreen(game = GAME_PLUS_COLOR) {
     for (let i = 0; i < 5; i++) { this.press(1); this.runFor(0.6); }   // the Link icon
     if (game === GAME_ID_L) {
@@ -221,7 +242,9 @@ export class Partner {
       return;
     }
     this.press(2); this.runFor(2);          // Link
-    this.press(2); this.runFor(3);          // Tamagotchi Color: "Waiting..."
+    // Tamagotchi Color: "Waiting...", which lasts ten seconds. Early on most characters let the first call pass and answer the second, six seconds later on a board; after
+    // seven seconds most answer the first, and there is still time for the second.
+    this.press(2); this.runFor(7.5);
   }
 
   runFor(seconds) {
@@ -257,27 +280,44 @@ export class Partner {
     // What the game sent while it was being taken to the Link screen is old news. Sent now, those records (stamped with times 30 s back)
     // would teach the board a wrong offset between the two clocks, and each side would then wait for the other until the link failed.
     while (this.x.p_take_out() > 0);
+    // It has stood still until now, and its link code throws away what comes in when it has not looked for half a second. That cost it the start of the call; the Plus
+    // Color sends every pulse as four records, and with one of them gone it could make nothing of the rest. So it looks once before the call is played to it.
+    this.runFor(0.01);
     this.running = true;
     this.toneSeen = this.x.p_tone_count();  // sounds from getting to the Link screen are old news
     this.wallStart = performance.now() / 1000;
     this.emuStart = this.x.p_time();
-    this.timer = setInterval(() => this.tick(), TICK_MS);
+    if (this.endClock) this.endClock();
+    this.endClock = everyBeat(() => this.tick());
   }
 
-  // IR bytes of the board's that were meant for another friend and so not passed to this one: they still count as traffic that keeps its link window open.
-  // Bytes were withheld from this friend: the host was talking to another friend. A real handheld hears those frames too, and the game takes any frame from the host as
-  // a sign the host is still there: its patience timer (a countdown in RAM, reloaded to 492 ticks, about 7 s) starts again. Without that, the friend the host dealt with
-  // first times out and shows FAILED while the others are still being dealt with (three friends), so the timer is topped up while it is partway down.
-  activity(bytes) {
-    if (bytes <= 0) return;
-    this.x.p_activity(bytes);
-    if (this.game !== GAME_PS) return;
-    const timer = this.x.p_peek(PS_PATIENCE) | (this.x.p_peek(PS_PATIENCE + 1) << 8);
-    if (timer > 0 && timer < PS_PATIENCE_FULL) { this.x.p_poke(PS_PATIENCE, PS_PATIENCE_FULL & 255); this.x.p_poke(PS_PATIENCE + 1, PS_PATIENCE_FULL >> 8); }
-  }
+  // The exchange is over: no more repeats of the clock offset (the module sends it every 200 ms in case one is lost). The board takes any record as a sign that
+  // this one is still linking, and stood still waiting for its clock when it was done a moment before the others.
+  exchangeOver() { this.x.p_forget_offset(); }
 
   // True once the board's infrared has reached the game: the exchange has begun.
   linkStarted() { return this.x.p_dbg(11) > 0 || this.x.p_dbg(13) > 0; }
+
+  // What the game has sent and received by infrared since it started.
+  exchanged() { return [this.x.p_dbg(10) + this.x.p_dbg(12), this.x.p_dbg(11) + this.x.p_dbg(13)]; }
+
+  // How much of a whole link has gone by, 0 to 1. `friends`: how many the P's host has invited.
+  linkFraction(friends = 1) {
+    const whole = WHOLE_LINK[this.game][friends - 1], now = this.exchanged();
+    return (Math.min(now[0], whole[0]) + Math.min(now[1], whole[1])) / (whole[0] + whole[1]);
+  }
+
+  // Has everything gone by that a whole link moves?
+  linkWhole(friends = 1) {
+    const whole = WHOLE_LINK[this.game][friends - 1], now = this.exchanged();
+    return now[0] >= whole[0] * NEARLY && now[1] >= whole[1] * NEARLY;
+  }
+
+  // Has the game opened its infrared port? (The iD L and the P's do on their link screen, the Plus Color in its Link menu.)
+  portOpen() { return this.x.p_link_active() !== 0; }
+
+  // The game's own time, in seconds.
+  time() { return this.x.p_time(); }
 
   // True while the game is in its link exchange (it closes the window a few seconds after the infrared goes quiet).
   linkBusy() { return this.x.p_window_open() !== 0; }
@@ -294,7 +334,8 @@ export class Partner {
       let guard = 0;
       while (guard++ < 400) {
         // Real time. (It used to run flat out while the link was busy, but then it raced ahead of the board by seconds.)
-        const now = performance.now() / 1000;
+        turnAt = performance.now();
+        const now = turnAt / 1000;
         if (x.p_time() - this.emuStart >= now - this.wallStart) break;
         const r = x.p_run(SLICE_S);
         if (r < 0) throw new Error("The game stopped: " + this.stopReason());
@@ -313,13 +354,26 @@ export class Partner {
       this.error = error;
       this.stop();
       return;
-    }
+    } finally { turnAt = 0; }
     const now = performance.now();
     if (now - this.lastDraw > 40) { this.lastDraw = now; this.draw(); }
   }
 
   draw() {
     if (this.canvas) this.drawTo(this.canvas);
+  }
+
+  // The game's screen as the board's serial command L gives one: RGB565 words.
+  screen() {
+    const x = this.x, width = x.p_lcd_width(), height = x.p_lcd_height(), flags = x.p_lcd_flags();
+    const words = x.p_lcd_on() ? new Uint16Array(x.memory.buffer, x.p_lcd(), width * height).slice() : new Uint16Array(width * height);
+    if (flags) for (let i = 0; i < words.length; i++) {
+      let p = words[i];
+      if (flags & 1) p = ~p & 0xffff;
+      if (flags & 2) p = ((p & 31) << 11) | (p & 0x7e0) | (p >> 11);
+      words[i] = p;
+    }
+    return { width, height, words };
   }
 
   // The game's screen as a picture (data URL).
@@ -355,7 +409,7 @@ export class Partner {
   stop() {
     this.stopSound();
     this.running = false;
-    clearInterval(this.timer);
-    this.timer = null;
+    if (this.endClock) this.endClock();
+    this.endClock = null;
   }
 }

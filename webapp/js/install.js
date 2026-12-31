@@ -26,19 +26,21 @@ function progress(fraction) {
 }
 
 // Saves the running game. Returns what could not be made sure of, or null when all is well.
-async function saveGame() {
+async function saveGame(oldApp) {
   const { board, link } = page;
+  if (oldApp) return "The page cannot save this game first.";   // (the Pix or the Smart, from before 0.9.12)
   if (!board) return "The device did not answer, so its game could not be saved first. That is normal for a new device.";
   if (board.waitingForRom) return null;
   const listing = await board.list();
+  if (board.app && !listing.nowPlaying) return null;   // (it waits for its game)
   const playing = (listing.nowPlayingPath && listing.files.find((f) => f.path.toLowerCase() === listing.nowPlayingPath.toLowerCase())) || null;
-  if (!playing || !playing.device) return "The device did not say which game it is playing, so the game could not be saved first.";
-  if (playing.device === "meets") return null;
-  if (!SAVED_BY_S.test(playing.device)) return "The page does not know how to save this game first.";
+  if (!board.app && (!playing || !playing.device)) return "The device did not say which game it is playing, so the game could not be saved first.";
+  if (!board.app && playing.device === "meets") return null;
+  if (!board.app && !SAVED_BY_S.test(playing.device)) return "The page does not know how to save this game first.";
   const saved = await link.exclusive(async () => {
     link.discardInput();
-    await link.write("S");
-    return link.waitForLine(SAVED, 10000);
+    await link.write(board.app ? "w\n" : "S");
+    return link.waitForLine(SAVED, board.app ? 30000 : 10000);
   });
   return saved ? null : "The device did not confirm that the game was saved.";
 }
@@ -83,6 +85,7 @@ async function install() {
     }
   }
   const wasConnected = !!page.link;
+  let oldApp = false;
   page.setBusy(true);
   let flashed = false;
   try {
@@ -90,7 +93,7 @@ async function install() {
 
     if (!page.link) {   // a board that is running answers here, and its game can be saved; a new one does not
       say("Looking at the device...");
-      try { await openOn(port, { seconds: 5 }); } catch (error) { /* a new device: nothing to save */ }
+      try { await openOn(port, { seconds: 5 }); } catch (error) { oldApp = !!error.oldApp; /* else a new device: nothing to save */ }
     }
     const said = deviceOf(page.board);
     let { source, manifest } = await latestRelease(said);   // (its list only: the firmware itself is downloaded once the board has been checked)
@@ -106,7 +109,7 @@ async function install() {
       return;
     }
     say("Saving the game...");
-    const unsure = await saveGame();
+    const unsure = await saveGame(oldApp);
     if (unsure && !confirm(`${unsure}\n\nInstall anyway?`)) { say("Nothing was installed."); return; }
 
     port = (await releasePort()) || port;
@@ -135,11 +138,8 @@ async function install() {
       for (const [name, fallback] of DEVICES[device].images) {
         images.push({ name, address: offsetOf(manifest, name, fallback), data: await fetchImage(source, manifest, name + ".bin") });
       }
-      // The Smart app goes in only where the release has it: it is built from code made from a Smart dump, so the copy on GitHub leaves it out.
-      if (manifest.files && manifest.files["smart.bin"]) {
-        try {
-          images.push({ name: "smart", address: offsetOf(manifest, "smart", 0x310000), data: await fetchImage(source, manifest, "smart.bin") });
-        } catch (error) { /* not next to this page: installed without it */ }
+      if (manifest.files && manifest.files["smart.bin"]) {   // (releases before the Smart app was in them have none)
+        images.push({ name: "smart", address: offsetOf(manifest, "smart", 0x310000), data: await fetchImage(source, manifest, "smart.bin") });
       }
       say("Checking what is on the device...");
       const changed = [];

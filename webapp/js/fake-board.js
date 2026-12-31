@@ -1,3 +1,6 @@
+import { modSha, readMod } from "./mod-file.js";
+import { pathFits, PATH_BYTES, PATH_BYTES_EARLIER } from "./rom-names.js";
+
 // A board that is a list in memory, for trying the page without hardware: open the page with ?fake. Same methods as Board (board.js).
 const TITLES = { "plus_color": ["Plus Color", "plus-color"], "ps_en": ["P's", "ps"], "idl": ["iD L E", "idl"], "meets": ["Meets", "meets"], "tamago": ["Tama-Go", "tamago"], "p1_japan": ["Classic", "e0c6"], "friends": ["Friends", "friends"] };
 
@@ -22,16 +25,40 @@ function fakeBorder(n) {
   return out;
 }
 
+// A screenshot (screenshots.js): the game's name and the number on two colours, 384 x 384.
+function fakeShot(game, n) {
+  const canvas = document.createElement("canvas"), g = canvas.getContext("2d");
+  canvas.width = canvas.height = 384;
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 8; x++) {
+      g.fillStyle = `hsl(${(n * 70 + game.length * 40) % 360} 60% ${(x + y) % 2 ? 62 : 55}%)`;
+      g.fillRect(x * 48, y * 48, 48, 48);
+    }
+  }
+  g.fillStyle = "#fff";
+  g.font = "bold 40px system-ui, sans-serif";
+  g.textAlign = "center";
+  g.fillText(game, 192, 170);
+  g.fillText(String(n), 192, 250);
+  return Uint8Array.from(atob(canvas.toDataURL("image/png").split(",")[1]), (c) => c.charCodeAt(0));
+}
+
 export class FakeBoard {
   constructor() {
     this.version = "0.9.0";
+    this.longestPath = new URLSearchParams(location.search).has("shortnames") ? PATH_BYTES_EARLIER : PATH_BYTES;   // ?fake&shortnames: a device from before 0.9.12
     this.built = "Dec  5 2026 12:00:00";
     this.builtFor = new URLSearchParams(location.search).get("device") === "lcd154" ? "LCD-1.54" : null;   // ?fake&device=lcd154: a 1.54; else one that does not say
     this.silentCard = new URLSearchParams(location.search).has("silentcard");   // ?fake&silentcard: no game, and the card never answers
     this.unreadableCard = new URLSearchParams(location.search).has("unreadable");   // ?fake&unreadable: no game, and a card the device cannot read
+    this.app = new URLSearchParams(location.search).get("app");   // ?fake&app=pix (or smart): that app is running, not the Tamagotchi one
+    this.noMods = new URLSearchParams(location.search).has("nomods");   // ?fake&nomods: a firmware from before the mods
+    this.modsNow = { pet: false, ezgotchi: false, replay: false };
+    this.modsOn = new Set();   // the added mods that are switched on, by their file's checksum
+    this.modsUsed = new Set();
     this.waitingForRom = this.silentCard || this.unreadableCard;
     const want = new URLSearchParams(location.search).get("fake");   // ?fake=tamago: that game is the one playing
-    this.playing = want ? `/${want}.bin` : "/plus_color.bin";
+    this.playing = want ? `/${want}.bin` : { smart: "/smart.bin", pix: "/pix_party.bin" }[this.app] || "/plus_color.bin";
     this.files = new Map();
     const add = (path, size) => this.files.set(path, size);
     for (const [name, size] of [["plus_color", 4194304], ["ps_en", 8388608], ["idl", 8388608], ["meets", 8388608], ["tamago", 655360], ["p1_japan", 12288], ["friends", 786432]]) add(`/${name}.bin`, size);
@@ -54,18 +81,35 @@ export class FakeBoard {
       this.data.set(path, fakeBorder(i));
       add(path, this.data.get(path).length);
     }
+    const shotCount = Number(new URLSearchParams(location.search).get("shots") ?? 5);   // ?fake&shots=40: that many of the first game, fewer of the others
+    for (const [game, count] of [["plus_color", shotCount], ["ONMagic", Math.ceil(shotCount / 2)], ["tamago", Math.min(1, shotCount)]]) {
+      for (let n = 1; n <= count; n++) {
+        const path = `/screenshots/${game}_${String(n).padStart(4, "0")}.png`;
+        this.data.set(path, fakeShot(game, n));
+        add(path, this.data.get(path).length);
+      }
+    }
+    if (shotCount) { this.data.set("/screenshots/friends_0001.png", new Uint8Array(9)); add("/screenshots/friends_0001.png", 9); }   // not a picture
+    if (new URLSearchParams(location.search).has("crash")) {   // ?fake&crash: it has crashed twice
+      const one = (when, mods) => `Tamacube crash\nWhen: ${when}\nError: LoadProhibited\nReset: 4, core 1, after 421 s\nVersion: 0.9.11, build 0123456789abcdef\nApp: Tamagotchi\nDevice: 2.16\nGame: P's, ps.bin\nMods: ${mods}\nCalls: 42008d3e 42066bbf 42009883\n\n`;
+      const log = new TextEncoder().encode(one("2026-12-29 12:41", "Modded title 1 (97680687)") + one("2026-12-28 09:10", "none"));
+      this.data.set("/crashlog.txt", log);
+      this.files.set("/crashlog.txt", log.length);
+    }
     this.kinds = new Map();   // what each game file is (the real board reads it from the file's content, not its name)
     for (const path of this.files.keys()) {
       const name = path.split("/").pop().replace(/\.bin(\.sav)?$/i, "");
       if (/\.bin(\.sav)?$/i.test(path)) this.kinds.set(path, TITLES[name] || (path.startsWith("/roms/Meets/") ? ["ON Magic", "meets"] : null));
     }
-    this.folders = new Set(["/backups", "/borders", "/backups/idl", "/dlc", "/dlc/Games", "/overlays", "/roms", "/roms/iD L", "/roms/iD", "/roms/4U", "/roms/Plus Color", "/roms/P's", "/roms/Meets", "/roms/ON", "/roms/SOME", "/roms/Classic", "/roms/Tama-Go", "/roms/Friends"]);
+    this.folders = new Set(["/backups", "/borders", "/screenshots", "/backups/idl", "/dlc", "/dlc/Games", "/overlays", "/roms", "/roms/iD L", "/roms/iD", "/roms/4U", "/roms/Plus Color", "/roms/P's", "/roms/Meets", "/roms/ON", "/roms/SOME", "/roms/Classic", "/roms/Tama-Go", "/roms/Friends"]);
   }
 
-  async listAll() {
+  async listAll(onEntry = () => {}) {
     if (this.unreadableCard) throw Object.assign(new Error("The device cannot read its microSD card."), { cardUnreadable: true });
     if (this.silentCard) throw new Error("The device did not list its card. It may need an update: see step 1.");
-    return [...this.folders].map((path) => ({ type: "dir", path, size: 0 })).concat([...this.files].map(([path, size]) => ({ type: "file", path, size })));
+    const entries = [...this.folders].map((path) => ({ type: "dir", path, size: 0 })).concat([...this.files].map(([path, size]) => ({ type: "file", path, size })));
+    entries.forEach(onEntry);
+    return entries;
   }
 
   async list() {
@@ -74,17 +118,55 @@ export class FakeBoard {
     if (new URLSearchParams(location.search).has("nolist")) return { nowPlaying: null, nowPlayingPath: null, files: [], answered: false };   // ?fake&nolist: the game list never comes
     const files = [];
     for (const [path, size] of this.files) {
-      const known = this.kinds.get(path) || null;
+      const known = pathFits(path, this.longestPath) ? this.kinds.get(path) || null : null;   // (the real device skips a longer path: board_games.h)
       if (/\.bin(\.sav)?$/i.test(path)) files.push({ path, size, game: known ? known[0] : null, device: known ? known[1] : null });
     }
     return { nowPlaying: this.playing.split("/").pop().replace(/\.bin$/i, ""), nowPlayingPath: this.playing, files, answered: true };
+  }
+
+  async mods(command = "") {
+    await new Promise((r) => setTimeout(r, 60));
+    if (this.noMods) return null;
+    if (command[0] === "1") this.modsNow.pet = command[1] === "1";
+    else if (command[0] === "2") this.modsNow.ezgotchi = command[1] === "1";
+    else if (command[0] === "3") this.modsNow.replay = command[1] === "1";
+    return { ...this.modsNow };
+  }
+
+  // The added mods: as the real ones, but each fits when the running game is of its kind.
+  async cardMods() {
+    await new Promise((r) => setTimeout(r, 150));
+    if (this.noMods || this.app) return null;
+    const mods = [], device = (this.kinds.get(this.playing) || [])[1];
+    for (const path of this.files.keys()) {
+      if (!/^\/mods\/[^/]+\.tmod$/i.test(path)) continue;
+      const data = this.data.get(path), sha = await modSha(data), mod = { name: path.slice(6), author: "", version: "", about: "", devices: [] };
+      let fit = 5;
+      try { Object.assign(mod, readMod(data)); fit = mod.devices.includes(device) ? 0 : 1; } catch { /* damaged */ }
+      delete mod.devices;
+      mods.push({ id: parseInt(sha.slice(0, 8), 16), on: this.modsOn.has(sha), used: this.modsUsed.has(sha), fit, crashed: false, clash: "", bytes: data.length, sha, file: path, ...mod });
+    }
+    return mods;
+  }
+
+  async switchCardMod(id, on) {
+    const mod = (await this.cardMods()).find((m) => m.id === id);
+    if (!mod) return "This mod is not on the card any more.";
+    if (on) this.modsOn.add(mod.sha); else this.modsOn.delete(mod.sha);
+    return true;
+  }
+
+  async restartForMods() {
+    const wanted = new Set((await this.cardMods()).filter((m) => m.on && !m.fit).map((m) => m.sha)), changed = wanted.size !== this.modsUsed.size || [...wanted].some((s) => !this.modsUsed.has(s));
+    this.modsUsed = wanted;
+    return changed;
   }
 
   async upload(path, data, progress) {
     for (let i = 1; i <= 4; i++) { await new Promise((r) => setTimeout(r, 120)); if (progress) progress(i * data.length / 4, data.length); }
     this.files.set(path, data.length);
     this.data.set(path, data);
-    if (/\.bin(\.sav)?$/i.test(path)) this.kinds.set(path, ["Plus Color", "plus-color"]);   // pretend every uploaded ROM is recognised
+    if (/\.bin(\.sav)?$/i.test(path) && !["/smart.bin", "/pix_party.bin", "/pix_v3.bin"].includes(path)) this.kinds.set(path, ["Plus Color", "plus-color"]);   // pretend every uploaded ROM is recognised
   }
 
   async download(path, progress) {

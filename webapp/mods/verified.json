@@ -1,0 +1,16 @@
+[
+  {
+    "file": "4U-4U-Meal-Skip.tmod",
+    "name": "4U/4U+ Meal Skip",
+    "author": "Tamacube",
+    "about": "Pressing A or B skips the eating scene, even when they're being a lil twerp.",
+    "version": "1.0",
+    "devices": [
+      "4u",
+      "4u-plain"
+    ],
+    "bytes": 1834,
+    "sha256": "0c7aa2888963d738eec438eba5f5213e26e98ad20bbd5bef3a29bcf54361bf15",
+    "picture": "4U-4U-Meal-Skip.png"
+  }
+]

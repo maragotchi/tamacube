@@ -1,12 +1,16 @@
 // Links the board's Tama-Go with a pretend Tama-Go in the page. The pretend one is the board's own emulator core built for WebAssembly
 // (web/wasm/tamago.c), started from a copy of the game file and the board's save, so it is a twin of the Tamagotchi on the board. The two
 // exchange the game's infrared packets (32 bytes each, see docs/notes/tamago.md "Connection"): the board prints "[tglink] tx <hex>", the
-// page answers with "Z<hex>", and "[tglink] polling 1" says the board is on its connection screen.
+// page answers with "Z<hex>", and "[tglink] polling 1" says the board is on its connection screen ("polling 0": it has left it, the exchange is over).
+import { everyBeat } from "./link-clock.js";
+import { wasmModule } from "./wasm-modules.js";
 
 const CLOCK_KHZ = 8000;                 // the toy's CPU runs at 8 MHz
 const KEY_A = 1, KEY_B = 2, KEY_C = 4;
 const PALETTE = [[206, 218, 176], [148, 164, 128], [84, 100, 82], [26, 32, 28]];
-const CONNECT_ICON = { tamago: 7, friends: 4 };   // the heart sending waves
+const CONNECT = { tamago: { icon: 7, menus: 11 }, friends: { icon: 4, menus: 8 } };   // the heart sending waves, and the number of the screen it opens
+// Where the game is, in its RAM: the screen, the step within it, and the arrows of the first and the second connection menu.
+const SCREEN = 0x22, STEP = 0x24, FIRST_ARROW = 0x1A4, SECOND_ARROW = 0x1B0, ROOM = 2, CLOCK = 3;
 // The characters of the Tama-Go by their species byte ($0310). Until 28 November this list was the figures' ids (3 Mametchi ... 14 Makiko), but the
 // species byte numbers the game's own characters, so every picture had the wrong name. Each number was drawn by the game on the PC and matched to the
 // Tamagotchi Wiki's Tama-Go sprites (TamaTown Tama-Go/Character list): babies, children, teens, then the adult boys, the adult girls and the seniors,
@@ -23,8 +27,8 @@ export const CHARACTERS = [
 ];
 // The picker's groups, as positions in its list (position 0 is "the same as my board's", then the characters above in order).
 export const CHARACTER_GROUPS = [["Your device's", 0, 1], ["Baby", 1, 3], ["Child", 3, 7], ["Teen", 7, 13], ["Adult", 13, 35], ["Senior", 35, 37]];
-const SPECIES_ADDRESS = 0x310;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const SPECIES_ADDRESS = 0x310, LINK_COUNT = 0x32B, MOST_LINKS = 5;
+const PRESS_MS = 400, DRAW_MS = 66;
 
 function wasiImports(getMemory) {
   const view = () => new DataView(getMemory().buffer);
@@ -51,7 +55,7 @@ const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0"
 export class TamagoPartner {
   static async create(wasmUrl = "wasm/tamago.wasm") {
     let memory;
-    const { instance } = await WebAssembly.instantiateStreaming(fetch(wasmUrl), wasiImports(() => memory));
+    const instance = await WebAssembly.instantiate(await wasmModule(wasmUrl), wasiImports(() => memory));
     memory = instance.exports.memory;
     instance.exports._initialize();
     return new TamagoPartner(instance.exports);
@@ -61,11 +65,14 @@ export class TamagoPartner {
     this.x = exports;
     this.canvas = null;
     this.started = false;
+    this.endClock = null;
+    this.onPacket = () => {};
   }
 
   // rom: the game file (the Tama-Go's 640 KB or the Friends' 768 KB); save: the board's <game>.sav or null; species: a character number from CHARACTERS
   // (null: the save's own; the Tama-Go only); friends: true for the Friends. Returns true when the save was taken.
   start(rom, save, species = null, friends = false) {
+    this.stop();
     this.friends = !!friends;
     const x = this.x;
     const romPtr = x.t_rom(), statePtr = x.t_state();      // (these may grow the module's memory: views are made after them)
@@ -79,6 +86,38 @@ export class TamagoPartner {
 
   run(ms) {                                  // emulated milliseconds, in pieces
     for (let left = ms; left > 0; left -= 50) this.x.t_run(Math.min(left, 50) * CLOCK_KHZ);
+  }
+
+  // Runs in real time from now on. onPacket gets what its game sends, as hex.
+  go(onPacket = () => {}) {
+    this.stop();
+    this.onPacket = onPacket;
+    this.lastTickAt = performance.now();
+    this.lastDraw = 0;
+    this.endClock = everyBeat(() => this.tick());
+  }
+
+  stop() {
+    if (this.endClock) this.endClock();
+    this.endClock = null;
+    this.keysUntil = 0;
+  }
+
+  // Presses a key while it runs in real time.
+  press(key) {
+    this.keys(key);
+    this.keysUntil = performance.now() + PRESS_MS;
+  }
+
+  tick() {
+    if (!this.endClock) return;
+    const now = performance.now();
+    if (this.keysUntil && now >= this.keysUntil) { this.keys(0); this.keysUntil = 0; }
+    this.run(Math.min(now - this.lastTickAt, 100));
+    this.lastTickAt = now;
+    let packet;
+    while ((packet = this.take())) this.onPacket(packet);
+    if (now - this.lastDraw > DRAW_MS) { this.lastDraw = now; this.draw(); }
   }
 
   keys(mask) { this.x.t_keys(mask); }
@@ -128,102 +167,95 @@ export class TamagoPartner {
     this.keys(key); this.run(hold); this.keys(0); this.run(after);
   }
 
+  // Presses a key until `there()` is true. (A toy in the middle of a movement misses a press now and then.)
+  tapUntil(there, key, after = 1500, most = 4) {
+    for (let i = 0; i < most && !there(); i++) this.tap(key, 400, after);
+  }
+
+  // The Friends counts its links and keeps its menu shut after the fifth. The count goes back to zero when it wakes up after a night.
+  usedUp() { return this.friends && new Uint8Array(this.x.memory.buffer, this.x.t_ram(), 0x400)[LINK_COUNT] >= MOST_LINKS; }
+
   // From wherever the toy is to the screen where it waits for the other one, and true when it is waiting (polling).
   // Tama-Go: Connection > TAMA-GO > GAME or VISIT (option "game" / "visit") > STAND BY.
   // Friends: the exchange icon, then VISIT BUMP > VISIT or HOST (option "visit": the board visits, so this one hosts; "host": the board hosts, so this one visits),
-  // or BFF BUMP (option "bff": the board takes the left half of the heart, this one the right half) > CONNECT.
+  // or BFF BUMP (option "bff": the board takes the left half of the heart, this one the right half; "bffleft", the other way round, is for a test that plays the board) > CONNECT.
   toStandBy(option) {
+    const ram = (address) => new Uint8Array(this.x.memory.buffer, this.x.t_ram(), 0x400)[address];
+    const { icon, menus } = CONNECT[this.friends ? "friends" : "tamago"], inMenus = () => ram(SCREEN) === menus;
     this.run(3000);
-    this.tap(KEY_C, 400, 1500);
-    const icon = CONNECT_ICON[this.friends ? "friends" : "tamago"];
-    for (let i = 0; i < 24; i++) {
-      this.tap(KEY_A, 400, 900);
-      const lit = this.iconLevels().findIndex((v) => v > 0);
-      if (lit === icon) break;
-    }
-    this.tap(KEY_B, 400, 1500);           // the connection menu
-    if (!this.friends) {
-      this.tap(KEY_B, 400, 1500);         // TAMA-GO: GAME / VISIT
-      if (option === "visit") this.tap(KEY_A, 400, 900);
-      this.tap(KEY_B, 400, 2000);         // STAND BY
-    } else if (option === "bff" || option === "bffleft") {
-      this.tap(KEY_A, 300, 700);          // BFF BUMP
-      this.tap(KEY_B, 400, 2500);         // SELECT (a heart in two halves)
-      if (option === "bff") this.tap(KEY_A, 300, 700);          // the right half ("bffleft", the left one, is for a test that plays the board)
-      this.tap(KEY_B, 400, 2500);
-    } else {
-      this.tap(KEY_A, 300, 700); this.tap(KEY_A, 300, 700);   // VISIT BUMP
-      this.tap(KEY_B, 400, 2500);         // VISIT / HOST
-      if (option === "visit") this.tap(KEY_A, 300, 700);       // the board visits: this one is the host
-      this.tap(KEY_B, 400, 2500);         // CONNECT
-    }
+    // The save can be from the middle of a menu, a game or a link: often the board is on its connection screen already.
+    // C goes back a step at a time, to the room with no icon lit, but from the clock only B does; a game comes to its end by itself.
+    const home = () => ram(SCREEN) === ROOM && this.iconLevels().slice(0, 9).every((v) => v === 0);   // (the tenth is the Tamagotchi's call)
+    for (let i = 0; i < 40 && !home(); i++) this.tap(ram(SCREEN) === CLOCK ? KEY_B : KEY_C, 400, 1500);
+    this.tapUntil(() => this.iconLevels()[icon] > 0, KEY_A, 900, 24);
+    this.tapUntil(() => inMenus(), KEY_B);
+    if (!inMenus()) return false;                                                   // (asleep or ill it does not want to; see also usedUp)
+    const first = this.friends ? (option.startsWith("bff") ? 1 : 2) : 0;            // TAMA-GO; the Friends: BFF BUMP or VISIT BUMP
+    this.tapUntil(() => ram(FIRST_ARROW) === first, KEY_A, 900);
+    this.tapUntil(() => inMenus() && ram(STEP) > 0, KEY_B);
+    const second = option === "visit" || option === "bff" ? 1 : 0;                  // GAME / VISIT; the Friends: VISIT / HOST or the halves of the heart
+    this.tapUntil(() => ram(SECOND_ARROW) === second, KEY_A, 900);
+    this.tapUntil(() => this.polling(), KEY_B, 2000);                               // STAND BY; the Friends: CONNECT
     this.run(1000);
+    while (this.take());   // (a save from a link screen: what it still sent from there is not for the board)
     return this.polling();
   }
 }
 
-// Runs the link until stopped. `link` is the page's SerialLink (the caller holds it exclusively), `partner` a started TamagoPartner.
-// callbacks: log(text, kind), status(text), stopped() -> bool. Returns a short text saying how it ended.
-export async function runTamagoLink({ link, partner, option, log, status, stopped, boardWaitMs = 120000 }) {
-  const friends = partner.friends;
-  const what = friends ? "Friends" : "Tama-Go";
+// The way to the connection screen on the device, in its menus' own words.
+export function wayToTamagoLink(friends, option) {
+  if (!friends) return `Connection, TAMA-GO, ${option === "visit" ? "VISIT" : "GAME"}`;
+  if (option === "bff") return "the heart with waves, BFF BUMP, the left half of the heart";
+  return `the heart with waves, VISIT BUMP, ${option === "visit" ? "VISIT" : "HOST"}`;
+}
+
+// The last answer of an exchange, in either direction. Tama-Go packets: C2 00 -> C2 01, then C2 1x -> C2 1x+1 (10 and 12: games, 14: a visit). The Friends' messages:
+// F0 00 -> F0 01, then F0 04 -> F0 05 (a visit) or F0 06 -> F0 07 (BFF); these can be cut into several lines. A message is F0, its kind, a length, 01, its kind once
+// more and then the sender's ID.
+const LAST_ANSWER = { tamago: /(^| )c21[13579bdf]/, friends: /f005..0105|f007..0107/ };
+
+// Links the board with `partner` until the exchange is over. `link` is the page's SerialLink (the caller holds it exclusively); makeReady() starts the partner from the
+// save again and puts it on its connection screen, where it stands still until the board is on its own. After a link that failed it waits for the next try.
+// callbacks: log(text, kind), onWaiting(failed before: true or false), onLinking(), stopped(). Returns true when they have linked, false when stopped.
+export async function runTamagoLink({ link, partner, makeReady, log, onWaiting, onLinking, stopped }) {
+  const what = partner.friends ? "Friends" : "Tama-Go";
   await link.write("Y1\n");
   const on = await link.waitForLine(/\[tglink\] (on|not for this game|off)/, 3000);
   if (!on || on[1] !== "on") throw new Error(`This device's firmware does not have the ${what} link (or it is not playing the ${what}). Update the firmware.`);
-  const where = friends
-    ? (option === "bff" ? "the heart-with-waves icon, BFF BUMP (take the left half of the heart: just press B), then CONNECT"
-      : `the heart-with-waves icon, VISIT BUMP, ${option === "visit" ? "VISIT" : "HOST"}, then CONNECT`)
-    : `Connection, TAMA-GO, ${option === "visit" ? "VISIT" : "GAME"} and STAND BY`;
-  let boardPolling = false, sent = 0, received = 0, started = false;
+  const give = (packet) => {   // what the board sent goes to the other toy, when that is listening
+    if (partner.polling()) partner.give(packet);
+    log(`your device -> other toy ${packet.slice(0, 16)}${packet.length > 16 ? "..." : ""}${partner.polling() ? "" : " (not waiting: dropped)"}`, "dev");
+  };
   try {
-    // 1. the person puts the board on its waiting screen (the board says so with "[tglink] polling 1")
-    status("waiting for your device to be on its waiting screen");
-    log(`On your device open ${where} and stay there.`);
-    const waitEnd = performance.now() + boardWaitMs;
-    while (!boardPolling && !stopped() && performance.now() < waitEnd) {
-      const line = await link.readLine(150);
-      if (line && /\[tglink\] polling 1/.test(line)) boardPolling = true;
-      else if (line) log(line, "dev");
-      partner.draw();
-    }
-    if (stopped()) return "Stopped.";
-    if (!boardPolling) return `Your device was not on its waiting screen within ${boardWaitMs / 1000} seconds: stopped.`;
-    log("The device is waiting for the link.", "ok");
-    // 2. the pretend toy goes to its waiting screen as well (faster than real time: the board is waiting)
-    status(`taking the other ${what} to its waiting screen`);
-    if (!partner.toStandBy(option)) return `The other ${what} could not get to its waiting screen (is its Tamagotchi asleep or sick?): stopped.`;
-    partner.draw();
-    // 3. real time from here (the Tama-Go's pretend toy starts the exchange with B; the Friends start by themselves), packets cross
-    status("linking");
-    let last = performance.now(), pressedAt = 0, keyDown = false, lastDraw = 0;
-    while (!stopped()) {
-      const now = performance.now();
-      partner.run(Math.min(now - last, 100));
-      last = now;
-      if (!friends && !started && !pressedAt && partner.polling() && boardPolling) { partner.keys(KEY_B); keyDown = true; pressedAt = now; }
-      if (keyDown && now - pressedAt > 400) { partner.keys(0); keyDown = false; }
-      let packet;
-      while ((packet = partner.take())) {   // what the pretend toy sent goes to the board
-        await link.write("Z" + packet + "\n");
-        sent++; started = true;
-        log("other toy -> your device " + packet.slice(0, 16) + (packet.length > 16 ? "..." : ""), "dev");
+    for (let failed = false; !stopped(); failed = true) {
+      makeReady();
+      onWaiting(failed);
+      let linking = false, over = false, sent = "", received = "";
+      while (!over && !stopped()) {
+        const line = await link.readLine(100);
+        if (!line) continue;
+        const packet = line.match(/\[tglink\] tx ([0-9a-f]+)/), polling = line.match(/\[tglink\] polling (\d)/);
+        if (!packet && !polling) { log(line, "dev"); continue; }
+        if (!linking && (packet || polling[1] === "1")) {   // the board has come to its connection screen: the other one goes on from here in real time
+          linking = true;
+          onLinking();
+          partner.go((data) => {
+            sent += data + " ";
+            log(`other toy -> your device ${data.slice(0, 16)}${data.length > 16 ? "..." : ""}`, "dev");
+            link.write("Z" + data + "\n").catch(() => {});
+          });
+          if (!partner.friends) partner.press(KEY_B);   // (one of two Tama-Go has to press B; the Friends start by themselves)
+        }
+        if (packet) { received += packet[1] + (partner.friends ? "" : " "); give(packet[1]); }
+        if (polling && polling[1] === "0") over = linking;
       }
-      for (;;) {                            // what the board sent goes to the pretend toy; its other lines go to the log
-        const line = await link.readLine(0);
-        if (line === null) break;
-        const m = line.match(/\[tglink\] tx ([0-9a-f]+)/);
-        if (m) {
-          if (partner.polling()) { partner.give(m[1]); received++; started = true; log("your device -> other toy " + m[1].slice(0, 16) + (m[1].length > 16 ? "..." : ""), "dev"); }
-          else log("data from your device dropped: the other toy is not waiting", "dev");
-        } else if (/\[tglink\] polling (\d)/.test(line)) boardPolling = line.endsWith("1");
-        else if (line) log(line, "dev");
-      }
-      if (now - lastDraw > 66) { lastDraw = now; partner.draw(); status(`linking: ${sent} to the device, ${received} from it`); }
-      if (partner.crashed()) return `The other ${what} stopped on an unknown opcode.`;
-      await sleep(4);
+      const last = LAST_ANSWER[partner.friends ? "friends" : "tamago"];
+      if (over && (last.test(received) || last.test(partner.friends ? sent.replace(/ /g, "") : sent))) return true;
+      partner.stop();
     }
-    return started ? `The link ran (${sent} sent to the device, ${received} from it). Stopped.` : "Stopped.";
+    return false;
   } finally {
+    partner.onPacket = () => {};
     try { await link.write("Y0\n"); } catch (e) { /* the device is gone */ }
   }
 }

@@ -6,9 +6,9 @@
 import { Partner, CHARACTERS, GAME_PLUS_COLOR, GAME_ID_L, GAME_PS } from "./partner.js";
 import { PS_ROM_NAMES } from "./ps-characters.js";
 import { IDL_BY_ID, IDL_GROUPS } from "./idl-characters.js";
-import { waitForWaitingScreen, enterBridgeMode, leaveBridgeMode, relay } from "./partner-link.js";
+import { BoardLink, showsWaiting } from "./partner-link.js";
 import { characterSheet } from "./character-art.js";
-import { TamagoPartner, runTamagoLink, CHARACTERS as TAMAGO_CHARACTERS, CHARACTER_GROUPS as TAMAGO_GROUPS } from "./tamago-link.js";
+import { TamagoPartner, runTamagoLink, wayToTamagoLink, CHARACTERS as TAMAGO_CHARACTERS, CHARACTER_GROUPS as TAMAGO_GROUPS } from "./tamago-link.js";
 import { disconnectBoard, setAfterConnect, setProgress, runJob } from "./files.js";
 import { crc32 } from "./checksums.js";
 
@@ -32,8 +32,8 @@ function isTamagoKind(f) {
   return kind === "tamago" || kind === "friends";
 }
 const GAME_TAMA_GO = 3;   // (the Tama-Go has no number in partner.js: its pretend toy is tamago-link.js)
-const NO_LINK_MS = 60000;  // a link that has not started by then is given up
-const state = { tgSpecies: 0, idlSpecies: IDL_BY_ID.indexOf("Mametchi"), psCount: 1, psSpecies: [PS_ROM_NAMES.indexOf("Mametchi"), PS_ROM_NAMES.indexOf("Memetchi"), PS_ROM_NAMES.indexOf("Kuchipatchi")], psNames: loadPsNames(), idlName: loadIdlName(), partnerPool: [], muted: [], species: CHARACTERS.indexOf("Memetchi"), partnerRun: null, partnerRom: null, partner: null, link: null, board: null, listing: null, busy: false };
+const PLAY_ON_MS = 15 * 60 * 1000;   // after a link the other Tamagotchis play on for so long
+const state = { tgSpecies: 0, idlSpecies: IDL_BY_ID.indexOf("Mametchi"), psCount: 1, psSpecies: [PS_ROM_NAMES.indexOf("Mametchi"), PS_ROM_NAMES.indexOf("Memetchi"), PS_ROM_NAMES.indexOf("Kuchipatchi")], psNames: loadPsNames(), idlName: loadIdlName(), muted: [], species: CHARACTERS.indexOf("Memetchi"), partnerRun: null, partnerRom: null, link: null, board: null, listing: null, busy: false };
 
 // ---- small helpers ----------------------------------------------------------------------------------------------------------
 
@@ -118,6 +118,7 @@ $("progressDialog").addEventListener("cancel", (event) => event.preventDefault()
 window.addEventListener("beforeunload", (event) => {
   if (state.busy) { event.preventDefault(); event.returnValue = ""; }
 });
+window.addEventListener("pagehide", () => { if (state.leaveLink) state.leaveLink(); });   // gone in the middle of a link: the device should not stay in USB link mode
 
 // Runs `work` as the only thing happening: buttons off, progress dialog on (when a title is given).
 async function busy(title, work) {
@@ -301,8 +302,8 @@ function psGuestNames(characters) {   // distinct names even when the same chara
 }
 
 const NOTES = {
-  [GAME_TAMA_GO]: "Choose Game or Visit, pick a Tamagotchi character to link with, press Start link, then stay on the stand-by screen on your device.",
-  [GAME_PLUS_COLOR]: "Pick a Tamagotchi character to link with, stay on the Waiting... screen on your device (Link, Tamagotchi Color), then press Start link.",
+  [GAME_TAMA_GO]: "Choose Game or Visit, pick a Tamagotchi character to link with, press Start link, then go to the stand-by screen on your device (Connection, TAMA-GO, GAME or VISIT).",
+  [GAME_PLUS_COLOR]: "Pick a Tamagotchi character to link with, press Start link, then go to the Waiting... screen on your device (Link, Tamagotchi Color).",
   [GAME_ID_L]: "Pick a Tamagotchi character to link with, press Start link, then go to the stand-by screen on your device (Link, iDL, Play).",
 };
 
@@ -382,29 +383,6 @@ function muteButton(device) {
   return button;
 }
 
-// How far a link has got, 0 to 1. A complete P's link moves about 13.5 thousand bytes from each friend and, back to it, 25 thousand (one friend), 30 thousand (two) or
-// 34.6 thousand (three) bytes. A Plus Color visit is one way: the other one hears 178 pulses (measured with two modules linked to each other). The iD L's size was
-// never measured to the end: it starts from a guess near the P's (the same engine) and each link that runs its course keeps its real total in this browser.
-const PS_BYTES_TO_FRIEND = { 1: 25232, 2: 30456, 3: 34552 };
-const PLUS_COLOR_PULSES = 178;
-const IDL_BYTES_GUESS = 38000;
-const linkedBytes = (partners) => partners.reduce((n, p) => n + p.x.p_dbg(10) + p.x.p_dbg(11) + p.x.p_dbg(12) + p.x.p_dbg(13), 0);
-function idlBytesExpected() {
-  try { return Number(localStorage.getItem("idlLinkBytes")) || IDL_BYTES_GUESS; } catch { return IDL_BYTES_GUESS; }
-}
-function idlBytesLearn(total) {   // a link that ran its course: its total, for the next bar
-  if (total > 2000) try { localStorage.setItem("idlLinkBytes", String(total)); } catch { /* not kept */ }
-}
-function linkFraction(partners, game, count) {
-  if (game === GAME_PLUS_COLOR) return Math.min(0.99, partners[0].x.p_dbg(11) / PLUS_COLOR_PULSES);
-  if (game === GAME_ID_L) return Math.min(0.97, linkedBytes(partners) / idlBytesExpected());
-  if (game !== GAME_PS) return null;
-  const expected = 13500 + (PS_BYTES_TO_FRIEND[count] || 34552);
-  let done = 0;
-  for (const p of partners) done += Math.min(p.x.p_dbg(12), 13500) + Math.min(p.x.p_dbg(13), PS_BYTES_TO_FRIEND[count] || 34552);
-  return Math.min(0.99, done / (partners.length * expected));
-}
-
 // The Tama-Go: a pretend one made of the same game file and a copy of the board's save, linked to the board by packets (tamago-link.js).
 async function startTamagoLink() {
   const board = state.board;
@@ -423,194 +401,265 @@ async function startTamagoLink() {
   }
   let save = null;
   await busy("Copying the Tamagotchi's save from the device", async () => {
+    // The device saves once a minute. Now it does so at once, and the other one is your Tamagotchi as it is at this moment. (On the game's start screen it says nothing to
+    // this: the last save is the one to take.)
+    await state.link.exclusive(async () => { await state.link.write("S\n"); await state.link.waitForLine(/^\[tamago\] (saved|can't write)/, 2500); });
     save = await newestSave(board, romFile.path, (fraction) => progressUi.set(fraction));
     return true;
   });
+  const what = friends ? "Friends" : "Tama-Go";
+  if (!save) { problem(`There is no save of your ${what} on the card yet, and the other one is made from it. Your device saves every minute: try again in a moment.`); return; }
   const option = document.querySelector(`input[name="${friends ? "fgMode" : "tgMode"}"]:checked`).value;
+  const link = state.link, way = wayToTamagoLink(friends, option);
+  const run = { stopped: false, stop() { run.stopped = true; link.wake(); } };
+  let partner = null, linked = false, outcome = "Stopped.";
+  state.partnerRun = run;
+  state.leaveLink = () => { if (!link.closed) link.write("Y0\n").catch(() => {}); };
   $("partnerWindow").hidden = true;
-  let stop;
-  const done = new Promise((resolve) => { stop = resolve; });
-  state.partnerRun = { stop };
-  $("partnerStatus").textContent = "starting";
-  let outcome = "Stopped.";
-  await busy(null, async () => {
+  showProgress(null);
+  say("Getting ready");
+  await busy(null, () => link.exclusive(async () => {
     try {
-      const partner = state.tamagoPartner || (state.tamagoPartner = await TamagoPartner.create());
+      partner = await TamagoPartner.create();
+      state.partners = [partner];
       const species = !friends && state.tgSpecies ? TAMAGO_CHARACTERS[state.tgSpecies - 1][0] : null;   // the picker's entry 0 is "the same as the board's", then TAMAGO_CHARACTERS in order
-      const took = partner.start(state.tamagoRom, save, species, friends);
+      await new Promise((resolve) => setTimeout(resolve));   // (the page can draw before the other one is made)
+      const makeReady = () => {
+        if (!partner.start(state.tamagoRom, save, species, friends)) throw new Error(`The save of your ${what} could not be read.`);
+        if (!partner.toStandBy(option)) throw new Error(partner.usedUp()
+          ? "Your Tamagotchi has linked five times since it woke up, and the Friends allows no more than that. It can link again after a night's sleep. The hearts under its clock show how many links it has left."
+          : `The other ${what} did not get to its connection screen. It is a copy of your Tamagotchi: is yours asleep, ill or not hatched yet? Look after it and try again.`);
+        partner.draw();
+      };
+      makeReady();
       const index = TAMAGO_CHARACTERS.findIndex((c) => c[0] === partner.species()) + 1;   // (0: not in the list, shown as "?")
-      const character = friends ? "Tamagotchi Friends" : (TAMAGO_CHARACTERS.find((c) => c[0] === partner.species()) || [0, "character " + partner.species()])[1];
-      $("partnerWindowName").textContent = character;
+      $("partnerWindowName").textContent = friends ? "Tamagotchi Friends" : (TAMAGO_CHARACTERS[index - 1] || [0, `character ${partner.species()}`])[1];
       $("partnerWindowArt").replaceChildren(...(friends ? [] : [charArt(GAME_TAMA_GO, index, true)]));
       $("partnerMuteSlot").replaceChildren();
       $("partnerExtra").replaceChildren();
-      $("partnerWindow").hidden = false;
-      if (took) log(`The other ${friends ? "Friends" : "Tama-Go"} starts from a copy of your device's save${friends ? "" : `, as ${character}`}.`, "ok");
-      else problem(`No usable save was found: the other ${friends ? "Friends" : "Tama-Go"} starts like a new one and cannot link until it has a Tamagotchi.`);
       partner.canvas = $("partnerScreen");
       partner.draw();
-      let ended = false;
-      done.then(() => { ended = true; });
-      await state.link.exclusive(async () => {
-        outcome = await runTamagoLink({ link: state.link, partner, option, log, status: (text) => { $("partnerStatus").textContent = text; }, stopped: () => ended });
+      $("partnerWindow").hidden = false;
+      let made = true;
+      linked = await runTamagoLink({
+        link, partner, log,
+        makeReady() { if (made) made = false; else makeReady(); },   // (it was made just now)
+        onWaiting(failed) {
+          if (failed) log("The link failed.", "err");
+          say(failed ? `The link failed. To try again, go to ${way} on your device.` : `Waiting for your device: go to ${way}.`);
+        },
+        onLinking() { say("Linking"); log("The link has started.", "ok"); },
+        stopped: () => run.stopped,
       });
-      log(outcome, "ok");
+      if (linked) { outcome = "Linked. The other Tamagotchi keeps playing: press Stop to close it."; log("Linked.", "ok"); }
     } catch (error) {
-      outcome = `The link failed: ${error.message}`;
-      throw error;
+      if (!link.closed) { outcome = `The link failed: ${error.message}`; throw error; }
+      outcome = "The device was unplugged.";
     } finally {
-      state.partnerRun = null;
-      $("partnerStatus").textContent = outcome;
-      render();
+      if (partner && !linked) partner.stop();
+      state.partnerRun = state.leaveLink = null;
+      say(outcome);
+      if (!linked) log(outcome);
     }
-  });
+  }));
+  if (linked) playOn([partner]);
+  render();
+}
+
+// The way to the link screen on the device, in its menus' own words.
+const WAY_TO_LINK = {
+  [GAME_PLUS_COLOR]: "Link, Tamagotchi Color",
+  [GAME_ID_L]: "Link, iDL, Play",
+  [GAME_PS]: "Link, Tama P's, Play, Invite, the friends and a game",
+};
+
+function say(text) {
+  if ($("partnerStatus").textContent !== text) $("partnerStatus").textContent = text;
+}
+
+function showProgress(fraction) {   // null: none
+  $("partnerProgress").hidden = fraction === null;
+  if (fraction !== null) $("partnerProgress").value = Math.round(100 * fraction);
+}
+
+// The windows of the other Tamagotchis: screen, picture and name of each. The first one has its place on the page, the P's other friends get a small one each below it.
+function makeWindows(game, cast) {
+  $("partnerWindowName").textContent = cast[0].title;
+  $("partnerWindowArt").replaceChildren(charArt(game, cast[0].character, true));
+  $("partnerMuteSlot").replaceChildren(muteButton(0));
+  $("partnerWindow").hidden = true;
+  $("partnerExtra").replaceChildren(...cast.slice(1).map((who, i) => {
+    const box = document.createElement("div");
+    box.className = "linkwindow";
+    box.hidden = true;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 128;
+    const text = document.createElement("div"), name = document.createElement("b");
+    name.textContent = who.title;
+    text.append(name, document.createElement("br"), muteButton(i + 1));
+    box.append(canvas, charArt(game, who.character, true), text);
+    return box;
+  }));
+  return [$("partnerWindow"), ...$("partnerExtra").children];
+}
+
+// After a link the other Tamagotchis play on (their games go on after the exchange), with nothing connected to them, until Stop or the next link.
+function playOn(partners) {
+  const run = {
+    stop(text = "Stopped.") {
+      clearTimeout(timer);
+      if (state.partnerRun !== run) return;
+      state.partnerRun = null;
+      for (const p of partners) { p.stop(); p.draw(); }
+      say(text);
+      render();
+    },
+  };
+  const timer = setTimeout(() => run.stop(), PLAY_ON_MS);
+  state.partnerRun = run;
+  render();
 }
 
 async function startPartner() {
+  if (state.busy) return;
+  if (state.partnerRun) state.partnerRun.stop("");   // (the ones of the last link)
   $("multi-message").textContent = "";   // (what kept the last link from working)
   if (state.listing && state.listing.files.some((f) => isPlaying(f) && isTamagoKind(f))) return startTamagoLink();
   const audio = partnerAudio();
-  const board = state.board;
   // The pretend Tamagotchi has to play exactly the game file the board is playing (another version of the game cannot link with it).
   const romFile = (state.listing ? state.listing.files : []).find((f) => isPlaying(f));
   const game = romFile ? partnerGameOf(romFile) : undefined;
-  if (!board || !romFile || game === undefined) { problem("Your device has to be playing Plus Color, iD L, iD L E, P's, Tama-Go or Friends."); return; }
-  const species = game === GAME_PLUS_COLOR ? state.species : game === GAME_ID_L ? state.idlSpecies : null;   // not for P's yet
-  const count = game === GAME_PS ? state.psCount : 1;
-  const guestNames = game === GAME_PS ? psGuestNames(state.psSpecies.slice(0, count)) : [];
-  const name = game === GAME_PLUS_COLOR ? CHARACTERS[species] : game === GAME_ID_L ? (state.idlName ? `${IDL_BY_ID[species]} (${state.idlName.toLowerCase()})` : IDL_BY_ID[species]) : `${PS_ROM_NAMES[state.psSpecies[0]]} (${guestNames[0].trim().toLowerCase()})`;   // (P's: this window is the first friend, the others get their own)
+  if (!state.board || !romFile || game === undefined) { problem("Your device has to be playing Plus Color, iD L, iD L E, P's, Tama-Go or Friends."); return; }
+  await copyForLink(romFile);
+  if (!state.partnerRom) return;
 
-  // The pretend Tamagotchi plays the same game file as the board (it is not part of this page). It is copied from the card once and kept
-  // in this browser, so later links, reconnects and reloads do not copy it again; Forget the copy when the game on the card changes.
-  if (state.partnerRomPath !== romFile.path) { state.partnerRom = null; state.partnerRomPath = romFile.path; }   // (a copy of another game: not this one)
-  if (!state.partnerRom) state.partnerRom = await gameCopy.get(romFile);
-  if (!state.partnerRom) {
-    const ok = await busy(`Copying ${baseName(romFile.path)} from the device (once)`, async () => {
-      state.partnerRom = await board.download(romFile.path, (done, total) => progressUi.set(done / total, `${megabytes(done)} of ${megabytes(total)}`));
-      await gameCopy.put(romFile, state.partnerRom);
-      return true;
-    });
-    if (!ok) return;
-  }
+  // Who comes: the P's have three ready, whatever was picked, as the device decides how many it invites. Those it does not invite never show.
+  const names = game === GAME_PS ? psGuestNames(state.psSpecies) : [];
+  const cast = game === GAME_PS ? state.psSpecies.map((character, i) => ({ character, place: i, name: names[i], title: `${PS_ROM_NAMES[character]} (${names[i].trim().toLowerCase()})` }))
+    : game === GAME_ID_L ? [{ character: state.idlSpecies, name: state.idlName, title: state.idlName ? `${IDL_BY_ID[state.idlSpecies]} (${state.idlName.toLowerCase()})` : IDL_BY_ID[state.idlSpecies] }]
+    : [{ character: state.species, title: CHARACTERS[state.species] }];
+  const link = state.link, board = new BoardLink(link, game, (line) => log(line, "dev"));
+  const run = { stopped: false, stop() { run.stopped = true; link.wake(); } };
+  const stopped = () => run.stopped;
+  const way = WAY_TO_LINK[game];
+  const playSound = (p, i) => { if (!p.sound) p.setSound(audio && !state.muted[i] ? audio : null); };
+  let partners = [], onScreen = false, linked = false;
+  let outcome = "Stopped.";   // what the window says once the link is over: it stays, so the character does not vanish
 
-  let stop;
-  const done = new Promise((resolve) => { stop = resolve; });
-  state.partnerRun = { stop };
-  $("partnerExtra").replaceChildren();
-  $("partnerWindowName").textContent = name;
-  $("partnerWindowArt").replaceChildren(charArt(game, game === GAME_PS ? state.psSpecies[0] : species, true));
-  $("partnerProgress").hidden = true;
-  $("partnerWindow").hidden = false;
-  $("partnerStatus").textContent = "starting";
-  let outcome = "Stopped.";  // what the window says once the link is over: it stays, so the character does not vanish
-  let keepPlaying = false;   // after a link that ran its course the pretend Tamagotchi carries on (its game goes on after the exchange) until Stop
-  await busy(null, async () => {
-    const link = state.link;
-    let partner = null, partners = [], inBridge = false;
+  state.partnerRun = run;
+  state.leaveLink = () => board.leave();
+  const windows = makeWindows(game, cast);
+  showProgress(null);
+  say("Getting ready");
+  await busy(null, () => link.exclusive(async () => {
     try {
-      await link.exclusive(async () => {
-        for (let i = 0; i < count; i++) {   // one pretend Tamagotchi per friend the board invites (each its own copy of the game, with its own name)
-          const p = state.partnerPool[i] || (state.partnerPool[i] = await Partner.create());
-          p.start(state.partnerRom, game === GAME_PS ? null : species, game, { name: game === GAME_ID_L ? state.idlName : guestNames[i], species: game === GAME_PS ? state.psSpecies[i] : undefined });
-          partners.push(p);
-        }
-        partner = state.partner = partners[0];
+      await board.open();
+      for (let failed = false; !stopped() && !link.closed; failed = true) {
+        partners = await makePartners(game, cast, stopped);
+        if (!partners) break;
         state.partners = partners;
-        partner.canvas = $("partnerScreen");
-        partner.draw();
-        $("partnerMuteSlot").replaceChildren(muteButton(0));
-        for (let i = 1; i < partners.length; i++) {   // the other friends get a small window each below the first
-          const box = document.createElement("div");
-          box.className = "linkwindow";
-          const canvas = document.createElement("canvas");
-          canvas.width = canvas.height = 128;
-          const text = document.createElement("div");
-          const title = document.createElement("b");
-          title.textContent = `${PS_ROM_NAMES[state.psSpecies[i]]} (${guestNames[i].trim().toLowerCase()})`;
-          text.append(title, document.createElement("br"), muteButton(i));
-          box.append(canvas, charArt(GAME_PS, state.psSpecies[i], true), text);
-          $("partnerExtra").appendChild(box);
-          partners[i].canvas = canvas;
-          partners[i].draw();
-        }
-        log(game === GAME_ID_L ? "On your device open Link, then iDL, then Play, and stay on its STAND BY screen (it only lasts about nine seconds)."
-            : game === GAME_PS ? `Go to the connection screen on your device in the next ${NO_LINK_MS / 1000} s: Link, Tama P's, Play, Invite, choose ${count} friend${count > 1 ? "s" : ""} and a game. When it says "PRESS B WHEN READY!" press B yourself (the page does not touch the device's buttons).`
-            : "On your device open Link, then Tamagotchi Color, and stay on its \"Waiting...\" screen.");
-        let ended = false;
-        done.then(() => { ended = true; });
-        const there = await waitForWaitingScreen(link, {
-          cancelled: () => ended,
-          timeoutMs: NO_LINK_MS,
-          steadyChecks: game === GAME_PS ? 4 : 1,   // the P's invitation menus pass through screens that look like its ready screen
-          onTick: (seconds) => { $("partnerStatus").textContent = `waiting for your device to be on ${game === GAME_ID_L ? "Link > iDL > Play > STAND BY" : game === GAME_PS ? `Link > Tama P's > Play > Invite > ${count} friend${count > 1 ? "s" : ""} > a game > PRESS B WHEN READY!` : "Link > Tamagotchi Color > Waiting..."} (${seconds} s)`; if (game === GAME_PS) $("partnerStatus").textContent = `Go to the connection screen on your device now: ${seconds} s left (Link > Tama P's > Play > Invite > ${count} friend${count > 1 ? "s" : ""} > a game)`; },
-        });
-        if (!there) {
-          outcome = ended ? "Stopped." : `Your device was not on its Link "Waiting..." screen within ${NO_LINK_MS / 1000} seconds: stopped.`;
-          log(outcome, ended ? undefined : "err");
-          return;
-        }
-        log("The device is waiting for a link.");
-        if (game !== GAME_PLUS_COLOR) for (const p of partners) p.enterLinkScreen(game);   // the iD L's STAND BY only lasts about nine seconds, and the P's guests wait for the invitation: they go there now
-        await enterBridgeMode(link, game);
-        inBridge = true;
-        for (const p of partners) p.go();
-        partners.forEach((p, i) => p.setSound(audio && !state.muted[i] ? audio : null));
-        $("partnerStatus").textContent = "linking";
-        log(`Linking your device with ${game === GAME_PS ? guestNames.map((n, i) => `${PS_ROM_NAMES[state.psSpecies[i]]} (${n.trim().toLowerCase()})`).join(", ") : name}.`, "ok");
-        // B on "Waiting..." starts the exchange. The P's host shows "POINT AT TAMAGOTCHI YOU WANT TO INVITE" until the guest has answered over the link, then
-        // "PRESS B WHEN READY!": a B before that does nothing, so it is pressed every few seconds until the exchange has begun.
-        // (With P's the page leaves the board's keys to the person: they press B themselves once the board says "PRESS B WHEN READY!".)
-        if (game !== GAME_PS) setTimeout(() => { if (state.partnerRun && !partners.some((p) => p.linkStarted())) link.write("b").catch(() => {}); }, 1500);
-        const beganAt = performance.now();
-        let started = false, quietSince = 0, finished = false;
-        const finish = (text, kind) => { if (!finished) { finished = true; outcome = text; log(text, kind); stop(); } };
-        await relay(link, partners, done,
-          (counts) => {
-            const now = performance.now();
-            if (now - (counts.lastTiming || 0) > 2000) { counts.lastTiming = now; log(partner.timing(), "dev"); (window.psTimeline = window.psTimeline || []).push([Math.round(now / 1000), ...partners.map((p) => [p.x.p_dbg(12), p.x.p_dbg(13), Math.round(p.x.p_time() * 10) / 10, p.x.p_window_open(), p.held])]); }   // (window.psTimeline: seconds, then each friend's IR bytes sent / received, for looking at a link afterwards)
-            if (!started && partners.some((p) => p.linkStarted())) { started = true; log("The link has started.", "ok"); }
-            const startLimit = game === GAME_PS ? 2 * NO_LINK_MS : NO_LINK_MS;
-            if (!started && now - beganAt > startLimit) finish(`No link started within ${startLimit / 1000} seconds: stopped.`, "err");
-            if (started) {  // the game closes its link window a few seconds after the exchange goes quiet
-              if (partners.some((p) => p.linkBusy())) quietSince = 0;
-              else if (!quietSince) quietSince = now;
-              else if (now - quietSince > 10000) { keepPlaying = true; if (game === GAME_ID_L) idlBytesLearn(linkedBytes(partners)); finish("The link is over. The other Tamagotchi keeps playing: press Stop to close it.", "ok"); }
-            }
-            const fraction = started ? linkFraction(partners, game, count) : null;   // how much of the exchange has gone by (null: not known)
-            const bar = $("partnerProgress");
-            bar.hidden = fraction === null;   // no known length (the iD L, the Tama-Go): no bar, the status line counts instead
-            if (fraction !== null) bar.value = Math.round(100 * fraction);
-            $("partnerStatus").textContent = !started ? "linking: waiting for the game to start the exchange" : fraction === null ? `linking: ${partners.reduce((n, p) => n + p.x.p_dbg(10) + p.x.p_dbg(11) + p.x.p_dbg(12) + p.x.p_dbg(13), 0)} bytes exchanged so far` : `linking: ${Math.round(100 * fraction)}%`;
+        partners.forEach((p, i) => { p.canvas = windows[i].querySelector("canvas"); p.draw(); windows[i].hidden = i > 0 && i >= state.psCount; });
+        const waiting = failed ? `The link failed. To try again, go to ${way} on your device.` : `Waiting for your device: go to ${way}.`;
+        say(waiting);
+        const call = await board.waitForCall({
+          stopped,
+          pressB: game !== GAME_PS,   // (P's: the owner presses B)
+          onScreen(there) {
+            onScreen = there;
+            say(!there ? waiting : game === GAME_PS ? "Press B on your device." : "Linking");
           },
-          (line) => log(line, "dev"),
-          { names: guestNames });
-      });
+        });
+        if (!call) break;
+        onScreen = true;
+        log("The link has started.", "ok");
+        const result = await board.exchange(partners, call, {
+          stopped,
+          onStart() { partners.forEach((p, i) => { if (!windows[i].hidden) playSound(p, i); }); },
+          onFound(invited) {   // P's: the page shows as many as the device has invited
+            partners.forEach((p, i) => {
+              windows[i].hidden = !invited.includes(p);
+              if (!windows[i].hidden) playSound(p, i);
+            });
+            partners = invited;
+            if (invited.length > state.psCount) {
+              state.psCount = invited.length;
+              document.querySelector(`input[name="psCount"][value="${state.psCount}"]`).checked = true;
+              renderPanel(GAME_PS);
+            }
+          },
+          onProgress(fraction) {
+            showProgress(fraction);
+            say(`Linking: ${Math.floor(100 * fraction)}%`);
+          },
+          onLinked() {
+            linked = true;
+            onScreen = false;
+            showProgress(null);
+            outcome = partners.length > 1 ? "Linked. The other Tamagotchis keep playing: press Stop to close them." : "Linked. The other Tamagotchi keeps playing: press Stop to close it.";
+            say(outcome);
+            log("Linked.", "ok");
+          },
+        });
+        for (const p of partners) log(p.timing(), "dev");
+        showProgress(null);
+        if (result !== "failed") break;
+        onScreen = false;
+        log("The link failed.", "err");
+        say(`The link failed. To try again, go to ${way} on your device.`);
+        await board.again();
+      }
+      if (link.closed && !linked) outcome = "The device was unplugged.";
     } catch (error) {
-      outcome = `The link failed: ${error.message}`;
-      throw error;
+      if (!link.closed) { outcome = `The link failed: ${error.message}`; throw error; }
+      outcome = "The device was unplugged.";
     } finally {
-      if (!keepPlaying) for (const p of partners) { p.stop(); p.draw(); }
-      if (inBridge && !link.closed) await leaveBridgeMode(link);
+      if (!linked) for (const p of state.partners || []) { p.stop(); p.draw(); }
+      state.leaveLink = null;
+      await board.close(onScreen && game !== GAME_PS);   // (the page never presses the P's buttons)
       state.partnerRun = null;
-      $("partnerProgress").hidden = true;
-      $("partnerStatus").textContent = outcome;
-      render();
+      showProgress(null);
+      say(outcome);
+      log(outcome);
     }
-  });
-  log("Link ended.");
-  if (keepPlaying && state.partners) {   // the pretend games run on, drawn and heard, with nothing connected to them
-    await new Promise((resolve) => {
-      state.partnerRun = { stop: resolve };
-      setTimeout(resolve, 15 * 60 * 1000);
-      render();
-    });
-    for (const p of state.partners) { p.stop(); p.draw(); }
-    state.partnerRun = null;
-    $("partnerStatus").textContent = "Stopped.";
-    render();
-  }
+  }));
+  if (linked && !run.stopped && !link.closed) playOn(partners);
+  else if (linked) { for (const p of partners) { p.stop(); p.draw(); } say("Stopped."); }
+  render();
 }
 
+// The game file the other Tamagotchi plays: the board's own (it is not part of this page). It is copied from the card once and kept in this browser, so later
+// links, reconnects and reloads do not copy it again; Forget the copy when the game on the card changes.
+async function copyForLink(romFile) {
+  if (state.partnerRomPath !== romFile.path) { state.partnerRom = null; state.partnerRomPath = romFile.path; }   // (a copy of another game: not this one)
+  if (!state.partnerRom) state.partnerRom = await gameCopy.get(romFile);
+  if (state.partnerRom) return;
+  await busy(`Copying ${baseName(romFile.path)} from the device (once)`, async () => {
+    state.partnerRom = await state.board.download(romFile.path, (done, total) => progressUi.set(done / total, `${megabytes(done)} of ${megabytes(total)}`));
+    await gameCopy.put(romFile, state.partnerRom);
+  });
+}
+
+// The other Tamagotchis, each on its link screen, where they wait for the board's call (no time passes for them until then). null: stopped meanwhile.
+async function makePartners(game, cast, stopped) {
+  const partners = [];
+  for (const who of cast) {
+    await new Promise((resolve) => setTimeout(resolve));   // (each takes a good part of a second: the page can draw in between)
+    if (stopped()) return null;
+    partners.push(await makePartner(game, who));
+  }
+  return partners;
+}
+
+// From the Tamagotchi saved in the game file, or with the page's own small save when that one does not get to its link screen (an egg, one that has left).
+async function makePartner(game, who) {
+  for (const starter of [false, true]) {
+    const p = await Partner.create();
+    p.start(state.partnerRom, game === GAME_PS ? null : who.character, game, { name: who.name, species: game === GAME_PS ? who.character : undefined, place: who.place, starter });
+    if (game !== GAME_PLUS_COLOR) p.enterLinkScreen(game);
+    if (p.portOpen() && showsWaiting(p.screen())) return p;
+  }
+  throw new Error("The other Tamagotchi did not get to its link screen. Press Forget game copy (under Trouble?) and try again.");
+}
 
 // ---- the page around it ---------------------------------------------------------------------------------------------------------
 
@@ -749,7 +798,7 @@ function render() {
     : supported ? `Playing ${playingGame}.`
     : `Your device is playing an unsupported game${playingName ? `: ${playingName}` : ""}.`;
   $("linkSection").hidden = !supported || !(playingFile && gameReady(playingFile));   // the link once the game is copied
-  window.dispatchEvent(new CustomEvent("tamacube:linkstate", { detail: !!state.partnerRun || state.busy }));
+  window.dispatchEvent(new CustomEvent("tamacube:linkstate", { detail: state.busy }));   // (other Tamagotchis that play on after a link have nothing to do with the device)
 }
 
 function wire() {

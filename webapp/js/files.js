@@ -1,11 +1,15 @@
 // "Add your games": connects to the board over USB (Web Serial) and shows every game file on its card: each .bin in the card's top folder,
 // in /roms and in the folders of /roms, with what the board says it is. A new game goes into its family's folder of /roms. The board's side
 // is serial J, l, m, E, F and f (docs/SERIAL.md).
+import { dlcKind } from "./dlc-files.js";
 import { SerialLink } from "./serial-link.js";
 import { Board, compareFirmware } from "./board.js";
 import { loadConfig, loadSource, fetchManifest } from "./updates.js";
 import { DEVICES, DEFAULT_DEVICE, deviceOf } from "./devices.js";
-import { serial as usbSerial } from "../vendor/web-serial-polyfill.js";
+import { crc32, hex32 } from "./checksums.js";
+import { pathFits, nameRoom } from "./rom-names.js";
+import { NO_SERIAL, noSerial, pickPort } from "./usb-port.js";
+export { NO_SERIAL, noSerial, viaUsb, pickPort, portAgain } from "./usb-port.js";
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -20,29 +24,14 @@ const tell = (name, detail) => window.dispatchEvent(new CustomEvent("tamacube:" 
 window.addEventListener("tamacube:linkstate", (event) => { state.linking = !!event.detail; render(); });
 const locked = () => state.busy || state.linking || noSerial;
 
-// A browser without Web Serial (Safari, a Firefox before 151, most phones) cannot reach the device at all: the page says so at once, in a banner at its
-// top, and nothing in its parts can be pressed: the buttons are grey (the owner, 2 December). The tabs still turn, so the page can be
-// read. ?noserial shows the page as such a browser sees it.
-// Chrome on Android has Web Serial (since 148) but finds Bluetooth ports only, no USB ones, so its connect window is always empty (the owner
-// tried a phone, 3 December). There the page reaches the device through WebUSB instead: Google's web-serial-polyfill opens the chip's own USB
-// port (a plain USB serial device, CDC-ACM) and hands back an object that works like a Web Serial port. An Android browser without WebUSB
-// (Firefox) cannot connect at all.
-export const NO_SERIAL = "This browser cannot connect to the device. Use Chrome or Edge on a computer, or Chrome on Android.";
-// Chrome's "Desktop site" (the default on Android tablets) calls itself Linux instead: a Linux browser, not a Chromebook, whose only pointer
-// is a touch screen is taken for Android too.
-const ua = navigator.userAgent;
-const android = /Android/i.test(ua) || navigator.userAgentData?.platform === "Android"
-  || (/Linux/.test(ua) && !/CrOS/.test(ua) && navigator.maxTouchPoints > 0 && matchMedia("(pointer: coarse)").matches);
-export const viaUsb = android && "usb" in navigator;
-const serialApi = viaUsb ? usbSerial : !android && "serial" in navigator ? navigator.serial : null;
-export const noSerial = params.has("noserial") || (!serialApi && !params.has("fake"));
+// A browser that cannot reach the device (usb-port.js): the banner says so and every button is off. The tabs still turn, so the page can be read.
 $("browser-banner").textContent = NO_SERIAL;
 $("browser-banner").hidden = !noSerial;
 // (Not `inert`: that also takes the page's words away from a screen reader. The buttons and fields are off, which greys them; the words stay.)
 if (noSerial) {
   const main = document.querySelector("main");
   main.classList.add("no-serial");
-  main.querySelectorAll("button, input").forEach((control) => { control.disabled = true; });
+  main.querySelectorAll("button, input").forEach((control) => { control.disabled = !control.closest("#panel-make-mod, .mod-open"); });   // (these need no device)
   main.querySelectorAll("summary").forEach((summary) => {
     summary.setAttribute("aria-disabled", "true");
     summary.tabIndex = -1;
@@ -56,12 +45,15 @@ export const page = {
   get board() { return state.board; },
   get busy() { return state.busy; },
   get linking() { return state.linking; },
+  get playing() { return state.roms.find(isPlaying)?.device || ""; },   // what kind of game (devices.js, device.c)
+  get playingFamily() { const rom = state.roms.find(isPlaying); return (rom && familyFolder(rom)) || ""; },   // "Meets", "ON" and "SOME" are one kind
   get fake() { return params.has("fake"); },
   setBusy(on) { state.busy = on; render(); },
 };
 // For borders.js: what is on the card, read it again, and a job that keeps the other buttons off meanwhile.
 export const cardEntries = () => state.entries;
 export const refreshCard = () => refresh();
+export const forgetEntry = (path) => { state.entries = state.entries.filter((entry) => entry.path !== path); };   // deleted: no need to read the card again
 export const runJob = (text, job, where = "games") => work(text, job, where);
 export const connectBoard = (where = "dialog") => connect(false, where);
 export const disconnectBoard = () => disconnect();   // the browser's port chooser: call it straight from a click
@@ -73,10 +65,10 @@ export function showConnection(text) {
 }
 
 // ---- where the page tells what it is doing: the section the action was started from ------------------------------------------------------
-// "games" (step 2), "borders" (step 3's list), "dialog" (the border window), "multi" (the multiplayer tab). Each has a plain bar ("Working...
+// "games" (step 2), "borders" (step 3's list), "dialog" (the border window), and a tab's own: "dlc", "shots", "mods", "multi", "crash" (no tab: tabs.js). Each has a plain bar ("Working...
 // 42 %") and a message line; nothing shows anywhere else. The bar only moves forward: steps that know how far they are set it, and between
 // them it creeps on towards 90 %, so it never stands still while the device works.
-const MESSAGE_IDS = { games: "file-message", borders: "border-list-status", dialog: "border-status", gallery: "gallery-status", multi: "multi-message", dlc: "dlc-message" };
+const MESSAGE_IDS = { games: "file-message", borders: "border-list-status", dialog: "border-status", gallery: "gallery-status", multi: "multi-message", dlc: "dlc-message", shots: "shots-message", mods: "mods-message", crash: "crash-message" };
 let place = "games";
 let barCeiling = 90;
 // The connection's own steps use this much of the bar: all of it, or the first part when the multiplayer tab copies the game afterwards.
@@ -197,6 +189,7 @@ function say(text, kind = "") {
   const box = $(MESSAGE_IDS[place] || "file-message");
   box.textContent = text;
   box.className = kind;
+  if (text && kind === "error") box.scrollIntoView({ block: "nearest" });   // (it stands above the games: someone far down the list sees it too)
 }
 
 function baseName(path) {
@@ -244,7 +237,7 @@ async function work(startText, job, where = "games") {
     done = false;
     const text = error && error.message ? error.message : String(error);
     say(text, "error");
-    if (!state.board) showConnection(text);
+    if (!state.board) showConnection("Not connected.");   // (why stands in the message line: once)
   } finally {
     await endProgress(done);   // the bar reaches 100 % first; then the games, the borders and the rest show (the owner, 26 November)
     state.busy = false;
@@ -289,6 +282,18 @@ function familyFolder(rom) {
   if (rom.game === "Meets") return rom.meetsKind || null;
   return FOLDER_OF[rom.game] || null;
 }
+
+// What the list calls a game. The device's own word for an ON or a SOME is "Meets", the hardware all three share; its menus call them ON and SOME.
+function gameKind(rom) {
+  return rom.game === "Meets" ? familyFolder(rom) || rom.game : rom.game;
+}
+
+// The same for the game file at this path; "" when the device doesn't know it (the Screenshots tab goes by it).
+export function gameKindAt(path) {
+  const rom = state.roms.find((one) => one.path === path);
+  return (rom && rom.game && gameKind(rom)) || "";
+}
+
 // The folder of /roms a loose game belongs in, as the card spells it; null when it is in a folder already, is being played, is another
 // app's game, or the card has no such folder (the owner's own folders are left as they are: nothing is made here).
 function folderFor(rom) {
@@ -300,6 +305,11 @@ function folderFor(rom) {
 }
 
 // ---- the card ---------------------------------------------------------------------------------------------------------------------
+
+function tellListing(listing) {
+  if (state.busy) state.pendingListing = listing;   // told once the bar is full (work)
+  else tell("listing", listing);
+}
 
 async function refresh() {
   let noCard = false, cardListed = true, cardUnreadable = false;
@@ -322,8 +332,7 @@ async function refresh() {
   // The device did not send its game list (the card's files came, the list did not): the page says so, and does not call its games
   // "Not recognised" or the card empty (3 December).
   state.listUnanswered = listing.answered === false;
-  if (state.busy) state.pendingListing = listing;   // told once the bar is full (work)
-  else tell("listing", listing);
+  tellListing(listing);
   state.nowPath = listing.nowPlayingPath || "";
   state.nowName = listing.nowPlaying || "";
   // Every game file on the card is a row (the owner, 30 November: the list showed only the files the board's answer named, and that answer
@@ -343,7 +352,7 @@ async function refresh() {
     else state.roms.push({ path: file.path, game: null, device: null, size: sizeOf(file) });
     known.delete(key);
   }
-  for (const f of known.values()) state.roms.push({ path: f.path, game: f.game, device: f.device, size: sizeOf(f) });   // (the game in the chip itself)
+  for (const f of known.values()) state.roms.push({ path: f.path, game: f.game, device: f.device, family: f.family, size: sizeOf(f) });   // (the game in the chip itself)
   for (const rom of state.roms) {   // a Meets, an On or a Some: kept from the upload, where the file's own bytes said which
     const kind = state.meetsKind.get(rom.path.toLowerCase());
     if (kind) rom.meetsKind = kind;
@@ -449,7 +458,7 @@ function connectionLost(text) {
 
 // showGames: the games list opens with the connection (Connect board in step 2); from the border window it stays folded.
 // What the bar says while a connection is made, by the section it was made from (the owner, 26 November).
-const CONNECT_LABELS = { games: "Reading your games", borders: "Reading your borders", gallery: "Reading your borders", dialog: "Connecting to your device", multi: "Connecting to your device", dlc: "Checking your game" };
+const CONNECT_LABELS = { games: "Reading your games", borders: "Reading your borders", gallery: "Reading your borders", dialog: "Connecting to your device", multi: "Connecting to your device", dlc: "Checking your game", shots: "Looking for screenshots", mods: "Connecting to your device" };
 
 async function connect(showGames = true, where = "games") {
   const connecting = CONNECT_LABELS[where] || "Connecting to your device";
@@ -501,23 +510,6 @@ async function connect(showGames = true, where = "games") {
   connectSpan = 1;
 }
 
-export function pickPort() {
-  return serialApi.requestPort({ filters: [{ usbVendorId: 0x303a }] });   // Espressif: the board's own USB port
-}
-
-// The port again after the board restarted (an install ends so). A Web Serial port lives on; a WebUSB device comes back as a new one, which
-// the browser hands out without asking again, as the page already had leave to use it.
-export async function portAgain(port) {
-  if (!viaUsb) return port;
-  for (let tries = 0; tries < 10; tries++) {
-    const ports = await usbSerial.getPorts();
-    const back = ports.find((p) => p.getInfo().usbVendorId === 0x303a);
-    if (back) return back;
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  return port;
-}
-
 // Opens the port and talks to the board. plain: the way that restarts the board; otherwise the gentle way, which leaves its game alone.
 export async function openOn(port, { plain = false, seconds = 30 } = {}) {
   const link = new SerialLink(port, noticeBoardLine);
@@ -525,17 +517,21 @@ export async function openOn(port, { plain = false, seconds = 30 } = {}) {
   await link.open({ plain });
   stepBar(0.05, 0.15);
   const board = new Board(link);
-  if (!(await board.handshake(seconds))) {
+  try {
+    if (!(await board.handshake(seconds))) throw new Error("Connected, but the device did not answer.");
+  } catch (error) {
     await link.close();
-    throw new Error("Connected, but the device did not answer.");
+    throw error;
   }
   state.link = link;
   state.board = board;
   showConnection(`Connected: Tamacube firmware ${board.versionText}.`);
   stepBar(0.15, 0.75);
   showUpdateStatus(board);
-  try { console.log("[tamacube] board clock: " + (await board.syncClock())); }   // (never stops the connection)
-  catch (error) { console.log("[tamacube] board clock not synced: " + error.message); }
+  if (!board.app) {   // (the Pix's and the Smart's apps leave the clock alone)
+    try { console.log("[tamacube] board clock: " + (await board.syncClock())); }   // (never stops the connection)
+    catch (error) { console.log("[tamacube] board clock not synced: " + error.message); }
+  }
   tell("connected", { link, board, where: state.connectPlace });
   await refresh();
 }
@@ -544,7 +540,8 @@ export async function openOn(port, { plain = false, seconds = 30 } = {}) {
 // list (the owner, 26 November). Its boot line is noticed among the lines nobody asked for; once the game has loaded it is read again.
 let restartTimer = null;
 function noticeBoardLine(line) {
-  if (!/\[tama\] Tama-emu32 \S+ boot/.test(line) || !state.board) return;
+  tell("line", line);   // (a screenshot just taken shows at once)
+  if (!/\[tama\] Tama-emu32 \S+ boot|^\[(smart|pix)\] boot$/.test(line) || !state.board) return;
   clearTimeout(restartTimer);
   restartTimer = setTimeout(readAgainAfterRestart, 6000);   // (a game takes a few seconds to load before the device answers)
 }
@@ -600,6 +597,7 @@ async function sortIntoFolders(roms) {
     if (!folder) continue;
     const target = join(folder, baseName(rom.path));
     if (state.entries.some((e) => e.path.toLowerCase() === target.toLowerCase())) continue;   // one of that name is there already
+    if (!pathFits(target, state.board.longestPath)) continue;   // the device would not list it there: it stays in /roms, where it does
     const companions = companionsOf(rom.path).filter((file) => !file.startsWith("/previews/"));   // the board makes a new picture
     await state.board.move(rom.path, target);
     for (const file of companions) await state.board.move(file, join(folder, baseName(file)));
@@ -610,15 +608,60 @@ async function sortIntoFolders(roms) {
 }
 
 // A ROM goes to /roms, the board says what it is, and it is moved into that family's folder (/roms/iD L ...), where the card has one.
+// The Smart's dump: its app looks for one name, in the card's top folder.
+const SMART_PATH = "/smart.bin", SMART_SIZE = 0x1000000, SMART_HEADER = "GP-SPIF-HEADER--";
+const SMART_CODE = [0x30000, 0xA0000], SMART_KNOWN = ["904a18b4", "8f4e666d"];   // a stretch of the program, and its checksum: English; Japanese (Mint and Niziu)
+const isSmart = (bytes) => bytes.length === SMART_SIZE && String.fromCharCode(...bytes.subarray(0, SMART_HEADER.length)) === SMART_HEADER;
+const isKnownSmart = (bytes) => SMART_KNOWN.includes(hex32(crc32(bytes.subarray(...SMART_CODE))));
+// A reader that lost bytes on the way ran over the chip's end and began again: the header is there a second time, near the end.
+const isTornSmart = (bytes) => new TextDecoder("latin1").decode(bytes.subarray(-0x20000)).includes(SMART_HEADER);
+
+// The Pix's dumps go to the names its app looks for, too. Told by a stretch of the program and its checksum, as the app does it (pix_rom_id in
+// tools/pix/pc_core/pix_machine.h). A Pix on its other chip, or another version, cannot be played. Null: not a Pix.
+const PIX_SIZE = 0x800000, PIX_HEADER = "SNC7320A", PIX_CODE = [0x1000, 0x21000];
+const PIX_KNOWN = { "58dbbbd0": "/pix_party.bin", "81450a54": "/pix_v3.bin" };
+const PIX_OTHER_CHIP = ["PGpssiipps", 0x80000, "YKP_HEAD"];   // how a dump of that one begins, and what stands further on
+function pixOf(bytes) {
+  const has = (at, word) => String.fromCharCode(...bytes.subarray(at, at + word.length)) === word;
+  const [start, at, mark] = PIX_OTHER_CHIP;
+  if (has(0, start) && has(at, mark)) return { problem: "This version of the Pix is not supported." };
+  if (!has(0, PIX_HEADER)) return null;
+  if (bytes.length !== PIX_SIZE) return { problem: "This Pix ROM is damaged, pieces of it are missing. Dump it again." };
+  const path = PIX_KNOWN[hex32(crc32(bytes.subarray(...PIX_CODE)))];
+  return path ? { path } : { problem: "This version of the Pix is not supported." };
+}
+
+// Downloads, TamaSma Cards and Tama-Go figures are not games: Upload ROM leaves them out and says where they go. After what stands there already.
+function pointToDlc(dlc) {
+  if (!dlc.length) return;
+  const box = $("file-message"), link = document.createElement("a");
+  link.href = "#dlc";
+  link.textContent = "Load DLC";
+  const what = dlc.length === 1 ? `${dlc[0].file.name} is ${dlc[0].kind}, not a game. Add it` : `${dlc.length} of these files are DLC, not games. Add them`;
+  if (box.textContent) box.append(document.createElement("br"));   // (a line of its own)
+  box.append(`${what} under `, link, ".");
+  box.scrollIntoView({ block: "nearest" });
+}
+
 async function uploadFiles(fileList) {
-  const files = [...fileList].filter((f) => ROM_ENDING.test(f.name));
+  const chosen = [...fileList], files = [], dlc = [];
+  for (const file of chosen) {
+    const kind = await dlcKind(file).catch(() => null);   // (a folder, or a file that has moved: not a download)
+    if (kind) dlc.push({ file, kind });
+    else if (ROM_ENDING.test(file.name)) files.push(file);
+  }
+  if (!files.length && dlc.length) {
+    say("", "error");
+    pointToDlc(dlc);
+    return;
+  }
   if (!files.length) {
-    if (fileList.length) say("Only .bin and .bin.sav files can be added here.", "error");
+    if (chosen.length) say("Only .bin and .bin.sav files can be added here.", "error");
     return;
   }
   if (!state.board) return;
   await work("Uploading...", async () => {
-    const sent = [];
+    const sent = [], notes = [];   // notes: what is to be said about a file
     // One bar, and it is the bytes the device has taken, of all the files chosen: 95 % of it; the rest is reading the card afterwards.
     const total = files.reduce((sum, f) => sum + f.size, 0) || 1;
     let before = 0;   // the bytes of the files done with
@@ -626,10 +669,22 @@ async function uploadFiles(fileList) {
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       // The same game file anywhere the board looks for games is the one to replace: a second copy would show twice in its list.
-      const there = state.entries.find((e) => e.type === "file" && isGameFile(e.path) && baseName(e.path).toLowerCase() === file.name.toLowerCase());
-      const path = there ? there.path : join("/roms", file.name);
-      if (there && !confirm(`${path} is already on the card. Replace it?`)) { before += file.size; continue; }
       const bytes = new Uint8Array(await file.arrayBuffer());
+      const smart = isSmart(bytes);
+      if (smart && isTornSmart(bytes)) { notes.push("This Smart ROM is damaged, pieces of it are missing. Dump it again."); before += file.size; continue; }
+      const pix = smart ? null : pixOf(bytes);
+      if (pix && pix.problem) { notes.push(pix.problem); before += file.size; continue; }
+      const own = smart ? SMART_PATH : pix ? pix.path : null;   // the one place its app looks in
+      const there = state.entries.find((e) => e.type === "file" && (own ? e.path.toLowerCase() === own
+        : isGameFile(e.path) && baseName(e.path).toLowerCase() === file.name.toLowerCase()));
+      const path = there ? there.path : own || join("/roms", file.name);
+      if (!pathFits(path, state.board.longestPath)) {
+        notes.push(`The name "${file.name}" is too long for the device. Shorten it to ${nameRoom("/roms", romEnding(file.name), state.board.longestPath)} characters or less and try again.`);
+        before += file.size;
+        continue;
+      }
+      if (there && !confirm(own ? `The ${APP_GAMES.find(([path]) => path === own)[1]} is already on the card. Replace it?\n\nYour save will also be lost.` : `${path} is already on the card. Replace it?`)) { before += file.size; continue; }
+      if (smart && !isKnownSmart(bytes)) notes.push("This version of the Smart will run slowly.");
       if (bytes.length >= MEETS_BUILD_OFFSET + 4) {
         const word = new DataView(bytes.buffer).getUint32(MEETS_BUILD_OFFSET, true);
         state.meetsKind.set(path.toLowerCase(), ON_BUILDS.has(word) ? "ON" : SOME_BUILDS.has(word) ? "SOME" : "Meets");
@@ -639,7 +694,12 @@ async function uploadFiles(fileList) {
       before += file.size;
       sent.push(path.toLowerCase());
     }
-    if (!sent.length) return false;
+    if (!sent.length) {
+      if (!notes.length) return false;
+      say(notes.join(" "), "error");
+      pointToDlc(dlc);
+      return false;
+    }
     barLabel = "Reading your games";
     setProgress("", 0.95);
     await refresh();
@@ -649,8 +709,10 @@ async function uploadFiles(fileList) {
     if (moved.length) await refresh();
     const unknown = fresh.filter((r) => !r.game).map((r) => baseName(r.path));
     const where = moved.length ? " " + moved.map(([name, folder]) => `${name} is in ${folder}.`).join(" ") : "";
-    if (unknown.length) say(`Uploaded, but the device does not know ${unknown.join(", ")} as a game: it will not be in its game list.${where}`, "error");
-    else say("Uploaded." + where);
+    const more = notes.map((note) => " " + note).join("");
+    if (unknown.length) say(`Uploaded, but the device does not know ${unknown.join(", ")} as a game: it will not be in its game list.${where}${more}`, "error");
+    else say("Uploaded." + where + more);
+    pointToDlc(dlc);
   });
 }
 
@@ -664,6 +726,7 @@ async function renameGame(rom) {
   if (!name || name === old) return;
   if (/[\/\\]/.test(name)) { say("A name cannot have a / in it.", "error"); return; }
   const target = join(parentOf(rom.path), name + ending);
+  if (!pathFits(target, state.board.longestPath)) { say(`That name is too long for the device: at most ${nameRoom(parentOf(rom.path), ending, state.board.longestPath)} characters here.`, "error"); return; }
   const companions = companionsOf(rom.path).filter((file) => !file.startsWith("/previews/"));   // the board makes a new picture for the new name
   await work("Renaming...", async () => {
     await state.board.move(rom.path, target);
@@ -735,7 +798,7 @@ function drawGames(body) {
     }
     const kind = tr.insertCell();
     kind.className = "kind";
-    kind.textContent = rom.game ? rom.game + (playing ? " (playing)" : "") : state.listUnanswered ? "" : "Not recognised";
+    kind.textContent = rom.game ? gameKind(rom) + (playing ? " (playing)" : "") : state.listUnanswered ? "" : "Not recognised";
     if (!rom.game && !state.listUnanswered) {
       kind.classList.add("unknown");
       kind.title = "The device does not know this file as a game, so it is not in its game list.";
@@ -758,6 +821,7 @@ function drawGames(body) {
 
 function render() {
   const connected = !!state.board;
+  tell("state");   // (the tabs' own buttons)
   each(".connect-button", (b) => { b.hidden = connected; b.disabled = locked(); });
   each(".disconnect-button", (b) => { b.hidden = !connected; b.disabled = state.busy; });
   $("install-button").disabled = locked();
@@ -783,7 +847,8 @@ function render() {
 
 // ---- wiring -------------------------------------------------------------------------------------------------------------------------
 
-each(".connect-button", (b) => b.addEventListener("click", () => connect(true, b.closest("#panel-multiplayer") ? "multi" : b.closest("#panel-dlc") ? "dlc" : "games")));
+const PLACE_OF_PANEL = { "panel-home": "games", "panel-dlc": "dlc", "panel-screenshots": "shots", "panel-mods": "mods", "panel-multiplayer": "multi", "panel-crashes": "crash" };
+each(".connect-button", (b) => b.addEventListener("click", () => connect(true, PLACE_OF_PANEL[b.closest('main > div').id])));
 $("show-games").addEventListener("click", () => { state.showGames = true; render(); });
 each(".disconnect-button", (b) => b.addEventListener("click", disconnect));
 $("refresh-button").addEventListener("click", () => work("Reading your games", refresh));

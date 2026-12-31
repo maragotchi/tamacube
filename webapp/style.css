@@ -111,6 +111,10 @@ a {
   color: var(--error);
 }
 
+#file-message {
+  scroll-margin: 1rem;
+}
+
 p:empty {
   display: none;
 }
@@ -258,7 +262,7 @@ progress::-moz-progress-bar {
   background: var(--accent);
 }
 
-/* the tabs: Home, Load DLC and Simulate multiplayer */
+/* the tabs: Home, Load DLC, Screenshots, Mods and Simulate multiplayer */
 .tabs {
   display: flex;
   flex-wrap: wrap;
@@ -827,7 +831,375 @@ dialog .border-name.on {
   }
 }
 
+/* the Mods tab's own heading: its name is already the open tab's, so it is only read aloud */
+#panel-mods .spoken {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+#panel-mods .spoken + *,
+#mods-hint:empty + * {
+  margin-top: 0;
+}
+
+#panel-mods .connection-status:empty {
+  display: none;
+}
+
+/* the Mods tab: a grid of pictures, each with its name, a switch and one line under it. The pictures have their dots drawn four times as large:
+   the browser shrinks them evenly to any width */
+.mods {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: 1fr;   /* every tile as high as the highest */
+  gap: 2rem 1.25rem;
+}
+
+.step > .mods {
+  margin-top: 1.5rem;
+}
+
+.mods-more {
+  display: contents;   /* the mods from the list and the card stand in the same grid */
+}
+
+.mods-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+#models-picked::after {
+  content: " \25BE";
+}
+
+#models-picked[aria-expanded="true"]::after {
+  content: " \25B4";
+}
+
+#models-list {
+  padding: 1rem;
+  border-radius: var(--round);
+  background: var(--panel);
+}
+
+#models-boxes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: 0.75rem 1rem;
+}
+
+#models-boxes label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+#models-all {
+  margin-top: 1rem;
+  background: var(--page);
+}
+
+.mod {
+  display: flex;
+  flex-direction: column;
+  font-size: var(--dense);
+  overflow-wrap: anywhere;
+}
+
+.mod > * + * {
+  margin-top: 0.35rem;
+}
+
+.mod-open {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 1;
+  padding: 0;
+  overflow: hidden;
+  color: var(--quiet);
+}
+
+.mod-open img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.mod-name {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: var(--body);
+}
+
+.mod > .mod-name + p {   /* what it does: three lines, a longer one scrolls */
+  max-height: 4.5em;
+  line-height: 1.5;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.mod > .mod-name + p > .quiet {
+  display: block;
+}
+
+.mod > .quiet {
+  margin-top: auto;
+  padding-top: 0.35rem;
+}
+
+.mod > .mod-name {
+  margin-top: 0.6rem;
+}
+
+.mod-name .switch {
+  margin: 0;
+}
+
+#mod-title .quiet {
+  font-size: var(--body);
+  font-weight: normal;
+}
+
+#mod-body > * + * {
+  margin-top: 0.75rem;
+}
+
+#mod-body img {
+  display: block;
+  width: 256px;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--round);
+  image-rendering: pixelated;
+}
+
+.switch {
+  gap: 0.75rem;
+  cursor: pointer;
+}
+
+.switch input {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 3rem;
+  height: 1.75rem;
+  border-radius: 1rem;
+  background: var(--quiet);
+  cursor: pointer;
+}
+
+.switch input::before {   /* the knob */
+  content: "";
+  position: absolute;
+  inset: 0.25rem auto auto 0.25rem;
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 50%;
+  background: var(--page);
+  transition: transform 0.15s;
+}
+
+.switch input:checked {
+  background: var(--accent);
+}
+
+.switch input:checked::before {
+  transform: translateX(1.25rem);
+  background: var(--on-accent);
+}
+
+.switch input:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+@media (max-width: 40rem) {
+  .mods {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* the Screenshots tab: what can be done with the pictures stays in sight above a long page of them */
+#shots-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 0.75rem 0;
+  background: var(--page);
+}
+
+#shots-device {
+  max-width: 100%;
+  margin-right: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  border: 0;
+  border-radius: var(--round);
+  background: var(--panel);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+#shots-all-label {
+  flex: 1;
+}
+
+#shots input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+}
+
+#shots-games > * {
+  margin-top: 1.5rem;
+}
+
+#shots-games h3 {
+  display: flex;
+  align-items: center;
+}
+
+#shots-games label {
+  margin-right: 0.5rem;
+  cursor: pointer;
+}
+
+.shots-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+  gap: 1rem;
+  margin-top: 0.75rem;
+}
+
+.shot label {
+  margin-top: 0.35rem;
+  font-size: var(--dense);
+  overflow-wrap: anywhere;
+}
+
+.shot-picture,
+#viewer-picture {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  padding: 0;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: var(--round);
+  background: var(--panel);
+  color: var(--quiet);
+  font-size: var(--dense);
+}
+
+.shot.on .shot-picture {
+  outline: 3px solid var(--accent);
+}
+
+.shot.on .shot-picture:focus-visible {
+  outline: 2px solid var(--mark);
+}
+
+.shot-picture img,
+#viewer-picture img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+/* the big view: a picture's own size, 384 pixels, or as much as the window has room for */
+#viewer {
+  width: min(27rem, calc(100vw - 2rem));
+}
+
+#viewer-picture {
+  max-width: clamp(10rem, calc(100dvh - 14rem), 24rem);
+  margin-inline: auto;
+  background: var(--page);
+}
+
+#viewer .buttons {
+  gap: 0.5rem;
+}
+
+#viewer button {
+  padding: 0.5rem 0.75rem;
+}
+
+/* Make a mod: each field's name in front of it, all fields in one line below each other */
+#make-form > * + *,
+.make-pair > * + * {
+  margin-top: 1rem;
+}
+
+#make-form > .make-fields {
+  margin-top: 2rem;
+}
+
+.make-pair {
+  min-width: 0;
+  border: 0;
+}
+
+.make-pair + .make-pair {
+  margin-top: 2rem;
+}
+
+.make-fields {
+  display: grid;
+  grid-template-columns: 8rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.75rem 1rem;
+}
+
+.make-fields label {
+  margin-right: 0;
+}
+
+.make-fields label:has(input) {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  column-gap: 1rem;
+}
+
+.make-fields input {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.make-fields input[type="text"] {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 24rem;
+}
+
+@media (max-width: 34rem) {
+  .make-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.25rem;
+  }
+
+  .make-fields label:not(:first-child) {
+    margin-top: 0.5rem;
+  }
+}
+
 footer {
   margin-top: 4rem;
   color: var(--quiet);
+}
+
+#crash-found p {
+  margin: 16px 0;
 }

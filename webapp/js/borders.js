@@ -128,7 +128,7 @@ function listSay(text, kind = "") {
 }
 
 function cleanName(text) {
-  return text.replace(/[^A-Za-z0-9 _-]/g, "").trim().slice(0, 24);
+  return text.replace(/[^A-Za-z0-9 _'&()-]/g, "").trim().slice(0, 24);
 }
 
 function say(text, kind = "") {
@@ -566,7 +566,7 @@ function render() {
 }
 
 // ---- Browse borders: the borders that come with the web app (borders/list.json beside the page, and one .bdr file for each name in
-// it), shown as pictures with a tick under each; the ticked ones, or all of them, are put on the device. Looking needs no device: it is
+// it), shown as pictures with a tick under each; the ticked ones are put on the device. Looking needs no device: it is
 // asked for when something is added. The ones the device already has (by name) say so and cannot be added again.
 const BORDER_LIMIT = 40;   // the device lists this many (BEZEL_CARD_MAX in firmware/tama/src/app/bezel.h)
 const gallery = { list: null, files: new Map(), pictures: new Map(), noPicture: new Set(), chosen: new Set() };
@@ -620,12 +620,26 @@ const galleryWatch = new IntersectionObserver((seen) => {
   }
 }, { root: $("gallery-grid"), rootMargin: "160px" });
 
+// How many borders the device still has room for in its list (all of it while no device is connected).
+const galleryRoom = () => Math.max(0, BORDER_LIMIT - currentBorders().length);
+
+// Select all ticks as many as the device can list: the ones ticked already stay, then the others from the top. With that many ticked it
+// takes the ticks away again (the owner, 30 December: it was "Add all", and there are more borders to come than the device lists).
+function selectAll() {
+  const names = galleryBorders().map((b) => b.name), room = galleryRoom(), most = Math.min(names.length, room);
+  const ticked = names.filter((name) => gallery.chosen.has(name));
+  gallery.chosen = new Set(ticked.length === most ? [] : [...ticked, ...names.filter((name) => !gallery.chosen.has(name))].slice(0, most));
+  gallerySay(!room ? `Your device shows up to ${BORDER_LIMIT} borders and has ${currentBorders().length}. Delete some first.`
+    : gallery.chosen.size && names.length > room ? `Your device shows up to ${BORDER_LIMIT} borders, so ${room} are selected.` : "", room ? "" : "error");
+  renderGallery();
+}
+
 function renderGalleryButtons() {
   const count = galleryBorders().length, ticked = gallery.chosen.size;
   $("gallery-add").hidden = !ticked;
   $("gallery-add").textContent = `Add selected (${ticked})`;
   $("gallery-all").hidden = !count;
-  $("gallery-all").className = ticked ? "" : "main";   // (yellow: the one that is the next step)
+  $("gallery-all").textContent = ticked && ticked === Math.min(count, galleryRoom()) ? "Select none" : "Select all";
 }
 
 // Who made a border: the name from the list, a link to their page when the list gives one.
@@ -745,7 +759,7 @@ async function addThese(names) {
   const have = currentBorders();
   names = names.filter((name) => !have.some((e) => nameOf(e).toLowerCase() === name.toLowerCase()));   // (the card has been read by now)
   if (!names.length) { renderGallery(); return; }
-  const room = BORDER_LIMIT - have.length;
+  const room = galleryRoom();
   if (names.length > room) {
     gallerySay(`Your device shows up to ${BORDER_LIMIT} borders and has ${have.length}. ${room > 0 ? `Pick ${room} or fewer.` : "Delete some first."}`, "error");
     return;
@@ -776,7 +790,7 @@ async function addThese(names) {
 $("gallery-open").addEventListener("click", openGallery);
 $("gallery-close").addEventListener("click", () => $("gallery-dialog").close());
 $("gallery-add").addEventListener("click", () => addBorders(galleryBorders().map((b) => b.name).filter((name) => gallery.chosen.has(name))));
-$("gallery-all").addEventListener("click", () => addBorders(galleryBorders().map((b) => b.name)));
+$("gallery-all").addEventListener("click", selectAll);
 
 function renderAll() {
   render();

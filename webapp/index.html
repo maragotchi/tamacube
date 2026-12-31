@@ -17,6 +17,8 @@
     <div role="tablist" aria-label="Pages" class="tabs">
       <button type="button" role="tab" id="tab-home" aria-controls="panel-home" aria-selected="true">Home</button>
       <button type="button" role="tab" id="tab-dlc" aria-controls="panel-dlc" aria-selected="false" tabindex="-1">Load DLC</button>
+      <button type="button" role="tab" id="tab-screenshots" aria-controls="panel-screenshots" aria-selected="false" tabindex="-1">Screenshots</button>
+      <button type="button" role="tab" id="tab-mods" aria-controls="panel-mods" aria-selected="false" tabindex="-1">Mods</button>
       <button type="button" role="tab" id="tab-multiplayer" aria-controls="panel-multiplayer" aria-selected="false" tabindex="-1">Simulate multiplayer (beta)</button>
     </div>
   </header>
@@ -45,6 +47,7 @@
           <span class="connection-status" role="status">Not connected.</span>
         </p>
         <div class="work" id="work-games" role="status" hidden><span class="work-text"></span><progress max="100" value="0"></progress></div>
+        <p id="file-message" role="status"></p>
         <p id="games-folded" class="buttons" hidden><span id="games-count"></span> <button type="button" id="show-games">Show games</button></p>
         <div id="files" hidden>
           <table>
@@ -52,7 +55,6 @@
             <tbody id="file-rows"></tbody>
           </table>
         </div>
-        <p id="file-message" role="status"></p>
       </section>
 
       <section id="borders" class="step">
@@ -84,7 +86,7 @@
     <div id="panel-dlc" role="tabpanel" aria-labelledby="tab-dlc" hidden>
       <section id="dlc" class="step">
         <h2>Load DLC</h2>
-        <p><strong>Works with:</strong> P's (with VDP pierces), iD L, iD and 4U downloads and Tama-Go figures.</p>
+        <p><strong>Works with:</strong> P's (with VDP pierces), iD L, iD and 4U downloads, TamaSma Cards and Tama-Go figures.</p>
         <p id="dlc-hint">Press Connect device, then say which Tamagotchi your downloads are for. The game does not have to be open.</p>
         <p class="connect-row">
           <button type="button" class="connect-button">Connect device</button>
@@ -124,6 +126,108 @@
           </fieldset>
         </div>
         <p id="dlc-message" role="status"></p>
+      </section>
+    </div>
+
+    <div id="panel-screenshots" role="tabpanel" aria-labelledby="tab-screenshots" hidden>
+      <section class="step">
+        <h2>Screenshots</h2>
+        <p>Shake your device while you play to take one. GIFs from the Replay mod are here too.</p>
+        <p id="shots-hint">Press Connect device to see the ones on your device.</p>
+        <p class="connect-row">
+          <button type="button" class="connect-button">Connect device</button>
+          <button type="button" id="shots-refresh" hidden>Refresh</button>
+          <button type="button" class="disconnect-button" hidden>Disconnect</button>
+          <span class="connection-status" role="status">Not connected.</span>
+        </p>
+        <div class="work" id="work-shots" role="status" hidden><span class="work-text"></span><progress max="100" value="0"></progress></div>
+        <p id="shots-message" role="status"></p>
+        <div id="shots" hidden>
+          <div id="shots-bar" class="buttons">
+            <select id="shots-device" aria-label="Which Tamagotchi's screenshots to show" hidden></select>
+            <label id="shots-all-label"><input type="checkbox" id="shots-all"> Select all</label>
+            <button type="button" id="shots-save" class="main">Save all</button>
+            <button type="button" id="shots-delete" hidden>Delete</button>
+          </div>
+          <div id="shots-games"></div>
+        </div>
+      </section>
+    </div>
+
+    <div id="panel-mods" role="tabpanel" aria-labelledby="tab-mods" hidden>
+      <section class="step">
+        <h2 class="spoken">Mods</h2>
+        <p id="mods-hint"></p>
+        <p class="connect-row">
+          <button type="button" class="connect-button">Connect device</button>
+          <button type="button" class="disconnect-button" hidden>Disconnect</button>
+          <span class="connection-status" role="status"></span>
+        </p>
+        <div class="work" id="work-mods" role="status" hidden><span class="work-text"></span><progress max="100" value="0"></progress></div>
+        <p id="mods-message" role="status"></p>
+        <div class="mods-bar">
+          <button type="button" id="models-picked" aria-expanded="false" aria-controls="models-list">All models</button>
+          <button type="button" id="mod-add" hidden disabled>Add your own mod</button>
+          <input type="file" id="mod-file" accept=".tmod" hidden>
+        </div>
+        <div id="models-list" hidden>
+          <div id="models-boxes" role="group" aria-label="Show mods for these models"></div>
+          <button type="button" id="models-all" hidden>Show all</button>
+        </div>
+        <p id="more-hint" hidden></p>
+        <p id="more-message" role="status"></p>
+
+        <div id="mods-grid" class="mods">
+          <article class="mod" id="tile-pet">
+            <button type="button" class="mod-open" aria-label="About Tap to pet"><img src="pics/mod-petting-still.png" alt="" width="512" height="512"></button>
+            <div class="mod-name"><h3>Tap to pet</h3><label class="switch"><input type="checkbox" role="switch" id="mod-pet" aria-label="Install Tap to pet" disabled></label></div>
+            <p>Pet your Tamagotchi! <span class="quiet">Compatible with Plus Color, Hexagontchi, Tama-Go, Friends, Meets, On and Some.</span></p>
+            <p class="quiet">Tamacube Verified</p>
+            <p id="mod-pet-state" role="status"></p>
+            <template>
+              <picture>
+                <source media="(prefers-reduced-motion: reduce)" srcset="pics/mod-petting-still.png">
+                <img src="pics/mod-petting.gif" alt="Mametchi walks up to the glass and is stroked, with sparkles, music notes and hearts" width="256" height="256">
+              </picture>
+              <p>Tap the screen and your Tamagotchi comes up to you! Pet them to make them happier.</p>
+              <p class="quiet">For Plus Color, Hexagontchi, Tama-Go, Friends, Meets, On and Some.</p>
+              <p class="quiet">Tamacube Verified</p>
+            </template>
+          </article>
+
+          <article class="mod" id="tile-ezgotchi">
+            <button type="button" class="mod-open" aria-label="About Ezgotchi"><img src="pics/mod-ezgotchi.png" alt="" width="512" height="512"></button>
+            <div class="mod-name"><h3>Ezgotchi</h3><label class="switch"><input type="checkbox" role="switch" id="mod-ezgotchi" aria-label="Install Ezgotchi" disabled></label></div>
+            <p>Yay, money! Access it in the C menu.</p>
+            <p class="quiet">Tamacube Verified</p>
+            <p id="mod-ezgotchi-state" role="status"></p>
+            <template>
+              <img src="pics/mod-ezgotchi.png" alt="The money page of a Plus Color: 99,999 Gotchi Points" width="256" height="256">
+              <p>Adds a row to the menu on your device. Each press gives you 9,999 Gotchi Points.</p>
+              <p class="quiet">For Connection v3, Uratama, Tama-Go, Friends, Plus Color, Hexagontchi, iD, iD L, P's, 4U, 4U+, m!x, Meets, On, Some, Smart and Pix.</p>
+              <p class="quiet">Tamacube Verified</p>
+            </template>
+          </article>
+
+          <article class="mod" id="tile-replay">
+            <button type="button" class="mod-open" aria-label="About Replay"><img src="pics/mod-replay-still.png" alt="" width="512" height="512"></button>
+            <div class="mod-name"><h3>Replay</h3><label class="switch"><input type="checkbox" role="switch" id="mod-replay" aria-label="Install Replay" disabled></label></div>
+            <p>Save the last 10 seconds as a GIF.</p>
+            <p class="quiet">Tamacube Verified</p>
+            <p id="mod-replay-state" role="status"></p>
+            <template>
+              <picture>
+                <source media="(prefers-reduced-motion: reduce)" srcset="pics/mod-replay-still.png">
+                <img src="pics/mod-replay.gif" alt="A Tamagotchi falls off its surfboard with a splash, in a game of the Tamagotchi On" width="256" height="256">
+              </picture>
+              <p>Draw a circle anti-clockwise on the screen to save the last 10 seconds. The GIF shows up under Screenshots.</p>
+              <p class="quiet">For every game. On the Pix, start the circle on the left: where you begin counts as a press.</p>
+              <p class="quiet">Tamacube Verified</p>
+            </template>
+          </article>
+          <div id="more-list" class="mods-more"></div>
+        </div>
+        <p><a href="#make-mod">Make a mod</a></p>
       </section>
     </div>
 
@@ -196,11 +300,81 @@
         </details>
       </section>
     </div>
+
+    <div id="panel-make-mod" hidden>
+      <section class="step">
+        <h2>Make a mod</h2>
+        <p>If you changed a game with your own tools, you can turn that change into a mod other people can use. The mod only holds the parts you changed, not the game. Your files stay on this computer.</p>
+        <p>Use an original without your own save in it, and don't play either file before you make the mod.</p>
+        <form id="make-form" novalidate>
+          <div id="make-pairs"></div>
+          <p><button type="button" id="make-more" hidden>Add another version of the game</button></p>
+          <div class="make-fields">
+            <label for="make-name">Name</label> <input type="text" id="make-name" maxlength="27" autocomplete="off">
+            <label for="make-author">Made by</label> <input type="text" id="make-author" maxlength="27" autocomplete="off">
+            <label for="make-about">Brief Description</label> <input type="text" id="make-about" maxlength="47" autocomplete="off">
+            <label for="make-version">Version</label> <input type="text" id="make-version" maxlength="11" value="1.0" autocomplete="off">
+          </div>
+          <p><button type="submit" id="make-go" class="main">Make mod</button></p>
+          <p id="make-message" role="status"></p>
+        </form>
+        <p><a href="#mods">Back to Mods</a></p>
+      </section>
+      <template id="make-pair">
+        <fieldset class="make-pair">
+          <legend></legend>
+          <div class="make-fields">
+            <label><span>Original game</span> <input type="file" accept=".bin"></label>
+            <label><span>Changed game</span> <input type="file" accept=".bin"></label>
+          </div>
+          <p class="make-found" role="status"></p>
+          <p><button type="button" class="make-remove">Remove this version</button></p>
+        </fieldset>
+      </template>
+    </div>
+
+    <div id="panel-crashes" hidden>
+      <section class="step">
+        <h2>Send a crash log</h2>
+        <p>If your device crashed, it noted what went wrong. Connect it here to read the log and send it to us.</p>
+        <p class="connect-row">
+          <button type="button" class="connect-button">Connect device</button>
+          <button type="button" class="disconnect-button" hidden>Disconnect</button>
+          <span class="connection-status" role="status">Not connected.</span>
+        </p>
+        <div class="work" id="work-crash" role="status" hidden><span class="work-text"></span><progress max="100" value="0"></progress></div>
+        <p id="crash-message" role="status"></p>
+        <div id="crash-found" hidden>
+          <pre class="log" id="crash-text" tabindex="0" aria-label="Crash log"></pre>
+          <p>Send opens a report on GitHub with your newest crashes filled in. You need an account there, and anyone can read the report. Nothing else from your device is sent.</p>
+          <p class="buttons"><button type="button" id="crash-send" class="main">Send on GitHub</button> <button type="button" id="crash-copy">Copy</button> <button type="button" id="crash-save">Save file</button></p>
+        </div>
+      </section>
+    </div>
   </main>
 
   <footer>
     <p>Tamagotchi is a trademark of Bandai. Non-commercial project. <a href="https://github.com/maragotchi/tamacube">GitHub</a></p>
   </footer>
+
+  <dialog id="viewer" aria-labelledby="viewer-title" closedby="any">
+    <h3><span id="viewer-title"></span> <span id="viewer-place" class="quiet"></span></h3>
+    <div id="viewer-picture"></div>
+    <p class="buttons">
+      <button type="button" id="viewer-previous">Previous</button>
+      <button type="button" id="viewer-next">Next</button>
+      <button type="button" id="viewer-save" class="main">Save</button>
+      <button type="button" id="viewer-delete">Delete</button>
+      <button type="button" id="viewer-close">Close</button>
+    </p>
+    <p id="viewer-message" role="status"></p>
+  </dialog>
+
+  <dialog id="mod-dialog" aria-labelledby="mod-title" closedby="any">
+    <h3 id="mod-title"></h3>
+    <div id="mod-body"></div>
+    <p class="buttons"><button type="button" id="mod-remove" hidden>Remove</button> <button type="button" id="mod-close">Close</button></p>
+  </dialog>
 
   <dialog id="borders-dialog" aria-labelledby="borders-title">
     <h3 id="borders-title">Manage borders</h3>
@@ -220,7 +394,7 @@
     <div id="gallery-grid" class="gallery" hidden></div>
     <div class="work" id="work-gallery" role="status" hidden><span class="work-text"></span><progress max="100" value="0"></progress></div>
     <p id="gallery-status" role="status"></p>
-    <p class="buttons"><button type="button" id="gallery-add" class="main" hidden>Add selected</button> <button type="button" id="gallery-all" hidden>Add all</button> <button type="button" id="gallery-close">Close</button></p>
+    <p class="buttons"><button type="button" id="gallery-add" class="main" hidden>Add selected</button> <button type="button" id="gallery-all" hidden>Select all</button> <button type="button" id="gallery-close">Close</button></p>
   </dialog>
 
   <dialog id="border-dialog" aria-labelledby="border-title">
@@ -265,5 +439,10 @@
   <script type="module" src="js/borders.js"></script>
   <script type="module" src="js/multiplayer.js"></script>
   <script type="module" src="js/dlc.js"></script>
+  <script type="module" src="js/screenshots.js"></script>
+  <script type="module" src="js/mods.js"></script>
+  <script type="module" src="js/card-mods.js"></script>
+  <script type="module" src="js/make-mod.js"></script>
+  <script type="module" src="js/crash-log.js"></script>
 </body>
 </html>

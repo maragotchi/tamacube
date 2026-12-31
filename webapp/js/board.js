@@ -1,7 +1,9 @@
 // The board's serial commands (docs/SERIAL.md): v version, J list the card, F store a file, f send a file back, E delete a file.
 import { crc32, hex32 } from "./checksums.js";
+import { PATH_BYTES, PATH_BYTES_EARLIER, FIRST_VERSION_WITH_LONG_NAMES } from "./rom-names.js";
 
 const CHUNK = 4096;
+const UPLOAD_TRIES = 3;
 const CREDITS_IN_FLIGHT = 3;
 const FIRST_VERSION_WITH_FILE_COMMANDS = "1.1.0";   // (of the numbers before Tamacube's own, see fromBeforeOwnNumbers)
 
@@ -104,23 +106,32 @@ export class Board {
     this.version = null;
     this.built = null;        // the build time as the device says it ("Dec  5 2026 15:07:56"); null: it said none
     this.builtFor = null;     // the device its firmware says it was built for ("LCD-1.54"); null: it says nothing (devices.js)
+    this.app = null;          // "pix" or "smart": it plays that one (its app answers as the Tamagotchi app does; only the clock is not its business)
     this.waitingForRom = false;
   }
 
   // Waits for the firmware to answer. Opening the port can restart the board, and a restarting board only reads its serial port once the
   // game is loaded (several seconds), so "v" is repeated and every line that arrives is looked at, not just the answer to the last one.
+  // Whichever app runs, the page works the same (the owner, 30 December: one cohesive app). Only the Pix's and the Smart's apps up to 0.9.11 don't
+  // know "v": their own lines tell that it is one of them, and the page says so after five seconds.
   async handshake(maxSeconds = 30) {
     const link = this.link;
     const versionLine = /Tama-emu32 ([\d.]+), built (.*?), (game (.*)|waiting for a ROM)/;
+    const otherAppLine = /^\[(pix|smart)\] TamaCube ([\d.]+), built (.*)$/;
+    const otherApp = /^\[(pix|smart)\]|^\[pwr\] key pins now/, OTHER_APP_MS = 5000;
+    const oldApp = () => Object.assign(new Error("Your device is playing the Pix or the Smart. Hold C on it, choose another game, then connect again."), { oldApp: true });
     return link.exclusive(async () => {
       const start = Date.now();
-      let probedList = false, sawRomList = false;
+      let otherSince = 0;
+      let probedList = false, sawRomList = false, asked = 0;
       link.discardInput();
       const record = requestRecord(link, "v (again every 1.2 s)", "connecting");
       try {
         while (Date.now() - start < maxSeconds * 1000) {
           await link.write("v\n");
-          const until = Date.now() + 1200;
+          // The third wait is a long one. A page that went away in the middle of a file leaves the device waiting for its next "n", and
+          // firmware up to 0.9.11 takes every other byte as a sign that the page is still there: only five quiet seconds end that wait.
+          const until = Date.now() + (++asked === 3 ? 6000 : 1200);
           while (Date.now() < until) {
             const line = await link.readLine(until - Date.now());
             if (line === null) break;
@@ -130,12 +141,25 @@ export class Board {
               [this.built, this.builtFor = null] = match[2].split(" for ");
               this.waitingForRom = match[3] === "waiting for a ROM";
               this.game = this.waitingForRom ? null : match[4];
+              this.app = null;
+              record.drop();
+              return true;
+            }
+            const other = line.match(otherAppLine);
+            if (other) {
+              [, this.app, this.version] = other;
+              [this.built, this.builtFor = null] = other[3].split(" for ");
+              this.game = null;
+              this.waitingForRom = false;
               record.drop();
               return true;
             }
             if (/^\[roms\] now playing/.test(line)) sawRomList = true;
             else if (line) link.onLogLine(line);
+            if (otherApp.test(line)) otherSince = otherSince || Date.now();
           }
+          if (otherSince && Date.now() - otherSince > OTHER_APP_MS)
+            throw oldApp();
           // Firmware 1.0.0 does not answer "v" while it waits for a ROM, but it does answer "J": ask once, late, so a slow start is not mistaken for that.
           if (!probedList && Date.now() - start > 12000) {
             probedList = true;
@@ -149,6 +173,7 @@ export class Board {
             return true;
           }
         }
+        if (otherSince) throw oldApp();
       } catch (error) {
         record.failed(error);
         throw error;
@@ -160,7 +185,7 @@ export class Board {
 
   // For a failure record: which firmware answered, and what it said it was doing.
   get recordNote() {
-    return `device: Tamacube firmware ${this.version || "unknown"}${this.built ? `, built ${this.built}` : ""}, ${this.waitingForRom ? "waiting for a ROM" : `game ${this.game || "unknown"}`}`;
+    return `device: Tamacube firmware ${this.version || "unknown"}${this.built ? `, built ${this.built}` : ""}, ${this.waitingForRom ? "waiting for a ROM" : `game ${this.game || this.app || "unknown"}`}`;
   }
 
   get canManageFiles() {
@@ -170,6 +195,11 @@ export class Board {
   // Has this firmware what came in with `version` of the numbers before Tamacube's own (1.1.0, 1.2.0)? Every build with one of Tamacube's own has.
   atLeastEarly(version) {
     return !fromBeforeOwnNumbers(this) || compareVersions(this.version, version) >= 0;
+  }
+
+  // The longest path of a game this device lists, in bytes (rom-names.js).
+  get longestPath() {
+    return fromBeforeOwnNumbers(this) || compareVersions(this.version, FIRST_VERSION_WITH_LONG_NAMES) < 0 ? PATH_BYTES_EARLIER : PATH_BYTES;
   }
 
   // What the page calls this firmware: its number, or for a build from before Tamacube's own numbers (it says 1.2.0 or less) what it is.
@@ -250,23 +280,30 @@ export class Board {
     return link.exclusive(async () => {
       const record = requestRecord(link, `F${path},${data.length}`);
       try {
-        link.discardInput();
-        await link.write(`F${path},${data.length}\n`);
-        const ready = await link.waitForLine(/^\[sdput\] (ready|.*)$/, 15000);
-        if (!ready) throw new Error("The device isn't responding. Press Refresh, then try again.");
-        if (ready[1] !== "ready") throw new Error("The device said: " + ready[0].replace("[sdput] ", ""));
-        for (let offset = 0; offset < data.length; offset += CHUNK) {
-          await link.write(data.subarray(offset, Math.min(offset + CHUNK, data.length)));
-          const ack = await link.readExact(1, 30000); // one "." per chunk: the board drops bytes if we run ahead of it
-          if (ack[0] !== 0x2e) throw new Error("The device lost track of the transfer at " + offset + " bytes.");
-          if (progress && (offset / CHUNK) % 16 === 0) progress(offset, data.length);
-        }
-        const done = await link.waitForLine(/^\[sdput\] (done|FAILED)\b.*$/, 90000);
-        if (!done) throw new Error("The device never said it was finished.");
-        if (done[1] !== "done") throw new Error("The device reports: " + done[0].replace("[sdput] ", ""));
-        const crc = (done[0].match(/crc ([0-9a-f]+)/) || [])[1];
         const mine = hex32(crc32(data));
-        if (crc !== mine) throw new Error(`Checksum mismatch (device ${crc}, file ${mine}). Try again.`);
+        let damaged = "";
+        for (let tries = 1; ; tries++) {
+          link.discardInput();
+          await link.write(`F${path},${data.length}\n`);
+          const ready = await link.waitForLine(/^\[sdput\] (ready|.*)$/, 15000);
+          if (!ready) throw new Error("The device isn't responding. Press Refresh, then try again.");
+          if (ready[1] !== "ready") throw new Error(damaged || "The device said: " + ready[0].replace("[sdput] ", ""));
+          for (let offset = 0; offset < data.length; offset += CHUNK) {
+            await link.write(data.subarray(offset, Math.min(offset + CHUNK, data.length)));
+            const ack = await link.readExact(1, 30000); // one "." per chunk: the board drops bytes if we run ahead of it
+            if (ack[0] !== 0x2e) throw new Error("The device lost track of the transfer at " + offset + " bytes.");
+            if (progress && (offset / CHUNK) % 16 === 0) progress(offset, data.length);
+          }
+          const done = await link.waitForLine(/^\[sdput\] (done|FAILED)\b.*$/, 90000);
+          if (!done) throw new Error("The device never said it was finished.");
+          if (done[1] !== "done") throw new Error("The device reports: " + done[0].replace("[sdput] ", ""));
+          const crc = (done[0].match(/crc ([0-9a-f]+)/) || [])[1];
+          if (crc === mine) break;
+          // Damaged on the way. When the PC asks the device for its name (a browser does as it starts), the device's USB chip can write that question over the first ten
+          // bytes of the packet that is waiting (seen on 25 December, six times in one file). So it is sent once more.
+          damaged = `Checksum mismatch (device ${crc}, file ${mine}). Try again.`;
+          if (tries === UPLOAD_TRIES) throw new Error(damaged);
+        }
         if (progress) progress(data.length, data.length);
         record.drop();
       } catch (error) {
@@ -308,12 +345,82 @@ export class Board {
     });
   }
 
+  // Which mods are installed (firmware board_mods.h): {pet, ezgotchi, replay}, after doing `command` ("11": Tap to pet on, "20": Ezgotchi off).
+  // null: a firmware without mods; replay undefined: one from before that mod.
+  async mods(command = "") {
+    const link = this.link;
+    return link.exclusive(async () => {
+      link.discardInput();
+      await link.write(`*${command}\n`);
+      const said = await link.waitForLine(/^\[mods\] pet=(\d) ezgotchi=(\d)(?: replay=(\d))?/, 2500);
+      return said && { pet: said[1] === "1", ezgotchi: said[2] === "1", replay: said[3] && said[3] === "1" };
+    });
+  }
+
+  // The mods the player added (firmware card_mods.cpp): [{id, on, used, fit, crashed, bytes, sha, file, name, author, version, about, clash}], used: in the running
+  // game now, fit: mod_file.h ModFit, clash: the mod it clashes with. null: a firmware without them, the Pix's or the Smart's app, or a game that takes none.
+  async cardMods() {
+    const link = this.link;
+    return link.exclusive(async () => {
+      for (let tries = 0; tries < 2; tries++) {
+        link.discardInput();
+        await link.write("*3\n");
+        const mods = [], until = Date.now() + 15000;   // (it reads every file)
+        while (Date.now() < until) {
+          const line = await link.readLine(until - Date.now());
+          if (line === null) break;
+          const mod = line.match(/^\[mod\] id=(\d+) on=(\d) used=(\d) fit=(\d+) crash=(\d) bytes=(\d+) sha=([0-9a-f]{64}) ([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)$/);
+          if (mod) {
+            mods.push({ id: Number(mod[1]), on: mod[2] === "1", used: mod[3] === "1", fit: Number(mod[4]), crashed: mod[5] === "1", bytes: Number(mod[6]), sha: mod[7], file: mod[8], name: mod[9], author: mod[10], version: mod[11], about: mod[12], clash: mod[13] });
+            continue;
+          }
+          const end = line.match(/^\[mod\] end: (-?\d+)/);
+          if (end) await link.waitForLine(/^\[mods\] pet=/, 2000);   // how the firmware's own two stand ends every answer: left behind, it is taken for the next one's
+          if (end && Number(end[1]) < 0) return null;
+          if (end && Number(end[1]) === mods.length) return mods;
+          if (end) break;   // a line was lost on the way: once more
+          if (/^\[mods\] pet=/.test(line)) return null;   // only the firmware's own two
+        }
+      }
+      return null;
+    });
+  }
+
+  // true, or why not.
+  async switchCardMod(id, on) {
+    const link = this.link;
+    return link.exclusive(async () => {
+      link.discardInput();
+      await link.write(`*4${on ? 1 : 0}${id}\n`);
+      const said = await link.waitForLine(/^\[mod\] \d+ (?:(on|off)\b.*|no: (.*))$/, 15000);
+      if (!said) return "The device did not answer. Try again.";
+      await link.waitForLine(/^\[mods\] pet=/, 2000);
+      return said[1] ? true : said[2];
+    });
+  }
+
+  // The running game starts again when its mods were switched. true: it does.
+  async restartForMods() {
+    const link = this.link;
+    return link.exclusive(async () => {
+      link.discardInput();
+      await link.write("*5\n");
+      const said = await link.waitForLine(/^\[mod\] restart=(\d)/, 15000);
+      if (said && said[1] === "0") await link.waitForLine(/^\[mods\] pet=/, 2000);
+      return !!said && said[1] === "1";
+    });
+  }
+
   async remove(path) {
     const link = this.link;
     return link.exclusive(async () => {
       link.discardInput();
       await link.write(`E${path}\n`);
-      const reply = await link.waitForLine(/^\[sdrm\] (.*)$/, 10000);
+      // The answer names the file. One that names another is a late answer to an earlier delete, not to this one.
+      const name = path.replace(/[^\x20-\x7e]/g, "").trim(), until = Date.now() + 10000;   // (as readLine gives a line)
+      let reply;
+      do reply = await link.waitForLine(/^\[sdrm\] (.*)$/, until - Date.now());
+      while (reply && / \//.test(reply[1]) && !reply[1].endsWith(" " + name));
       if (!reply) throw new Error("The device did not answer.");
       if (!/^deleted /.test(reply[1])) throw new Error("The device said: " + reply[1]);
     });
@@ -322,7 +429,8 @@ export class Board {
   // ---- the whole card (the file browser, 25 November) ----
 
   // Every file and folder on the card: [{type: "dir"|"file", path, size}] (firmware 1.2.x of 25 November on: serial l).
-  async listAll() {
+  // onEntry is told about each as it arrives.
+  async listAll(onEntry = () => {}) {
     const link = this.link;
     return link.exclusive(async () => {
       link.discardInput();
@@ -336,6 +444,7 @@ export class Board {
           if (line === null) { silent++; continue; }
           silent = 0;
           let m;
+          const before = entries.length;
           // A card is in the slot but the device cannot read its files (firmware 0.9.5 on: the line before "no card"). error.cardUnreadable
           // tells the page, which then does not ask for a card that is already there.
           if (/^\[ls\] card unreadable/.test(line)) { unreadable = true; continue; }
@@ -346,7 +455,8 @@ export class Board {
           }
           if ((m = line.match(/^\[ls\] dir (.+)$/))) entries.push({ type: "dir", path: m[1], size: 0 });
           else if ((m = line.match(/^\[ls\] (\d+) (.+)$/))) entries.push({ type: "file", path: m[2], size: Number(m[1]) });
-          else if ((m = line.match(/^\[ls\] end:(?: (\d+) files)?/))) {
+          if (entries.length > before) { onEntry(entries.at(-1)); continue; }
+          if ((m = line.match(/^\[ls\] end:(?: (\d+) files)?/))) {
             // The device says how many files it listed: fewer here means lines were lost on the way. The page goes on with what came,
             // as before; the console says so.
             const arrived = entries.filter((e) => e.type === "file").length;
