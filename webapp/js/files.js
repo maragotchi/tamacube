@@ -258,7 +258,7 @@ const APP_GAMES = [["/smart.bin", "Smart", "smart"], ["/pix_party.bin", "Pix Par
 // The order of the list (the owner, 26 November): Classic, Tama-Go, Plus Color, iD L, P's, then Meets / On, Smart, Pix; each family by name.
 const FAMILIES = [/^e0c6$/, /^tamago$/, /^friends$/, /^plus-color/, /^(idl|id)/, /^ps$/, /^4u/, /^meets$/, /^smart$/, /^pix$/];
 function familyOrder(rom) {
-  if (rom.own && !onCard(rom.own)) return -1;   // it waits for "Add to games": first
+  if (rom.own && !onCard(rom.own)) return -1;   // it waits for "Add to device": first
   if (!rom.game) return FAMILIES.length + 1;   // a file the board does not know as a game: after the games
   const i = FAMILIES.findIndex((re) => re.test(rom.device || ""));
   return i < 0 ? FAMILIES.length : i;
@@ -801,7 +801,7 @@ const replaceQuestion = (own) => `The ${appGame(own)} is already on the card. Re
 async function addToGames(rom) {
   const there = onCard(rom.own), name = appGame(rom.own);
   if (there && !confirm(replaceQuestion(rom.own))) return;
-  await work("Adding to your games", async () => {
+  await work("Adding to your device", async () => {
     if (rom.own === SMART_PATH) {
       const start = await state.board.fileStart(rom.path, SMART_CODE[1], (done, all) => stepBar(done / all * 0.7, 0.7));
       if (!isKnownSmart(start)) {   // damaged, or another version: only the whole file tells
@@ -923,9 +923,9 @@ function drawGames(body) {
     actions.append(rename, " ", del);
     if (rom.own && !rom.game) {
       const there = onCard(rom.own);
-      const add = button("Add to games", () => addToGames(rom), locked() || (!!there && isPlaying(there)));
+      const add = button("Add to device", () => addToGames(rom), locked() || (!!there && isPlaying(there)));
       add.classList.toggle("main", !there);   // (yellow while the device has none)
-      add.setAttribute("aria-label", `Add ${name.firstChild.textContent} to games`);
+      add.setAttribute("aria-label", `Add ${name.firstChild.textContent} to device`);
       actions.prepend(add, " ");
       tr.className = "waiting";
     }
