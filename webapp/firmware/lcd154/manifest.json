@@ -2,7 +2,7 @@
   "version": "0.9.12",
   "built": "2026-12-30 18:36",
   "device": "lcd154",
-  "note": "Mods, like petting your Tamagotchi and saving GIFs. The Tamagotchi Smart, a Screenshots tab, and more games that can link between two devices.",
+  "note": "Mod support, Pix and Party addition and performance improvements (INCLUDING BATTERY! :D)",
   "offsets": {
     "bootloader": "0x0",
     "partitions": "0x8000",
