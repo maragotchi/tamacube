@@ -335,6 +335,12 @@ async function refresh(afterPlacing = false) {
   // The device did not send its game list (the card's files came, the list did not): the page says so, and does not call its games
   // "Not recognised" or the card empty (3 December).
   state.listUnanswered = listing.answered === false;
+  // The device's list of the whole card ends at 4000 entries, and a file just added to the top folder is the last one in it: on a card with that
+  // much DLC a game was missing from the page (a tester, 30 December). The game list names the top folder's and /roms' files by themselves.
+  if (state.entries.length) {
+    const listed = new Set(state.entries.map((e) => e.path.toLowerCase()));
+    for (const f of listing.files) if (f.size != null && !listed.has(f.path.toLowerCase())) state.entries.push({ type: "file", path: f.path, size: f.size });
+  }
   tellListing(listing);
   state.nowPath = listing.nowPlayingPath || "";
   state.nowName = listing.nowPlaying || "";
