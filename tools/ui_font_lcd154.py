@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Makes the menus' fonts for the Touch-LCD-1.54 (firmware/tama/src/ui/ui_fonts_lcd154.h).
+"""Makes the menus' fonts for the Touch-LCD-1.54 (firmware/libraries/TamaBoard/src/board_ui_fonts_lcd154.h).
 
 Its menus are laid out for 480 x 480 like the 2.16's and halved on the way to the 240 x 240 LCD. The 2.16's letters halved are blurry: their
 strokes end up between two LCD pixels. These are the same three (Segoe UI, its Semibold for the rows and its Bold for the titles) made at the
@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(ROOT, "firmware", "tama", "src", "ui", "ui_fonts.h")
-OUT = os.path.join(ROOT, "firmware", "tama", "src", "ui", "ui_fonts_lcd154.h")
+OUT = os.path.join(ROOT, "firmware", "libraries", "TamaBoard", "src", "board_ui_fonts_lcd154.h")
 FONTS = {"S": ("segoeui.ttf", 11), "B": ("seguisb.ttf", 15), "H": ("segoeuib.ttf", 20)}
 GLYPH = re.compile(r"\{(-?\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+)\}")
 SIDE, PEN, BASE = 64, 16, 32  # the picture a character is drawn in, and where

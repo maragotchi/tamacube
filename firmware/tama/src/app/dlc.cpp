@@ -4,6 +4,7 @@
 #include <esp_heap_caps.h>
 #include <esp_rom_crc.h>
 
+#include "../core/wlog.h"
 #include "app.h"
 #include "game.h"
 #include "romcard.h"
@@ -282,6 +283,7 @@ static bool mixSetOwned(int store, int slot, bool owned) {
   if (!states || mixFirstItem(store) < 0)
     return false;
   uint8_t &b = E->a0ram[states + (uint32_t)item / 4];
+  wlog_write(E, &b, 1);
   const int shift = (item & 3) * 2;
   b = (uint8_t)((b & ~(3 << shift)) | ((owned ? 1 : 0) << shift));
   return true;
@@ -309,8 +311,57 @@ static int mixStoreFor(const uint8_t *record, const char **refusal) {
   return NO_STORE;
 }
 
+// The model a download was made for: 16 bits of its header. The iD L and the P's share their format, so foods, toys and pictures work on
+// both. A program (a game, a place) does not: it calls its own firmware's routines by address, and on another model it stopped the game
+// (24 December: all 36 of the iD L's games on a P's). Games made over for the P's by hand still have the iD L's number, so between those two
+// models the calls decide. Seen from the program, the iD L's routines for downloads lie from 0x400100 on, the P's from 0x400C00. An iD L
+// program may call further up as well (borrowing race, how many dango), a P's program never calls below 0x400C00: one call there makes it
+// the iD L's. A program that calls neither runs on both. What the 4U takes was all made for it: its texts have two bytes for each letter.
+constexpr size_t MODEL_OFFSET = 0x4C;
+constexpr unsigned MODEL_IDL = 0x2DC0, MODEL_PS = 0x8DC0, MODEL_4U = 0x0101, MODEL_MIX = 0x0201;
+constexpr uint8_t TYPE_PROGRAM = 0x94;
+
+// Whose routines a program calls: MODEL_IDL, MODEL_PS, or 0 for neither.
+static unsigned routinesCalled(const uint8_t *record, size_t length) {
+  const auto wordAt = [record](size_t at) { return (unsigned)(record[at] | record[at + 1] << 8); };
+  unsigned maker = record[CATEGORY_OFFSET] == 0x5B && record[FLAG_OFFSET] == 0x02 ? MODEL_PS : 0;  // a Deco Pierce: the P's alone has one
+  for (size_t at = MIN_RECORD_BYTES; at + 6 <= length; at += 2) {
+    const unsigned high = wordAt(at), low = wordAt(at + 2), call = wordAt(at + 4);
+    if (high >> 13 != 6 || low >> 13 != 6 || call >> 9 != 0x0E)  // ext, ext, call: a call to anywhere
+      continue;
+    const uint32_t to = (uint32_t)(at + 4) + ((high >> 3 & 0x3FF) << 22 | (low & 0x1FFF) << 9 | (call & 0xFF) << 1);
+    if (to >= 0x400100 && to < 0x400C00)
+      return MODEL_IDL;
+    if (to >= 0x400C00 && to < 0x402000)
+      maker = MODEL_PS;
+  }
+  return maker;
+}
+
+// NULL when it is for this game, or its model is not known.
+static const char *madeForAnother(const uint8_t *record, size_t length) {
+  const unsigned model = record[MODEL_OFFSET] << 8 | record[MODEL_OFFSET + 1];
+  const bool program = record[TYPE_OFFSET] == TYPE_PROGRAM, twoByteText = model == MODEL_4U || model == MODEL_MIX;
+  if (gameIsPs() || gameIsIdl()) {
+    if (twoByteText)
+      return model == MODEL_4U ? "This is for the 4U" : "This is for the m!x";
+    if (program && (model == MODEL_IDL || model == MODEL_PS)) {
+      const unsigned maker = routinesCalled(record, length);
+      if (maker && (maker == MODEL_IDL) != gameIsIdl())
+        return maker == MODEL_IDL ? "This is for the iD L" : "This is for the P's";
+    }
+  } else if (gameIs4U() && (model == MODEL_IDL || model == MODEL_PS || model == MODEL_MIX)) {
+    return model == MODEL_IDL ? "This is for the iD L" : model == MODEL_PS ? "This is for the P's" : "This is for the m!x";
+  }
+  return NULL;
+}
+
 // Which store a record belongs in. *refusal says why when there is none.
 static int storeFor(const uint8_t *record, size_t length, const char **refusal) {
+  if (const char *other = madeForAnother(record, length)) {
+    *refusal = other;
+    return NO_STORE;
+  }
   if (gameIsMix())
     return mixStoreFor(record, refusal);
   if (gameIsIdl())
@@ -618,6 +669,37 @@ void dlcPierceTakeOut() {
 
 bool dlcPierceIsPluggedIn(const char *path) {
   return pierceImage && (!path || !strcasecmp(path, piercePath));
+}
+
+// A P's keeps one pierce linked. It looks for that pierce every 4 hours, and lets go of it when it was not there for the third time: NOT
+// FOUND, WILL BE UNLINKED, UNLINKED!. Here the clock for that stands still (psKeepPiercesLinked, game.cpp), and with one linked the game
+// takes no other, so whoever had linked a real pierce was left with it for good. This puts the clock to the end of the third wait; the
+// game does the rest once its Tamagotchi is at home.
+constexpr uint32_t PIERCE_STATE = 0x139E;    // 0 none, 2 linked, 4 and 8 after the first two times
+constexpr uint32_t PIERCE_SECONDS = 0x13CE;  // until it looks again, 16 bits
+static bool pierceStateKnown() {             // the code that counts them down, up to the instruction itself, in a firmware with these addresses
+  static const uint8_t CODE[12] = {0x4f, 0xc0, 0xe5, 0x6c, 0x54, 0x2c, 0x04, 0x68, 0x04, 0x18, 0x54, 0x2c};
+  if (!gameIsPs())
+    return false;
+  for (const PsFirmware &ps : PS_FIRMWARES) {
+    if (!memcmp(rom_ptr(E, ps.countdown - sizeof CODE), CODE, sizeof CODE))
+      return true;
+  }
+  return false;
+}
+
+bool dlcPierceIsLinked() {
+  return pierceStateKnown() && mem_read8(E, PIERCE_STATE) != 0;
+}
+
+void dlcPierceUnlink() {
+  if (!dlcPierceIsLinked())
+    return;
+  dlcPierceTakeOut();
+  mem_write8(E, PIERCE_STATE, 8);
+  mem_write8(E, PIERCE_SECONDS, 0);
+  mem_write8(E, PIERCE_SECONDS + 1, 0);
+  Serial.println("[dlc] the game unlinks its pierce now");
 }
 
 bool dlcPiercePlugIn(const char *path, char *message, size_t messageSize) {

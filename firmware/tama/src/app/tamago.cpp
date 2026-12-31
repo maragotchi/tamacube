@@ -1,4 +1,5 @@
 #include "tamago.h"
+#include <board_replay.h>
 #include "mono_lcd.h"
 #include "tamago_icons.h"
 #include "v3_icons.h"
@@ -7,10 +8,13 @@
 #include <board_games.h>
 #include <board_loading.h>
 #include <dirent.h>
+#include <TamaBoard.h>
 #include <esp_heap_caps.h>
+#include <esp_random.h>
 #include <math.h>
 
 #include "../tamago/tamago_core.h"
+#include "../tamago/tamago_petting.h"
 #include "../tamago/v3_core.h"
 #include "../uratama/ura_core.h"
 #include "../uratama/ura_face.h"
@@ -21,11 +25,15 @@
 #include "cardsave.h"
 #include "core_exports.h"
 #include "display.h"
+#include "figure_pieces.h"
 #include "power.h"
 #include "game.h"
 #include "layout.h"
+#include "link.h"
 #include "menus.h"
+#include "petting.h"
 #include "romcard.h"
+#include "toy_link.h"
 #include "ui.h"
 
 constexpr uint32_t KEY_HOLD_MS = 120;         // a tap is held at least this long: the toy wakes on the key and then reads it
@@ -33,7 +41,6 @@ constexpr uint64_t RUN_MAX_US = 100000;       // never run more than this much t
 constexpr uint64_t CATCH_UP_MAX_US = 2000000;  // time the toy fell behind (the screen coming on, a picture saved) is run in the next passes, up to this
 constexpr uint32_t SAVE_EVERY_MS = 60000;
 constexpr uint64_t LATE_OK_US = 30000;  // a pass this much slower than the toy time it ran still counts as kept up (the loops below)
-constexpr uint32_t FIGURE_WINDOW = 8192;      // the figure is read through a window of this size: the game fetches a few bytes at a time
 constexpr int FIGURE_CD_PINS = 1;             // the two "cart detect" pins of a normal figure (see docs/notes/tamago.md)
 constexpr uint32_t ROM_BYTES_TAMAGO = TG_ROM_SIZE;   // 640 KB
 constexpr uint32_t ROM_BYTES_FRIENDS = 0xC0000;      // 768 KB
@@ -44,12 +51,17 @@ static TamaGo *core = nullptr;
 // v3_core.c. When it runs, `core` stays null and `v3` is the game; the app around it (saves, sound, keys, screen) is this file's.
 static V3 *v3 = nullptr;
 static bool isV3 = false;
+// Petting (petPoll below): while the scene is on, the picture is petPicture instead of the game's.
+static TamagoPet *pet = nullptr;
+static bool petOn = false;
+static uint8_t *petPicture = nullptr;  // TAMAGO_W * TAMAGO_H, after *pet
 static uint8_t *windowCopy = nullptr;  // internal RAM for the bank window (see tamagoStart)
 static uint8_t *romImage = nullptr;
 static uint32_t romBytes = ROM_BYTES_TAMAGO;
 static TgModel romModel = TG_MODEL_TAMAGO;
 static uint64_t soundStartUs = 0;
 static bool resyncWanted = true;
+static uint64_t statRenderUs = 0, statLostUs = 0;  // for speedStats
 static bool testMode = false;            // the factory test is running: the game's own state waits in its .sav
 static uint32_t forcedKeysUntil = 0;     // keys held for the toy regardless of the buttons (A+B+C at the test mode's power-on)
 static uint8_t forcedKeys = 0;
@@ -164,6 +176,22 @@ const char *tamagoRomDevice(File &f, size_t size) {
 
 bool tamagoIsUratama() {
   return romIsUra;
+}
+
+bool tamagoCanPet() {
+  return core && core->draw_at;
+}
+
+const uint8_t *tamagoRom(uint32_t *bytes) {
+  *bytes = romImage ? romBytes : 0;
+  return romImage;
+}
+
+uint8_t *tamagoRam(uint32_t *bytes) {
+  *bytes = v3 ? sizeof v3->ram : ura ? sizeof ura->ram : core ? sizeof core->ram : 0;
+  if (testMode || leftGame)
+    return nullptr;
+  return v3 ? v3->ram : ura ? ura->ram : core ? core->ram : nullptr;
 }
 
 bool tamagoHasFigures() {
@@ -341,8 +369,12 @@ static void onV3Tone(V3 *c, int channel, uint32_t hz, uint8_t volume) {
 static char figurePath[FIGURE_PATH_MAX] = "";
 static File figureFile;
 static bool figureOpen = false;
-static uint8_t *figureWindow = nullptr;
-static uint32_t figureWindowBase = 0, figureWindowLen = 0;
+// One figure put in place of another: the toy only notices when its stage was empty for more than a second (with less it played the old
+// figure's games with the new one's pictures), so the new one goes on this much toy time after the old one left. 0: nothing waits.
+constexpr int64_t FIGURE_SWAP_US = 3000000;
+static int64_t figureAwayUs = 0;
+static char leftFigure[FIGURE_PATH_MAX] = "";  // the figure on the stage in the game that waits behind the start screen (leftGame)
+static FigurePieces figurePieces;
 
 static const char *figureKey() {
   static char key[16];
@@ -350,36 +382,33 @@ static const char *figureKey() {
   return key;
 }
 
-// The core asks for bytes of the figure's ROM. They come from the file through a window.
+static void figureRead(void *, uint32_t offset, uint8_t *buffer, uint32_t count);
+
+// The open figure onto the toy's stage: at once, or after a while with nothing there when it takes another figure's place.
+static void figureOntoStage(bool swapped) {
+  figureAwayUs = swapped ? FIGURE_SWAP_US : 0;
+  if (swapped)
+    tg_remove_figure(core);
+  else
+    tg_insert_figure(core, figureRead, nullptr, (uint32_t)figureFile.size(), FIGURE_CD_PINS);
+}
+
+// The core asks for bytes of the figure's ROM.
 static void figureRead(void *, uint32_t offset, uint8_t *buffer, uint32_t count) {
-  while (count) {
-    if (!figureWindowLen || offset < figureWindowBase || offset >= figureWindowBase + figureWindowLen) {
-      if (!figureOpen || !figureWindow) {
-        memset(buffer, 0xFF, count);
-        return;
-      }
-      figureWindowBase = offset & ~(FIGURE_WINDOW - 1);
-      figureFile.seek(figureWindowBase);
-      figureWindowLen = (uint32_t)figureFile.read(figureWindow, FIGURE_WINDOW);
-      if (!figureWindowLen || offset >= figureWindowBase + figureWindowLen) {
-        figureWindowLen = 0;
-        memset(buffer, 0xFF, count);
-        return;
-      }
-    }
-    const uint32_t piece = min<uint32_t>(count, figureWindowBase + figureWindowLen - offset);
-    memcpy(buffer, figureWindow + (offset - figureWindowBase), piece);
-    buffer += piece;
-    offset += piece;
-    count -= piece;
+  if (!figureOpen) {
+    memset(buffer, 0xFF, count);
+    return;
   }
+  figurePieces.read(offset, buffer, count, [](uint32_t from, uint8_t *into) {
+    return figureFile.seek(from) ? (uint32_t)figureFile.read(into, FIGURE_PIECE) : 0u;
+  });
 }
 
 static void closeFigure() {
   if (figureOpen)
     figureFile.close();
   figureOpen = false;
-  figureWindowLen = 0;
+  figurePieces.clear();
 }
 
 // A figure's ROM starts "xx AA 55" (see the figure files).
@@ -398,27 +427,33 @@ bool tamagoInsertFigure(const char *path) {
       f.close();
     return false;
   }
-  if (!figureWindow)
-    figureWindow = (uint8_t *)heap_caps_malloc(FIGURE_WINDOW, MALLOC_CAP_SPIRAM);
-  if (!figureWindow) {
+  for (int n = FIGURE_PIECES; !figurePieces.memory && n; n /= 4) {  // with little memory left fewer pieces do, only slower
+    figurePieces.memory = (uint8_t *)heap_caps_malloc(n * FIGURE_PIECE, MALLOC_CAP_SPIRAM);
+    figurePieces.count = n;
+  }
+  if (!figurePieces.memory) {
     f.close();
     return false;
   }
+  const bool swapped = figureOpen && strcmp(figurePath, path);
+  const bool stillAway = figureAwayUs > 0;  // picked again before the last one was back on
   closeFigure();
   figureFile = f;
   figureOpen = true;
-  figureWindowLen = 0;
   strlcpy(figurePath, path, sizeof figurePath);
   prefs.putString(figureKey(), figurePath);
-  tg_insert_figure(core, figureRead, nullptr, (uint32_t)figureFile.size(), FIGURE_CD_PINS);
-  Serial.printf("[tamago] figure on the stage: %s (%u bytes)\n", path, (unsigned)figureFile.size());
+  figureOntoStage(swapped || stillAway);
+  Serial.printf("[tamago] figure on the stage: %s (%u bytes, %d pieces of it in memory)\n", path, (unsigned)figureFile.size(), figurePieces.count);
   return true;
 }
 
 void tamagoRemoveFigure() {
   if (core)
     tg_remove_figure(core);
+  figureAwayUs = 0;
   closeFigure();
+  free(figurePieces.memory);
+  figurePieces.memory = nullptr;
   figurePath[0] = 0;
   prefs.putString(figureKey(), "");
   Serial.println("[tamago] stage is empty");
@@ -534,7 +569,7 @@ void tamagoSave() {
   else
     tg_state_save(core, blob);
   const int slot = cardSaveWrite(game.path, blob, size);
-  char path[80];
+  char path[BOARD_BESIDE_BYTES];
   cardSavePath(game.path, slot < 0 ? 0 : slot, path, sizeof path);
   if (slot >= 0) {
     if (v3)
@@ -626,7 +661,7 @@ static void startScreenStep() {
     }
     tg_state_load(core, leftGame, tg_state_size());
     if (figureOpen)  // the state remembers the stage as it was when it was saved: the stage as it is now counts
-      tg_insert_figure(core, figureRead, nullptr, (uint32_t)figureFile.size(), FIGURE_CD_PINS);
+      figureOntoStage(leftFigure[0] && strcmp(leftFigure, figurePath));  // (another one was picked at the start screen)
     else
       tg_remove_figure(core);
     keysWaitRelease = true;  // the B that picked DOWNLOAD is not the game's
@@ -640,6 +675,28 @@ static void startScreenStep() {
 }
 
 // ---- start and loop -----------------------------------------------------------------------------------------------------------------
+
+// One pass of the v3 or the Uratama, `due` us of its time. While its link has the radio on it runs 8 ms at a time with the link looked after in
+// between, and it stands still while the other toy's answer is on its way (con_ir.h). Returns the time it stood still: it is not made up for.
+constexpr uint32_t LINK_SLICE_US = 8000;
+template <typename Run, typename Now>
+static uint64_t runWithLink(uint64_t due, Run run, Now now) {
+  while (due && toyLinkUp()) {
+    if (toyLinkIrHold(now())) {
+      toyLinkIrTick(now());
+      statLostUs += due;
+      return due;
+    }
+    const uint32_t slice = due < LINK_SLICE_US ? (uint32_t)due : LINK_SLICE_US;
+    run(slice);
+    toyLinkIrTick(now());
+    due -= slice;
+  }
+  if (due)
+    run((uint32_t)due);
+  toyLinkIrTick(now());
+  return 0;
+}
 
 static void v3Start() {
   v3 = (V3 *)heap_caps_calloc(1, sizeof(V3), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);  // touched on every instruction
@@ -657,6 +714,7 @@ static void v3Start() {
   const bool resumed = loadSave();  // (the v3 keeps its own game in its EEPROM; the .sav holds that and the clock, as for the Tama-Go)
   v3->rom = romImage;
   v3->on_tone = onV3Tone;
+  v3_ir = toyLinkAttach(LINK_FAMILY_V3);
   soundStartUs = esp_timer_get_time() - 1000000;
   Lcd *lcd = &E->lcd;
   lcd->sleep_out = true;
@@ -695,9 +753,11 @@ void tamagoStart(bool restart) {
   const bool resumed = loadSave();
   if (resumed && restart)
     startScreenBegin();
+  toyLinkAttach(romModel == TG_MODEL_FRIENDS ? LINK_FAMILY_FRIENDS : LINK_FAMILY_TAMAGO);
   soundStartUs = esp_timer_get_time() - 1000000;
 
   String remembered = romModel == TG_MODEL_TAMAGO ? prefs.getString(figureKey(), "") : String("");   // only the Tama-Go has figures
+  strlcpy(leftFigure, remembered.c_str(), sizeof leftFigure);
   if (remembered.length() && !tamagoInsertFigure(remembered.c_str())) {
     Serial.printf("[tamago] the figure %s is not on the card any more\n", remembered.c_str());
     prefs.putString(figureKey(), "");
@@ -735,30 +795,12 @@ void tamagoPicture(uint8_t *shades) {
   }
   if (v3)
     v3_render(v3, shades);
+  else if (petOn)
+    memcpy(shades, petPicture, TAMAGO_W * TAMAGO_H);
   else if (core)
     tg_render(core, shades);
   else
     memset(shades, 0, TAMAGO_W * TAMAGO_H);
-}
-
-void tamagoDrawDimmed(uint16_t *canvas) {
-  uint8_t shades[TAMAGO_W * TAMAGO_H];
-  tamagoPicture(shades);
-  const TamagoGeometry g = tamagoGeometry();
-  const int top = (LCD_PX - g.h * g.scale) / 2, left = (LCD_PX - g.w * g.scale) / 2;
-  uint16_t dim[4];
-  for (int s = 0; s < 4; s++)
-    dim[s] = uiBlend(tamagoColour(s), 0, 10);
-  for (int y = 0; y < LCD_PX; y++) {
-    if (LCD_Y0 + y < uiClipTop() || LCD_Y0 + y >= uiClipBottom())
-      continue;  // (only the rows being drawn: ui.h)
-    uint16_t *row = canvas + (size_t)(LCD_Y0 + y) * UI_W + LCD_X0;
-    const int py = y - top;
-    for (int x = 0; x < LCD_PX; x++) {
-      const int px = x - left;
-      row[x] = (py >= 0 && py < g.h * g.scale && px >= 0 && px < g.w * g.scale) ? dim[shades[(py / g.scale) * g.w + px / g.scale]] : dim[0];
-    }
-  }
 }
 
 void tamagoCopyPicture(uint16_t *image) {
@@ -827,7 +869,6 @@ void tamagoBenchmark() {
 }
 
 // Every 5 s: how much toy time ran per wall second (1.00 = real speed) and where the wall time went.
-static uint64_t statRenderUs = 0, statLostUs = 0;
 static void speedStats(uint64_t runStartUs, uint64_t cyclesRun, uint64_t instrRun) {
   static uint64_t windowStart = 0, cycles = 0, runUs = 0, instr = 0, busyUs = 0, busyInstr = 0, busyCycles = 0;
   const uint64_t now = esp_timer_get_time();
@@ -848,6 +889,10 @@ static void speedStats(uint64_t runStartUs, uint64_t cyclesRun, uint64_t instrRu
                 (double)cycles / TG_CLOCK_HZ / (span / 1e6), 100.0 * runUs / span, 100.0 * statRenderUs / span, statLostUs / 1000.0,
                 instr / (span / 1e6) / 1e6, busyUs ? busyInstr / (double)busyUs : 0.0,
                 busyUs ? (double)busyCycles / TG_CLOCK_HZ / (busyUs / 1e6) : 0.0, (unsigned)getCpuFrequencyMhz());
+  if (figureOpen)
+    Serial.printf("[tamago] figure: %u card reads\n", (unsigned)figurePieces.reads);
+  figurePieces.reads = 0;
+  displayPrintPictures();
   windowStart = now;
   cycles = runUs = instr = busyUs = busyInstr = busyCycles = statRenderUs = statLostUs = 0;
 }
@@ -855,11 +900,14 @@ static void speedStats(uint64_t runStartUs, uint64_t cyclesRun, uint64_t instrRu
 // ---- the packet link: the "Tamaemu Multiplayer" page passes the game's infrared packets between this toy and a pretend one -------------
 // Y1 / Y0 turn it on / off. While it is on, a packet the game sends is printed as "[tglink] tx <64 hex>", "[tglink] polling 1/0" says whether
 // the game is on its connection screen (asking its receiver), and Z<64 hex> hands the game a packet from the other side (only when it is asking).
-static bool linkWasPolling = false;
+// With it off the packets go to another device over the radio (toy_link.h).
+static bool linkWasPolling = false, webLink = false;
 
 void tamagoLinkSet(bool on) {
   if (!core || romIsUra)
     return;
+  webLink = on;
+  toyLinkStop();
   tg_link_enable(core, on);
   linkWasPolling = false;
   Serial.printf("[tglink] %s\n", core->link_on ? "on" : on ? "not for this game" : "off");
@@ -868,7 +916,7 @@ void tamagoLinkSet(bool on) {
 void tamagoLinkGive(const char *hex) {
   uint8_t bytes[64];
   const size_t n = strlen(hex) / 2;
-  if (!core || !core->link_on || n < 1 || n > sizeof bytes) {
+  if (!core || !webLink || !core->link_on || n < 1 || n > sizeof bytes) {
     Serial.println("[tglink] rx refused");
     return;
   }
@@ -893,6 +941,14 @@ void tamagoLinkGive(const char *hex) {
 }
 
 static void linkPump() {
+  if (testMode) {
+    toyLinkStop();
+    return;
+  }
+  if (!webLink) {
+    toyLinkPacketTick(core);
+    return;
+  }
   if (!core->link_on)
     return;
   char line[160] = "[tglink] tx ";
@@ -961,7 +1017,7 @@ static void v3Loop() {
   }
   v3_set_keys(v3, held);  // A, B, C = left, middle, right: the same bits
   const uint64_t cyclesBefore = v3->cycles, instrBefore = v3->instr, runStartUs = esp_timer_get_time();
-  v3_run(v3, (uint32_t)(due * (V3_CLOCK_HZ / 1000000u)));
+  toyOffset += runWithLink(due, [](uint32_t us) { v3_run(v3, us * (V3_CLOCK_HZ / 1000000u)); }, [] { return v3->cycles; }) / 1e6;
   flushTones(v3Seconds(v3), false);
   const bool keptUp = esp_timer_get_time() - runStartUs <= due + LATE_OK_US && !behindUs;  // (see the Tama-Go loop)
   E->emu_secs = v3Seconds(v3) - SOUND_LOOKAHEAD;
@@ -997,6 +1053,104 @@ static void v3Loop() {
 }
 
 static void uraLoop();
+// ---- petting: a tap in its room and it comes to the glass (tamago/tamago_petting.h has the scene) --------------------------------------
+// The Tama-Go and the Friends. The toy goes on underneath with no key pressed. A and B send the Tamagotchi home, C ends the scene at once. The
+// touch chip is awake only while the toy's screen is lit, as for the classics' knock sensor (e0c6.cpp) and the Meets (meets.cpp petPoll).
+static void petOver() {
+  petOn = false;
+  tg_pet_stop(core);
+  buttonsClear();
+  buttonsSwallowUntilReleased(7);
+  Serial.printf("[pet] back in the room: happy %d times, hearts +%d\n", pet->given, pet->points);
+}
+
+static void petPoll(bool lit) {
+  constexpr uint32_t CHIP_WAKE_MS = 150, TAP_MOST_MS = 450, HOLD_MS = 600, LIFTED_MS = 120;
+  if (!PETTING_FEATURE || !touchAvailable() || !core->draw_at || testMode || leftGame)
+    return;
+  static bool chipAwake = false, wasDown = false, used = false;
+  static uint32_t chipReadyAt = 0, downAt = 0, lastSeen = 0;
+  static int x = 0, y = 0;
+  const uint32_t ms = millis();
+  if (!lit) {
+    if (petOn)
+      petOver();
+    if (chipAwake)
+      touchSleep();
+    chipAwake = wasDown = false;
+    return;
+  }
+  if (!chipAwake) {
+    touchWake();  // a reset pulse: it answers CHIP_WAKE_MS later
+    chipAwake = true;
+    chipReadyAt = ms + CHIP_WAKE_MS;
+    return;
+  }
+  if ((int32_t)(ms - chipReadyAt) < 0)
+    return;
+  int px, py;
+  const bool down = displayGameTouch(&px, &py) && px >= LCD_X0 && px < LCD_X0 + LCD_PX && py >= LCD_Y0 && py < LCD_Y0 + LCD_PX;
+  if (down) {
+    x = (px - LCD_X0) * 128 / LCD_PX;
+    y = (py - LCD_Y0) * 128 / LCD_PX;
+    lastSeen = ms;
+    buttonsNoteActivity();  // the screen stays lit as after a key
+  }
+  if (petOn) {
+    const uint8_t keys = buttonsHeld();
+    const int did = tg_pet_step(core, pet, ms, down, x, y, keys & 4 ? 1 : keys ? 2 : 0);
+    if (pet->tune) {
+      pettingTune(pet->tune);
+      pet->tune = 0;
+    }
+    if (did & TPET_HAPPIER)
+      Serial.printf("[pet] happy: %d\n", pet->given);
+    if (did & TPET_OVER)
+      petOver();
+    else if (did & TPET_DREW)
+      memcpy(petPicture, pet->frame, TAMAGO_W * TAMAGO_H);
+    used = true;  // the finger that is still there now does not start the next one
+    return;
+  }
+  if (!down && wasDown && ms - lastSeen < LIFTED_MS)  // the chip lost it for a moment
+    return;
+  if (down && !wasDown)
+    downAt = ms;
+  const bool asked = !used && !boardReplayDrawing() && ((!down && wasDown && lastSeen - downAt <= TAP_MOST_MS) || (down && wasDown && ms - downAt >= HOLD_MS));
+  if (!down)
+    used = false;
+  wasDown = down;
+  if (!asked)
+    return;
+  used = down;
+  if (!pet && !(pet = (TamagoPet *)heap_caps_calloc(1, sizeof(TamagoPet) + TAMAGO_W * TAMAGO_H, MALLOC_CAP_SPIRAM)))
+    return;
+  petPicture = (uint8_t *)(pet + 1);
+  const int can = tg_pet_can(core, pet);
+  if (can == TPET_CAN && tg_pet_start(core, pet, ms, esp_random())) {
+    memcpy(petPicture, pet->room, TAMAGO_W * TAMAGO_H);  // the game's picture as it is, until the scene's first
+    petOn = true;
+    buttonsClear();
+  } else if (can == TPET_CANNOT) {
+    pettingTune(TPET_TUNE_CANNOT);
+  }
+  Serial.printf("[pet] tap: %s\n", petOn ? "it comes" : can == TPET_CANNOT ? "it can't come now" : "not in its room");
+}
+
+
+// The Driving race of the Kuromametchi figure steers right for as long as C is held, and a long bend opened the menu in the middle of it
+// (GitHub issue 11). While that race is on, a held C is the game's alone; the hold it ends with does not open the menu either: C has to be
+// let go first. The toy keeps the number of the scene it is playing at $23, and the race is the only one of all the figures' with this one
+// (15 figures compared on the PC, 30 December 2026). It ends by itself, driven or not, so the menu is never away for long.
+static bool holdIsTheGames() {
+  constexpr uint8_t SCENE_AT = 0x23, SCENE_DRIVING = 0x3B;
+  static bool steering = false;
+  if (!(buttonsHeld() & KEY_C))
+    steering = false;
+  else if (core->model == TG_MODEL_TAMAGO && core->figure_in && core->ram[SCENE_AT] == SCENE_DRIVING)
+    steering = true;
+  return steering;
+}
 void tamagoLoop() {
   if (romIsUra) {
     uraLoop();
@@ -1036,7 +1190,8 @@ void tamagoLoop() {
 
   const uint32_t ms = millis();
   const bool dark = displayMonoScreenTick();  // before the keys: a key that wakes the screen is not the game's
-  const uint8_t tapped = buttonsForGame();
+  petPoll(!dark && pettingOn());
+  const uint8_t tapped = petOn ? (buttonsForGame(), 0) : buttonsForGame();  // (none for the toy while its Tamagotchi is at the glass)
   // A key is down while it is held, and a quick tap at least KEY_HOLD_MS from when it went down (as for the first-generation toys,
   // e0c6.cpp). The minimum used to restart on every pass while the key was held, so each key was let go 120 ms late: presses less
   // than 200 ms apart ran into one another and only the first counted (26 November).
@@ -1061,6 +1216,8 @@ void tamagoLoop() {
   tg_set_keys(core, held);
   const uint64_t cyclesBefore = core->cycles, instrBefore = core->instr, runStartUs = esp_timer_get_time();
   tg_run(core, (uint32_t)(due * (TG_CLOCK_HZ / 1000000u)));
+  if (figureAwayUs > 0 && (figureAwayUs -= (int64_t)due) <= 0)
+    figureOntoStage(false);
   if (leftGame)
     startScreenStep();
   endToneIfQuiet(core->cycles);  // a note whose wave stopped in this pass and nothing written since
@@ -1080,7 +1237,7 @@ void tamagoLoop() {
     uint8_t pressed;
     buttonsPoll(&pressed);
   }
-  if (menuCheckHold())
+  if (!holdIsTheGames() && menuCheckHold())
     resyncWanted = true;
   if (now - lastRenderUs > 33000) {
     lastRenderUs = now;
@@ -1134,6 +1291,7 @@ static void uraStart() {
   memset(ura->eeprom, 0xFF, sizeof ura->eeprom);  // a new EEPROM is blank
   ura_init(ura, romImage, romBytes);
   const bool resumed = loadSave();
+  ura_ir = toyLinkAttach(LINK_FAMILY_URATAMA);
   soundStartUs = esp_timer_get_time() - 1000000;
   Lcd *lcd = &E->lcd;  // the panel code looks at these
   lcd->sleep_out = true;
@@ -1211,7 +1369,7 @@ static void uraLoop() {
   }
   ura_set_keys(ura, held);
   const uint64_t cyclesBefore = ura->cycles, instrBefore = ura->instr, runStartUs = esp_timer_get_time();
-  uraRun((uint32_t)(due * (URA_CLOCK_HZ / 1000000u)));
+  toyOffset += runWithLink(due, [](uint32_t us) { uraRun(us * (URA_CLOCK_HZ / 1000000u)); }, [] { return ura->cycles * 4; }) / 1e6;
   flushTones(uraSeconds(), false);
   const bool keptUp = esp_timer_get_time() - runStartUs <= due + LATE_OK_US && !behindUs;  // (see the Tama-Go loop)
   E->emu_secs = uraSeconds() - SOUND_LOOKAHEAD;

@@ -8,6 +8,7 @@
 #include "audio.h"
 #include "core_exports.h"
 #include "e0c6.h"
+#include "emulation.h"
 #include "game.h"
 #include "meets.h"
 #include "petting.h"
@@ -41,7 +42,7 @@ bool gameCopyPicture(uint16_t *image, int *w, int *h) {
     const uint32_t p = rgba[i];
     image[i] = ((p >> 8) & 0xF800) | ((p >> 5) & 0x07E0) | ((p >> 3) & 0x001F);
   }
-  pettingPaintOnCapture(image, *w, *h);
+  pettingPaintOver(image, 1, *w, false, false);
   return true;
 }
 
@@ -76,10 +77,11 @@ void previewTick() {
   static bool first = true;
   const uint32_t ms = millis();
   if (first ? ms > FIRST_PREVIEW_MS : ms - lastMs > PREVIEW_EVERY_MS) {
-    // The write stops the game for ~160 ms: not in the middle of a sound (audio.h). A call that never pauses gets it after 2 minutes.
+    // The write stops the game for ~160 ms: not in the middle of a sound (audio.h) or of a link. A call that never pauses gets it
+    // after 2 minutes.
     if (!dueSince)
       dueSince = ms ? ms : 1;
-    if (audioQuietMs() < CARD_WRITE_QUIET_MS && ms - dueSince < CARD_WRITE_GIVE_UP_MS)
+    if ((audioQuietMs() < CARD_WRITE_QUIET_MS || emulationLinkOpen()) && ms - dueSince < CARD_WRITE_GIVE_UP_MS)
       return;
     dueSince = 0;
     first = false;

@@ -5,6 +5,7 @@
 // tolerances). Add a row for each new kind of handheld.
 #pragma once
 #include <Arduino.h>
+#include <board_games.h>
 
 struct GameConfig {
   const char *name;
@@ -24,7 +25,7 @@ enum ConfigRow : uint8_t { CONFIG_PLUS_COLOR = 0, CONFIG_IDL = 1, CONFIG_PS = 2,
 extern const GameConfig GAME_CONFIGS[8];
 
 struct CurrentGame {
-  char path[64];   // ROM file on the card
+  char path[BOARD_PATH_BYTES];  // ROM file on the card
   char label[24];  // file name without ".bin"
   uint32_t hash;   // of the path: keys the saved settings and the saved game
   int profile;     // row of ROM_PROFILES

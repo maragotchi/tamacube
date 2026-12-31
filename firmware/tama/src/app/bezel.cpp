@@ -117,7 +117,7 @@ constexpr uint32_t PEEK_PIXELS = (uint32_t)PEEK_W * PEEK_R * 2 + (uint32_t)PEEK_
 static_assert(LCD_WIDTH % PEEK_DIV == 0 && LCD_Y0 % PEEK_DIV == 0 && LCD_HEIGHT == LCD_WIDTH, "the small border's geometry");
 static uint16_t *peekSmall = nullptr;  // top, bottom, left, right, like the file, every third pixel of every third row
 
-bool bezelPeek(const char *name) {
+bool bezelPeek(const char *name, bool (*stop)()) {
   if (!strcmp(name, peekName) && peekSmall)
     return true;
   peekName[0] = 0;
@@ -127,8 +127,8 @@ bool bezelPeek(const char *name) {
     peekSmall = (uint16_t *)heap_caps_malloc(PEEK_PIXELS * 2, MALLOC_CAP_SPIRAM);
   uint16_t *row = (uint16_t *)malloc(LCD_WIDTH * 2);
   const bool mounted = SD.cardType() != CARD_NONE;
-  bool ok = false;
-  if (peekSmall && row && (mounted || cardMount())) {
+  bool ok = false, stopped = stop && stop();
+  if (peekSmall && row && !stopped && (mounted || cardMount())) {
     char path[64];
     snprintf(path, sizeof path, "/borders/%s.bdr", name);
     File f = SD.open(path, FILE_READ);
@@ -141,7 +141,8 @@ bool bezelPeek(const char *name) {
       for (int strip = 0; strip < 4 && ok; strip++) {
         const int width = strip < 2 ? LCD_WIDTH : LCD_Y0, rows = strip < 2 ? LCD_Y0 : LCD_HEIGHT - 2 * LCD_Y0;
         for (int r = PEEK_DIV / 2; r < rows && ok; r += PEEK_DIV) {
-          ok = f.seek(at + (uint32_t)r * width * 2) && f.read((uint8_t *)row, width * 2) == width * 2;
+          stopped = stop && stop();
+          ok = !stopped && f.seek(at + (uint32_t)r * width * 2) && f.read((uint8_t *)row, width * 2) == width * 2;
           for (int c = PEEK_DIV / 2; c < width; c += PEEK_DIV)
             *out++ = row[c];
         }
@@ -154,6 +155,8 @@ bool bezelPeek(const char *name) {
       cardUnmount();
   }
   free(row);
+  if (stopped)
+    return false;
   if (!ok) {
     Serial.printf("[bezel] /borders/%s.bdr: %s\n", name, peekSmall ? "not a border this board can read" : "no memory for its picture");
     return false;
@@ -271,7 +274,7 @@ static uint16_t towardsWhite(uint16_t p, uint8_t white) {
 static void fillFrameRect(int x0, int y0, int w, int h, bool lit, int solid = -1, uint8_t white = 0) {
   if (!displayBand)
     return;
-  const int rowsPerPush = max(2, ((LCD_PX * BAND_DST) / w) & ~1);
+  const int rowsPerPush = max(2, (DISPLAY_BAND_ROOM / w) & ~1);
   for (int y = y0; y < y0 + h; y += rowsPerPush) {
     const int rows = min(rowsPerPush, y0 + h - y);
     for (int r = 0; r < rows; r++) {
@@ -289,7 +292,7 @@ static void fillFrameRect(int x0, int y0, int w, int h, bool lit, int solid = -1
         for (int c = 0; c < w; c++)
           displayBand[r * w + c] = towardsWhite(displayBand[r * w + c], white);
     }
-    gfx->draw16bitRGBBitmap(x0, y, displayBand, w, rows);
+    displayPushBand(x0, y, w, rows);
   }
 }
 
@@ -324,7 +327,8 @@ static int flashStepShown = -1;
 
 void bezelFlash() {
   flashStepShown = -1;
-  flashStartMs = millis() | 1;
+  const uint32_t ms = millis();
+  flashStartMs = ms ? ms : 1;  // (not `| 1`: a start 1 ms ahead looked like a flash long over)
 }
 
 static void drawFrameMixed(int solid, uint8_t white) {
@@ -337,13 +341,48 @@ static void drawFrameMixed(int solid, uint8_t white) {
   fillFrameRect(LCD_X0 + LCD_PX, LCD_Y0, LCD_WIDTH - LCD_X0 - LCD_PX, LCD_PX, themed, solid, white);
 }
 
+// The same flash on a stretched picture (the owner, 29 December: "the screen should like flash white gently"): up to three quarters white and
+// back in half a second. The panel shows a new picture every 17 ms at best.
+struct PictureStep {
+  uint16_t atMs;
+  uint8_t quarters;
+};
+static const PictureStep PICTURE_STEPS[] = {{0, 1}, {50, 2}, {100, 3}, {220, 2}, {340, 1}, {460, 0}};
+static uint8_t pictureWhite = 0;
+static bool pictureWhiteChanged = false;
+int bezelPictureWhite() {
+  return pictureWhite;
+}
+bool bezelPictureWhiteChanged() {
+  return pictureWhiteChanged;
+}
+static void pictureWhiteIs(uint8_t quarters) {
+  pictureWhiteChanged = quarters != pictureWhite;
+  pictureWhite = quarters;
+}
+static void updatePictureFlash(bool screenLit) {
+  const uint32_t start = flashStartMs;
+  uint8_t quarters = 0;
+  if (start && screenLit) {
+    const uint32_t elapsed = millis() - start;
+    for (const PictureStep &s : PICTURE_STEPS) {
+      if (elapsed >= s.atMs)
+        quarters = s.quarters;
+    }
+  }
+  if (start && !quarters)  // over, or the screen went dark
+    flashStartMs = 0;
+  pictureWhiteIs(quarters);
+}
+
 void bezelUpdate(bool screenLit) {
   if (displayStretch()) {  // the picture fills the panel: there is no frame to paint (display.h)
-    flashStartMs = 0;
+    updatePictureFlash(screenLit);
     flashStepShown = -1;
     bezelOn = false;
     return;  // (bezelDirty stays: the frame is painted when the stretch is turned off)
   }
+  pictureWhiteIs(0);
   const uint32_t start = flashStartMs;
   if (start) {
     const uint32_t elapsed = millis() - start;

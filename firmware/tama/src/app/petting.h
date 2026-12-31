@@ -14,8 +14,12 @@
 // Decides whether the touch chip stays awake (only Plus Color uses it). Call once the game is loaded.
 void pettingBegin();
 
+// Settings > Mods > "Tap to pet": the petting scene in every game that has it, off until it is ticked. One setting for the board.
+bool pettingOn();
+
 // From the main loop: reads the touch chip and runs the rub / tap / long-press detection.
 void pettingPoll();
+void pettingTune(int tune);  // for the Meets' scene (meets/meets_petting.h MPET_TUNE_...): the same tunes
 
 // True when the overlay has hearts on the panel, or just lost the last one: the picture must be redrawn in full.
 bool pettingNeedsFullRedraw();
@@ -26,5 +30,6 @@ void pettingTestLongPress();       // '|'  a pretend long press
 void pettingTestRub(uint32_t ms);  // ';'  a synthetic left-right rub
 void pettingCapturePanel();        // '$'  the picture area of the panel as drawn now, 384x384 RGB565
 void pettingDumpObjects();         // 'O'  the picture objects the game is drawing
-// Draws the hearts onto a 128x128 handheld-sized image (the 'L' screen capture).
-void pettingPaintOnCapture(uint16_t *image, int width, int height);
+// Draws the hearts and the speech bubble onto a 128x128 handheld-sized picture (the 'L' screen capture, the Replay mod's GIF). The dot at x, y is
+// first[x * across + y * down]; the picture's colours are the game's own, `inverted` and `bgr` as in lcdToPanelColour (false: the panel's).
+void pettingPaintOver(uint16_t *first, int across, int down, bool inverted, bool bgr);

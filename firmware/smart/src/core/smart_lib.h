@@ -1,5 +1,6 @@
 /* Tamagotchi Smart emulator as a library (DLL) for the Windows player: the harness' memory/peripheral model (smart_pc.c) with a resumable run loop.
  * Build: python -m ziglang cc -O2 -shared -target x86_64-windows-gnu -o smart_win.dll smart_lib.c unsp_core.c */
+#include "smart_touch.h"
 #define main smart_pc_main
 #include "smart_pc.h"
 #undef main
@@ -13,12 +14,9 @@
 #ifdef SM_NOW
 static uint32_t prof_run, prof_ev, prof_spu;
 #endif
-static UnspCore LC; static uint64_t ev_frame, ev_t10, ev_t00, ev_t08, ev_rtc; static unsigned live_mask;
+static UnspCore LC; static uint64_t ev_frame, ev_t10, ev_t00, ev_t08; static unsigned live_mask;
 #ifndef SM_SLICE
-#define SM_SLICE 1200                            /* cycles between event-loop passes (translated code runs until then; the interpreter stops after the same budget) */
-#endif
-#ifndef SM_SPU_BATCH_SHIFT
-#define SM_SPU_BATCH_SHIFT 6                     /* sound is produced 64 samples (0.9 ms) at a time: every event-loop pass (28,000 a second) cost 10-15% of the board's time, even in silence */
+#define SM_SLICE 4800                            /* cycles between event-loop passes (translated code runs until then; the interpreter stops after the same budget) */
 #endif
 #ifndef AUDIO_RING
 #define AUDIO_RING (1 << 18)
@@ -28,7 +26,7 @@ static UnspCore LC; static uint64_t ev_frame, ev_t10, ev_t00, ev_t08, ev_rtc; st
 #endif
 static uint64_t spu_next_fp, spu_step_fp, out_step_fp, aacc_fp, spu_rate_fp; static int32_t mixl_i, mixr_i, an_i;
 static int16_t *aring; static unsigned aw, ar; static double aacc, an; static double out_rate = 44100.0; static double mixl, mixr;
-static uint64_t cyc_frame, cyc_t10, cyc_t00, cyc_t08, cyc_rtc, touch_next;
+static uint64_t cyc_frame, cyc_half, cyc_third, cyc_t10, cyc_t00, cyc_t08, touch_next;
 /* The frame interrupt comes 34.6 times a second on a real toy: the game takes one step per frame (animations, sound effects, timed messages),
  * and the "Welcome to Tama Work!" bubble (300 frames) stays 8.67 s, measured by the user with a stopwatch; at 60 it stayed 4.97 s. The pet's
  * needs follow the clock chip, not the frames (the same values at 34.6 and 60 over two hours), so the menu's "Fast" (60) only speeds up the rest. */
@@ -44,20 +42,68 @@ EXPORT uint32_t sm_pcbucket(int i) { return pcb[i & 0x7fff]; }
 #endif
 static int sleeping; static uint64_t halt_end;
 #define SLEEPING_CYCLES ((uint64_t)(cpu_hz / 2.0))   /* the game running this long since its last halt is awake */
-static int irq2_always = -1;
-static inline int irq2_on(void) { if (irq2_always < 0) irq2_always = getenv("IRQ2ALWAYS") != NULL; return shake_on || irq2_always; }
 static uint64_t idle_skips, idle_cycles;
 static uint32_t frame_irqs, frame_waits, touch_reads; static uint16_t wait_61d;     /* serial 'Q': frame interrupts raised, frames the game waited for, its touch reads */
+static volatile int snap_want; static uint32_t snap_frame; static __attribute__((noinline)) void snap_take(void);      /* the frame snapshot, below */
 static uint64_t next_event_cycles(void)
 {
     uint64_t t = ev_frame;
-    if (ev_t10 < t) t = ev_t10; if (ev_t00 < t) t = ev_t00; if (ev_t08 < t) t = ev_t08; if (irq2_on() && ev_rtc < t) t = ev_rtc; if (half_next < t) t = half_next;
+    if (ev_t10 < t) t = ev_t10; if (ev_t00 < t) t = ev_t00; if (ev_t08 < t) t = ev_t08; if (motion_period && (motion_fed || shake_on) && motion_next < t) t = motion_next; if (half_next < t) t = half_next;
     if (tb_period && tb_next < t) t = tb_next; if (adc_period && adc_next < t) t = adc_next; if (touch_pending && touch_due < t) t = touch_due;
     return t;
 }
+/* ---- Fast menus (sm_set_fast_menus). An icon's answer takes 1.3 s on the toy: 14 steps in which it only shows its ripple, 10 that fade to black, a save, before
+ * which the program counts to a million with the sound already off (0x091a32: 0.3 s), and 10 that fade in again. A page takes 12 steps to slide. The game still goes
+ * through all of its steps here, they only come sooner: twice as soon in a menu, for a while after a touch, and in the fade to black (the save ends a sound that is still
+ * playing, and the menu's beep lasts 180 ms); three times as soon in the fade back in. The count is left out, and so are the waits (0.66 s) for the toy's own LCD when it
+ * wakes. The sound, the clock and the timers keep their own time, and the home room, the games and the scenes the toy's pace. */
+#define MENU_STEPS 30     /* after a touch: seen as a tap (up to 7), then the ripple or the page's slide */
+#define CHANGE_STEPS 40   /* a change of screen: out, the new screen's pages read, in */
+static int fast_menus; static uint8_t fast_left, fade_was, touch_new;
+static int is_menu(uint16_t st)
+{
+    static const uint16_t menus[] = { 0x1400, 0x1500, 0x1501, 0x1502, 0x1503, 0x1504, 0x1505, 0x3000, 0x3010, 0x3011, 0x3013, 0x3020, 0x3100, 0x3200, 0x3300, 0x3310, 0x3320, 0x3400, 0x3420, 0x3500, 0x3600, 0x3610, 0x3620, 0x3623, 0x3640, 0x3642, 0x3700 };
+    for (unsigned i = 0; i < sizeof menus / sizeof menus[0]; i++) if (st == menus[i]) return 1;
+    return 0;
+}
+static int is_story(uint16_t st) { return (st & 0xff00) == 0x1300 || (st & 0xf000) == 0x4000 || (st & 0xf000) == 0x7000; }      /* its letters, growing up and leaving, the year's special days: played, not used */
+static int is_waking(void) { return fast_menus && RAM(0x494) == 0x9000; }       /* asleep, or on the way in or out */
+static __attribute__((noinline)) uint64_t step_cycles(void)     /* from this step to the next */
+{
+    const unsigned fade = RAM(0x0b27) & 3, touched = touch_new;            /* the fade: 3 to black, 2 black, 1 back in, 0 none */
+    const uint16_t st = RAM(0x494);
+    const int out = fade == 3 && !(fade_was & 1), in = fade == 1 && fade_was != 1 && !fast_left;      /* in: after a longer dark, waking up */
+    if (out || in) fast_left = is_story(st) || is_story(RAM(0x495)) ? 0 : CHANGE_STEPS;
+    else if (!fade && fade_was) fast_left = 0;
+    touch_new = 0; fade_was = (uint8_t)fade;
+    if (fade) { if (!fast_left) return cyc_frame; fast_left--; return fade == 3 ? cyc_half : cyc_third; }
+    if (!touched && !fast_left) return cyc_frame;
+    if (!is_menu(st)) { fast_left = 0; return cyc_frame; }
+    if (touched) fast_left = MENU_STEPS;
+    fast_left--;
+    return cyc_half;
+}
+/* ---- which Smart this is. The native routines name the game's by their addresses in the English 1.4 version. The Japanese ones (Mint and Niziu: the same program) have the
+ * same routines with the same variables, some of them moved: a hook is found by where it is here and then goes by its English address. ---- */
+enum { SMART_UNKNOWN, SMART_ENGLISH, SMART_JAPANESE };
+#define HOOKS_MAX 76u
+static struct { uint32_t here[HOOKS_MAX]; uint8_t first[256], next[HOOKS_MAX]; } hooks_at;
+static int known_version; static uint32_t hooked_sum;
+static uint32_t moved;                                                 /* how far the routine a hook was called for is from its English address */
+static uint32_t tables_moved;                                          /* and the data tables, all by the same */
+#define TABLE(a) ((a) + tables_moved)
+#define PET_NOT_FOUND 0x7fffu
+static uint16_t pet_moved;                                              /* and the script that places the pet (pet_spot): the editions with this program have their texts and pictures in different places */
+static uint32_t japanese_shift(uint32_t a)
+{
+    static const struct { uint32_t from; int32_t by; } part[] = { { 0x092436, -0x8b }, { 0x0920ff, -0x0f }, { 0x091f1d, -0x73 }, { 0x090f29, 0 }, { 0x08f849, -0x0f }, { 0x08b5af, -0x23c },
+        { 0x08ae9f, 0xb8 }, { 0x0739bd, 0xad }, { 0x070b96, 0 }, { 0x06a9b1, 0x7c }, { 0x03fd4d, 0 }, { 0x03fd4c, 0x23f82 }, { 0, 0 } };
+    unsigned i = 0; while (a < part[i].from) i++;
+    return (uint32_t)part[i].by;
+}
 /* ---- replacing small firmware library functions by host code. SMVERIFY=1 runs the original function as well and compares the results (a self test on real call data). ---- */
 extern uint64_t unsp_n_interp; static inline void hook_add(UnspCore *c, uint32_t a) { c->hookmask[a & 0xff] = 1; c->hookhi[((a >> 8) ^ (a >> 16)) & 0xff] = 1; }
-static int quiet_off; static int fast_entries; static int tr_entries; static int smverify; static uint64_t ver_ok, ver_bad;
+static int fast_entries; static int tr_entries; static int smverify; static uint64_t ver_ok, ver_bad;
 static struct { int active; uint32_t pc, sp; uint16_t exp[4]; int nret; uint32_t fn; } ver;
 static int ver_check(UnspCore *c, uint32_t lpc)
 {
@@ -89,8 +135,8 @@ static uint64_t hle_batt, hle_delay_iters, hle_div; static unsigned hle_off;   /
 static __attribute__((noinline)) void pet_spot(UnspCore *c)
 {
     uint32_t bp = c->r[U_BP] & 0xffff;
-    if ((hle_off & 256) || RAM((bp + 4) & 0xffff) != 0x0037) return;
-    uint16_t at = (uint16_t)(RAM((bp + 3) & 0xffff) - 1), x = RAM((bp + 8) & 0xffff);
+    if ((hle_off & 256) || pet_moved == PET_NOT_FOUND || RAM((bp + 4) & 0xffff) != 0x0037) return;
+    uint16_t at = (uint16_t)(RAM((bp + 3) & 0xffff) - 1 - pet_moved), x = RAM((bp + 8) & 0xffff);
     if (at == 0xb681 || at == 0xb699 || at == 0xb69e || at == 0xb71b) { if (x == 38) RAM((bp + 8) & 0xffff) = 0; }
     else if (at == 0xb66b || at == 0xb676) { if (x == 30) RAM((bp + 8) & 0xffff) = 0; }
 }
@@ -113,7 +159,7 @@ static inline int32_t rom_i32(uint32_t a) { return (int32_t)((uint32_t)FL_RD(a -
 /* the table search behind the game's angle maths: the index (0..0x400) whose table value is nearest to |x|; 0x800 - index for a negative x */
 static uint32_t hle_table_search(int32_t x)
 {
-    const uint32_t tbl = 0x092a2eu; int32_t v = x < 0 ? (int32_t)(0u - (uint32_t)x) : x, lo = 0, hi = 0x400, mid = 0x200;
+    const uint32_t tbl = TABLE(0x092a2eu); int32_t v = x < 0 ? (int32_t)(0u - (uint32_t)x) : x, lo = 0, hi = 0x400, mid = 0x200;
     for (;;) {
         int32_t t = rom_i32(tbl + 2u * (uint32_t)mid);
         if (t == v) break;
@@ -157,10 +203,10 @@ static uint16_t hle_find_slot(uint16_t set)
 /* 0x060157: a free slot of the set for that key: mark it in the set's bitmap and copy the key in. 16, 16, 4 or 1 slots by the key's format, each 16 / slots entries wide. */
 static uint16_t hle_alloc_slot(uint16_t set)
 {
-    uint16_t format = RAM(0x0b23) >> 11, slots = FL_RD(0x0957fau + format - 0x9000u);
+    uint16_t format = RAM(0x0b23) >> 11, slots = FL_RD(TABLE(0x0957fau) + format - 0x9000u);
     uint32_t bitmap = 0x061fu + (uint32_t)((int32_t)(int16_t)set * 0x141);
     for (uint16_t i = 0; (int16_t)i < (int16_t)slots; i++) {
-        uint16_t bit = FL_RD(0x0957bau + ((uint32_t)format << 4) + i - 0x9000u), bits = RAM(bitmap & 0xffff);
+        uint16_t bit = FL_RD(TABLE(0x0957bau) + ((uint32_t)format << 4) + i - 0x9000u), bits = RAM(bitmap & 0xffff);
         if (bits & bit) continue;
         RAM(bitmap & 0xffff) = (uint16_t)(bits | bit);
         uint16_t entry = (uint16_t)(i * (16 / slots));
@@ -193,7 +239,7 @@ static void hle_sprite(uint32_t o)
     uint16_t w3 = hle_w(f + 3);
     int16_t xs = (int16_t)(4 << ((w3 >> 4) & 3)), ys = (int16_t)(4 << ((w3 >> 6) & 3));
     int16_t n = (int16_t)((int32_t)(int16_t)fl * (int32_t)(int16_t)fh), sx = (flags & 1) ? -1 : 1, sy = (flags & 2) ? -1 : 1;
-    uint16_t slot = 0xffff, m = (uint16_t)((uint32_t)(uint16_t)(((w3 & 3) + 1) << 1) * hle_w(0x095bd7u + (((w3 >> 6) & 3u) << 2) + ((w3 >> 4) & 3u)));
+    uint16_t slot = 0xffff, m = (uint16_t)((uint32_t)(uint16_t)(((w3 & 3) + 1) << 1) * hle_w(TABLE(0x095bd7u) + (((w3 >> 6) & 3u) << 2) + ((w3 >> 4) & 3u)));
     uint32_t tiles = hle_l(o + 6);
     for (;;) {
         if (--n < 0) return;
@@ -284,25 +330,132 @@ static __attribute__((noinline)) int connect_wait(UnspCore *c, uint32_t lpc)
     static LoopSkip ls_mic;
     if (lpc == 0x0917a3) {
         uint32_t r2 = c->r[2] & 0xffff;
-        if ((hle_off & 32) || mem24(0x0917a3) != 0x2441 || mem24(0x0917a4) != 0x4e42 || r2 <= 20) return 0;
+        if ((hle_off & 32) || mem24(0x0917a3 + moved) != 0x2441 || mem24(0x0917a4 + moved) != 0x4e42 || r2 <= 20) return 0;
         uint64_t k = loop_k(c, &ls_mic, 0x10000u - r2, r2 - 1);
         if (k) c->r[2] = (c->r[2] & ~0xffffu) | (uint16_t)(r2 - k);
         return k != 0;
     }
-    const int mark = lpc == 0x07403b ? 0x17f : 0x80; const uint32_t cmp = lpc == 0x07403b ? 0x07403fu : 0x0739c1u;
+    const int mark = lpc == 0x07403b ? 0x17f : 0x80; const uint32_t cmp = (lpc == 0x07403b ? 0x07403fu : 0x0739c1u) + moved;
     if ((hle_off & 16) || (int16_t)RAM(0x61a) > mark || mem24(cmp) != 0x490c || mem24(cmp + 1) != (uint16_t)mark) return 0;
-    if (mem24(lpc) != 0xfe00 || mem24(lpc + 1) != 0x990c || mem24(lpc + 2) != 0x061a) return 0;
+    if (mem24(lpc + moved) != 0xfe00 || mem24(lpc + moved + 1) != 0x990c || mem24(lpc + moved + 2) != 0x061a) return 0;
     uint64_t t = next_event_cycles();
     if (t <= c->cycles + 40) return 0;
     idle_skips++; idle_cycles += t - c->cycles; c->cycles = t; c->stop = 1;
     return 1;
+}
+/* ---- the touch screen. The game reads its four zones once a step (0x020047). What a touch means it finds out with small recognisers: a screen keeps
+ * a set of them in RAM, two words each (its type in bits 0-5, "it has happened" in bit 6, "off" in bit 7 and a countdown of steps above that; then its
+ * state), and runs the set once a step (0x0201d2). The types, read from their handlers (table at 0x095889): 0-1 a swipe left / right with a pause after it;
+ * 2-5 a tap with 10 quiet steps before and after it; 6-9 a zone held for 12 steps, which is every menu icon; 10-13 a swipe left / right / up / down; 14-19
+ * rubs; 20 three taps; 21-22 circles; 23-26 a press that repeats. The waits are there to tell a tap from the start of a swipe. The app sees the finger
+ * itself and knows sooner: it passes on what it knows with the zones (smart_touch.h) and the countdown ends there, so an icon answers on the second
+ * step a tap is seen, not on the thirteenth. A few screens (some games) read the zones themselves and answer at once anyway. ---- */
+#define TOUCH_QUEUE 64u
+typedef struct { uint8_t q[TOUCH_QUEUE]; uint32_t in, out; } SmTouchQueue;    /* filled on the display's core, emptied by the game's */
+static SmTouchQueue *tq;
+static uint16_t touch_seen, touch_gap;                     /* what the last read gave; for how many reads it has been no touch */
+static uint32_t touch_types, touch_types_step;             /* the recognisers the game ran in the step before this one, and in this one so far: one bit a type, 0 where the game reads the zones itself */
+#define TT(a, b) ((2u << (b)) - (1u << (a)))
+#define TT_HOLDS TT(6, 9)
+#define TT_RUBS TT(14, 22)
+#define TT_3TAPS TT(20, 20)     /* the only one that makes a tap something else than a hold. The screens that look for taps and holds do the same for both */
+#define ONLY_TAPS(types) (((types) & TT(2, 5)) && !((types) & TT_HOLDS))
+static __attribute__((noinline)) void touch_read(void)
+{
+    const unsigned seen = touch_seen & 15;
+    touch_types = touch_types_step; touch_types_step = 0;
+    const int one_stroke = touch_types && !(touch_types & TT_RUBS);            /* a finger's second stroke means nothing here, and would be taken for another swipe */
+    const int early = !seen && touch_gap < 3 && ONLY_TAPS(touch_types);       /* the taps of types 2-5 are only seen when they come three steps after the last touch */
+    unsigned m = early && (live_mask & 15) ? 0 : live_mask;
+    touch_reads++;
+    if (tq) {
+        const uint32_t in = __atomic_load_n(&tq->in, __ATOMIC_ACQUIRE); uint32_t out = tq->out;
+        while (out != in) {
+            const unsigned q = tq->q[out % TOUCH_QUEUE];
+            const int skip = (q & SM_TOUCH_MORE) && (one_stroke || (!touch_types && (q & SM_TOUCH_NEW)));       /* where the game reads the zones itself it counts them: one a stroke, as on the toy */
+            if (!skip && (q & SM_TOUCH_NEW) && ((seen && (q & 15) != seen) || (early && !(q & SM_TOUCH_MORE)))) { m = 0; break; }      /* the game sees another zone: a step without touch comes first */
+            out++;
+            if (!skip && !((q & SM_TOUCH_NEW) && (q & 15) == seen)) { m = q; break; }
+        }
+        __atomic_store_n(&tq->out, out, __ATOMIC_RELEASE);
+    }
+    if (!(m & 15)) m |= touch_seen & SM_TOUCH_TAP;                             /* the finger has gone: whether that was a tap counts until the next one */
+    if ((m & 15) && !seen) touch_new = 1;
+    touch_gap = (m & 15) ? 0 : (uint16_t)(touch_gap + (touch_gap < 99));
+    touch_seen = (uint16_t)m;
+    RAM(0x0f1d) = (uint16_t)((m & 0xf) << 8);    /* the result of the firmware's own filter (a timer interrupt, up to 2000 times a second), which is slow: replaced just before the game reads it */
+}
+static __attribute__((noinline)) void touch_set(UnspCore *c)
+{
+    const uint32_t sp = c->r[U_SP] & 0xffff, set = RAM((sp + 3) & 0xffff) | ((uint32_t)RAM((sp + 4) & 0xffff) << 16), n = RAM((sp + 5) & 0xffff);
+    if (n > 16 || set + 2 * n > 0x7000 || (hle_off & 512)) return;
+    uint32_t types = 0;
+    for (uint32_t i = 0; i < n; i++) { const uint16_t w = RAM(set + 2 * i); if (!(w & 0x80)) types |= 1u << (w & 0x1f); }
+    touch_types_step |= types;
+    const int touched = (touch_seen & 15) != 0, tap = (touch_seen & SM_TOUCH_TAP) != 0, held = (touch_seen & SM_TOUCH_HOLD) || (tap && !(types & TT_3TAPS)), taps = ONLY_TAPS(types);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint16_t w = RAM(set + 2 * i), state = RAM(set + 2 * i + 1) & 0x3f; const unsigned type = w & 0x3f;
+        int over = 0;
+        if (type >= 6 && type <= 9) over = state == 1 && held;
+        else if (type >= 2 && type <= 5) over = taps && (state == 1 || (state == 3 && tap && !touched));
+        if (over) RAM(set + 2 * i) = w & 0xff;
+        /* the press that repeats does so for the first time after 7 steps, 0.2 s, and then every 4: a slow tap was two letters further in name entry, two years in the date.
+         * The 7 steps now begin when the finger is held on purpose (after 0.25 s) */
+        if (type >= 23 && type <= 26 && state == 1 && !(touch_seen & SM_TOUCH_HOLD) && w < 0x0600) RAM(set + 2 * i) = (w & 0xff) | 0x0600;
+    }
+}
+EXPORT int sm_touch_left(void) { return tq ? (int)(tq->in - __atomic_load_n(&tq->out, __ATOMIC_ACQUIRE)) : 0; }
+EXPORT int sm_touch_play(const uint8_t *reads, int n)
+{
+    if (!tq || n > (int)TOUCH_QUEUE - sm_touch_left()) return 0;
+    const uint32_t in = tq->in;
+    for (int i = 0; i < n; i++) tq->q[(in + (uint32_t)i) % TOUCH_QUEUE] = reads[i];
+    __atomic_store_n(&tq->in, in + (uint32_t)n, __ATOMIC_RELEASE);
+    return 1;
+}
+#include "smart_own.h"
+#define ENGLISH_SUM 0xc98800a8u                                     /* the first 8 words at each hooked address: made again when the list of hooks changes; sm_version_known tells */
+#define JAPANESE_SUM 0xb9d459e4u
+EXPORT int sm_version_known(uint32_t *sum) { if (sum) *sum = hooked_sum; return known_version; }
+static const uint32_t hooked[] = { 0x08ae9f, 0x08aeb7, 0x08b5af, 0x091496, 0x077cab, 0x000000, 0x077969, 0x07798b, 0x09224f, 0x092436, 0x092470, 0x091a32, 0x091892, 0x06010f, 0x078261, 0x07818b, 0x0451c9, 0x020047, 0x0201d2, 0x01abaa, 0x08f849, 0x070b96, 0x070d43, 0x0001ef, 0x07403b, 0x0739bd, 0x0917a3, OWN_HOOKS };
+#define HOOKS (sizeof hooked / sizeof hooked[0])
+_Static_assert(HOOKS <= HOOKS_MAX, "HOOKS_MAX");
+static uint32_t hooks_sum(int version)
+{
+    uint32_t sum = 2166136261u;
+    for (unsigned i = 0; i < HOOKS; i++) {
+        hooks_at.here[i] = hooked[i] + (version == SMART_JAPANESE ? japanese_shift(hooked[i]) : 0);
+        if (hooked[i] >= 0x9000u && hooked[i] != 0x091a32)             /* (the delay tools/smart/speed_rom.py takes out) */
+            for (uint32_t k = 0; k < 8; k++) sum = (sum ^ hle_w(hooks_at.here[i] + k)) * 16777619u;
+    }
+    return sum;
+}
+static int idle_hook(UnspCore *c, uint32_t lpc);
+/* an unknown version runs on its own code alone: right, but slow */
+static void hooks_begin(UnspCore *c)
+{
+    known_version = SMART_ENGLISH; hooked_sum = hooks_sum(SMART_ENGLISH);
+    if (hooked_sum != ENGLISH_SUM) { const uint32_t sum = hooks_sum(SMART_JAPANESE); known_version = sum == JAPANESE_SUM ? SMART_JAPANESE : SMART_UNKNOWN; hooked_sum = sum; }
+    moved = 0; tables_moved = known_version == SMART_JAPANESE ? (uint32_t)-0x84 : 0;
+    c->hook = known_version ? idle_hook : NULL;
+    if (!known_version) return;
+    { static const int16_t places[] = { 0, -0x471, -0x472 }; pet_moved = PET_NOT_FOUND;
+      for (unsigned i = 0; i < 3; i++) { const uint32_t a = 0x37b681u + (uint32_t)(int32_t)places[i]; if (hle_w(a - 1) == 0x01ab && hle_w(a) <= 0x26 && hle_w(a + 1) == 0x0038) { pet_moved = (uint16_t)places[i]; break; } } }
+    memset(hooks_at.first, 0, sizeof hooks_at.first);
+    for (unsigned i = 0; i < HOOKS; i++) { const uint32_t a = hooks_at.here[i]; hook_add(c, a); hooks_at.next[i] = hooks_at.first[a & 0xff]; hooks_at.first[a & 0xff] = (uint8_t)(i + 1); }
 }
 static int restart_pending;
 static uint32_t chip_restarts, restart_why[6];   /* restarts the firmware asked for; at the last one: sp, then the stack's top words (who called it) and the game state */
 static int idle_hook(UnspCore *c, uint32_t lpc)
 {
     static LoopSkip ls_sleep, ls_ms, ls_ram, ls_n, ls_32;
-    if (lpc == 0x020047) { touch_reads++; RAM(0x0f1d) = (uint16_t)((live_mask & 0xf) << 8); return 0; }   /* the game reading the touch channels once a step: the firmware's filter (timer interrupt, up to 2000 times a second) overwrites [0x0f1d] with its own slow result, so the board's touch is put there just before the read */
+    if (known_version == SMART_JAPANESE) {
+        unsigned i = hooks_at.first[lpc & 0xff]; while (i && hooks_at.here[i - 1] != lpc) i = hooks_at.next[i - 1];
+        if (!i) return 0;
+        moved = lpc - hooked[i - 1]; lpc = hooked[i - 1];
+    }
+    if (lpc == 0x0201d2) { touch_set(c); return 0; }
+    if (lpc == 0x020047) { touch_read(); return 0; }
     if (lpc == 0x091892) {
         uint32_t sp = c->r[U_SP] & 0xffff; restart_why[0] = sp;
         for (int k = 1; k <= 4; k++) restart_why[k] = RAM((sp + k) & 0xffff);
@@ -361,6 +514,7 @@ static int idle_hook(UnspCore *c, uint32_t lpc)
         RAM(0x5ea) = 0x0a81; RAM(0x5eb) = 0x40a8;   /* the routine also leaves the voltage here as a float: 5.25, what it works out from this model's reading once its 90 samples are in. A card download refuses below 3.6 V ("CHARGE BATTERY", 0x00cef9), and without this the value stayed at what the set-up routine (0x08b72a) made of its first reading after a cold start, 3.33, or at 0 */
         uint16_t r[1] = { RAM(0x5f0) }; hle_batt++; if (smverify) return 0; return hle_finish(c, lpc, r, 1);
     }
+    if (!(hle_off & 1024) && !smverify && own_hook(c, lpc)) return 1;
     if (unsp_irq_takeable(c)) goto normal;
     if (lpc == 0x000000 && !(hle_off & 32)) {                       /* the delay routine copied into RAM at boot: nop x8, r1 -= 1, jne 0 */
         uint32_t r1 = c->r[1] & 0xffff;
@@ -375,22 +529,26 @@ static int idle_hook(UnspCore *c, uint32_t lpc)
     if (lpc == 0x07798b && !(hle_off & 32)) {                       /* delay: 32-bit counter [bp+2..3] counts up to [bp+0..1] */
         uint32_t bp = c->r[U_BP] & 0xffff;
         uint32_t cnt = (uint32_t)RAM((bp + 2) & 0xffff) | ((uint32_t)RAM((bp + 3) & 0xffff) << 16), lim = (uint32_t)RAM(bp) | ((uint32_t)RAM((bp + 1) & 0xffff) << 16);
+        if (lim > cnt + 20 && is_waking()) { RAM((bp + 2) & 0xffff) = (uint16_t)(lim - 1); RAM((bp + 3) & 0xffff) = (uint16_t)((lim - 1) >> 16); goto normal; }
         if (lim > cnt + 20) { uint64_t k = loop_k(c, &ls_32, cnt, lim - cnt); if (k) { cnt += (uint32_t)k; RAM((bp + 2) & 0xffff) = (uint16_t)cnt; RAM((bp + 3) & 0xffff) = (uint16_t)(cnt >> 16); return 1; } }
         goto normal;
     }
     if (lpc == 0x077cab && !(hle_off & 8)) {                        /* delay_ms(): inner counter [bp+1] counts to 0xc1b kicking the watchdog */
         uint32_t bp = c->r[U_BP] & 0xffff, cnt = RAM((bp + 1) & 0xffff);
+        if (cnt < 0xc1a && is_waking()) { RAM((bp + 1) & 0xffff) = 0xc1a; goto normal; }
         if (cnt < 0xc1c) { uint64_t k = loop_k(c, &ls_ms, cnt, 0xc1cu - cnt); if (k) { RAM((bp + 1) & 0xffff) = (uint16_t)(cnt + k); return 1; } }
         goto normal;
     }
     if (lpc == 0x091a32 && !(hle_off & 4)) {                        /* the "going to sleep" delay: a 32-bit counter [bp+0..1] counted up to 0xf423f, doing nothing */
         uint32_t bp = c->r[U_BP] & 0xffff, cnt = (uint32_t)RAM(bp) | ((uint32_t)RAM((bp + 1) & 0xffff) << 16);
+        if (fast_menus && cnt < 0xf4240u) { RAM(bp) = 0x4240; RAM((bp + 1) & 0xffff) = 0x000f; goto normal; }
         if (cnt < 0xf4240u) { uint64_t k = loop_k(c, &ls_sleep, cnt, 0xf4240u - cnt); if (k) { cnt += (uint32_t)k; RAM(bp) = (uint16_t)cnt; RAM((bp + 1) & 0xffff) = (uint16_t)(cnt >> 16); return 1; } }
         goto normal;
     }
     if (lpc == 0x07403b || lpc == 0x0739bd || lpc == 0x0917a3) { if (connect_wait(c, lpc)) return 1; goto normal; }   /* Connect's waits */
     if ((lpc == 0x08ae9f || lpc == 0x08aeb7) && !(hle_off & 16) && RAM(0x61d) == RAM(0x61e)) {   /* waiting for the next frame: jump to the next hardware event */
         if (RAM(0x61d) != wait_61d) { wait_61d = RAM(0x61d); frame_waits++; }
+        if (snap_want && snap_frame != frame_irqs) snap_take();
         uint64_t t = next_event_cycles();
         if (t > c->cycles + 40) { idle_skips++; idle_cycles += t - c->cycles; c->cycles = t; c->stop = 1; return 1; }
     }
@@ -398,11 +556,19 @@ normal:
     return 0;
 }
 
+static void set_steps(void)      /* the lengths of a step; never more than three times the toy's 34.6 a second */
+{
+    const uint64_t least = (uint64_t)(cpu_hz / (3 * 34.6));
+    cyc_frame = (uint64_t)(cpu_hz / frame_hz); cyc_half = cyc_frame / 2; cyc_third = cyc_frame / 3;
+    if (cyc_half < least) cyc_half = least;
+    if (cyc_third < least) cyc_third = least;
+}
 /* everything except loading the ROM (the Windows player reads a file; the ESP32 build attaches its SD-card page cache first) */
 EXPORT int sm_boot(double hz)
 {
     if (hz > 0) cpu_hz = hz;
     if (!aring) aring = (int16_t *)SM_ALLOC(AUDIO_RING * sizeof(int16_t));
+    if (!tq) { tq = (SmTouchQueue *)SM_ALLOC(sizeof(SmTouchQueue)); if (tq) tq->in = tq->out = 0; }
     if (!cd) { cd = (SmCard *)SM_ALLOC(sizeof(SmCard)); memset(cd, 0, sizeof(SmCard)); }      /* the card slot, empty: see SmCard */
     spu.rd = spu_mem; spu_reset(&spu); RAM_CLEAR();
     spu_step_fp = (uint64_t)(cpu_hz / SPU_RATE * 65536.0); spu_next_fp = spu_step_fp; out_step_fp = (uint64_t)(out_rate * 65536.0); spu_rate_fp = (uint64_t)(SPU_RATE * 65536.0); aacc_fp = 0; mixl_i = mixr_i = an_i = 0;
@@ -415,11 +581,11 @@ EXPORT int sm_boot(double hz)
     sv_on = smverify || getenv("SVONLY") != NULL;
 #endif
     hle_off = getenv("NOHLE") ? (unsigned)strtoul(getenv("NOHLE"), 0, 0) : 0;
-    if (!getenv("NOIDLE")) { LC.hook = idle_hook; static const uint32_t hooked[] = { 0x08ae9f, 0x08aeb7, 0x08b5af, 0x091496, 0x077cab, 0x000000, 0x077969, 0x07798b, 0x09224f, 0x092436, 0x092470, 0x091a32, 0x091892, 0x06010f, 0x078261, 0x07818b, 0x0451c9, 0x020047, 0x01abaa, 0x08f849, 0x070b96, 0x070d43, 0x0001ef, 0x07403b, 0x0739bd, 0x0917a3 }; for (unsigned i = 0; i < sizeof hooked / sizeof hooked[0]; i++) hook_add(&LC, hooked[i]); }
+    if (!getenv("NOIDLE")) hooks_begin(&LC);
 #endif
-    quiet_off = getenv("NOQUIET") != NULL; unsp_reset(&LC); tr_entries = (getenv("NOTR") || smverify) ? 0 : unsp_tr_init(&LC, 1); fast_entries = (getenv("NOFAST") || smverify) ? 0 : unsp_fast_init(&LC, 1); LC.r[U_PC] = 0x918e; LC.r[U_SR] = (LC.r[U_SR] & ~0x3f);
-    cyc_frame = (uint64_t)(cpu_hz / frame_hz); cyc_t10 = (uint64_t)(cpu_hz / 2000.0); cyc_t00 = cyc_t10 * 10; cyc_t08 = cyc_t10 * 100; cyc_rtc = (uint64_t)(cpu_hz / 3.0);
-    half_next = (uint64_t)(cpu_hz / 2.0); half_n = 0; sbus_reg[0x40] = 0; tb_next = 0; tb_period = 0; ev_frame = cyc_frame; ev_t10 = cyc_t10; ev_t00 = cyc_t00; ev_t08 = cyc_t08; ev_rtc = cyc_rtc; touch_next = 0;
+    unsp_reset(&LC); tr_entries = (getenv("NOTR") || smverify) ? 0 : unsp_tr_init(&LC, 1); fast_entries = (getenv("NOFAST") || smverify) ? 0 : unsp_fast_init(&LC, 1); LC.r[U_PC] = 0x918e; LC.r[U_SR] = (LC.r[U_SR] & ~0x3f);
+    set_steps(); cyc_t10 = (uint64_t)(cpu_hz / 2000.0); cyc_t00 = cyc_t10 * 10; cyc_t08 = cyc_t10 * 100;
+    half_next = (uint64_t)(cpu_hz / 2.0); half_n = 0; sbus_reg[0x40] = 0; tb_next = 0; tb_period = 0; ev_frame = cyc_frame; ev_t10 = cyc_t10; ev_t00 = cyc_t00; ev_t08 = cyc_t08; touch_next = 0;
     return 0;
 }
 #ifndef SM_NO_FILE
@@ -432,9 +598,28 @@ EXPORT int sm_init(const char *rom, const char *save_path, double hz)
     return sm_boot(hz);
 }
 #endif
-/* bit 0..3 = touch channels (0 = bottom-right, 1 = top-right, 2 = top-left, 3 = bottom-left), bit 4 = the middle button.
+/* The button. The game's menus act when it goes down, its home room when it is let go. A press that lasted over a change of screen did both: back home, and into the
+ * menu again. The toy's screens take so long to change that a press has ended by then; with fast menus it had not. So every press reaches the game as the same short
+ * one: down for two of its steps (it looks once a step), up for two, however long the key itself is down. Presses that come faster than that wait their turn. */
+#define BUTTON_READS 2u
+#define BUTTON_WAITING 2u
+#define BUTTON_FRAMES 8u          /* or this long, where the game reads nothing */
+#define BUTTON_FRAMES_WAKING 2u   /* waking up, the game stands still until the button has been let go */
+static uint32_t button_want, button_done, button_reads, button_frames; static uint8_t button_state;     /* the state: 0 up, 1 down, 2 up since a moment ago */
+EXPORT void sm_button(void)       /* the key has gone down. From any task */
+{
+    if (__atomic_load_n(&button_want, __ATOMIC_RELAXED) - __atomic_load_n(&button_done, __ATOMIC_ACQUIRE) < BUTTON_WAITING) __atomic_fetch_add(&button_want, 1, __ATOMIC_RELEASE);
+}
+static unsigned button_step(void)
+{
+    const uint32_t frames = RAM(0x494) == 0x9000 ? BUTTON_FRAMES_WAKING : BUTTON_FRAMES;
+    if (button_state && (touch_reads - button_reads >= BUTTON_READS || frame_irqs - button_frames >= frames)) { button_state = button_state == 1 ? 2 : 0; button_reads = touch_reads; button_frames = frame_irqs; }
+    if (!button_state && button_done != __atomic_load_n(&button_want, __ATOMIC_ACQUIRE)) { __atomic_fetch_add(&button_done, 1, __ATOMIC_RELEASE); button_state = 1; button_reads = touch_reads; button_frames = frame_irqs; }
+    return button_state == 1 ? 16 : 0;
+}
+/* bit 0..3 = touch channels (0 = bottom-right, 1 = top-right, 2 = top-left, 3 = bottom-left), bit 4 = the middle button (as long as it is given: the app uses sm_button).
  * The channels go straight into [0x0f1d], the result of the firmware's touch filter: the filter takes 350 ms to see a touch and 480 ms to see it end, too slow for its own swipe detection (a swipe stays 50..200 ms in a zone). */
-EXPORT void sm_input(unsigned mask) { if ((mask & 16) && (io[0x86f] & 4)) { io[0x8ab] |= 0x400; io[0x81f] |= 0x80; sleeping = 0; } live_mask = mask; touches[0].lo = 0; touches[0].hi = ~0ull; touches[0].mask = mask; ntouches = 1; RAM(0x0f1d) = (uint16_t)((mask & 0xf) << 8); }
+EXPORT void sm_input(unsigned mask) { mask |= button_step(); if ((mask & 16) && (io[0x86f] & 4)) { io[0x8ab] |= 0x400; io[0x81f] |= 0x80; sleeping = 0; } live_mask = mask; touches[0].lo = 0; touches[0].hi = ~0ull; touches[0].mask = mask & 0x1f; ntouches = 1; RAM(0x0f1d) = (uint16_t)((mask & 0xf) << 8); }
 
 /* everything starts again except the flash and the clock chip (its counter and its registers: the game checks its marker, register 0x02 = 0x5a,
  * and sets the default date when it is missing); emulated time goes on, so the host's pacing does not notice */
@@ -443,21 +628,60 @@ static void chip_restart(void)
     uint64_t now = LC.cycles;
     halted = 0; sleeping = 0; chip_restarts++;
     sm_boot(0);
-    LC.cycles = now; ev_frame += now; ev_t10 += now; ev_t00 += now; ev_t08 += now; ev_rtc += now; half_next += now; spu_next_fp += now << 16; last_cycles = now;
+    LC.cycles = now; ev_frame += now; ev_t10 += now; ev_t00 += now; ev_t08 += now; half_next += now; spu_next_fp += now << 16; last_cycles = now;
 }
-/* The frame snapshot (see ppu_regs in smart_ppu.h). The display asks for one (sm_frame_snap_request); the game's core takes it at the next frame
- * interrupt, before the game's handler runs, when the last frame's picture is complete; the display then draws from it (sm_picture565_snap).
- * Drawing from live memory caught the game between writing a sprite and writing its palette: black lines. 7 KB, from SM_ALLOC (PSRAM on the board). */
+/* The frame snapshot (see ppu_regs in smart_ppu.h). The display asks for one (sm_frame_snap_request); the game's core takes it as soon as the game has done its
+ * step and waits for the next frame: it changes its sprites and palettes only at the start of a step, so the picture is complete (the same as at the next frame
+ * interrupt, 29 ms later, in all 34,000 steps compared). A game that is busy all through its step gets it at the frame interrupt, before its handler runs. Never two of
+ * one step. The display then draws from it (sm_picture565_snap). Drawing from live memory caught the game between writing a sprite and writing its palette:
+ * black lines. 7 KB, from SM_ALLOC (PSRAM on the board). */
 static uint16_t *snap_buf;                                 /* registers 0x7000..0x71ff, then the palette, then the sprites */
-static volatile int snap_want, snap_ready;
+static volatile int snap_ready;
 static __attribute__((noinline)) void snap_take(void)
 {
     memcpy(snap_buf, RAMP(0x7000), PPU_SNAP_REGS * sizeof(uint16_t));
     memcpy(snap_buf + PPU_SNAP_REGS, palram, sizeof palram);
     memcpy(snap_buf + PPU_SNAP_REGS + 1024, spram, sizeof spram);
-    snap_want = 0;
+    snap_want = 0; snap_frame = frame_irqs;
     __atomic_store_n(&snap_ready, 1, __ATOMIC_RELEASE);
 }
+/* the sound up to now: blocks of the sound chip's 70312.5 Hz, brought down to the output's rate (the mean of the one or two samples since the last one). Whole numbers only: the
+ * ESP32 has no double-precision hardware, and a 64-bit division is a slow library call there. */
+#ifdef SMART_SPU_REFERENCE
+static uint64_t spu_blocks_ok, spu_blocks_bad;
+#endif
+static __attribute__((noinline)) void sound_run(uint64_t cy)
+{
+    const uint64_t behind = (cy << 16) - spu_next_fp; int32_t lt[SPU_BLOCK], rt[SPU_BLOCK];
+    uint32_t due = behind < 0xffffffffull ? (uint32_t)behind / (uint32_t)spu_step_fp + 1 : 4096;
+    const int shift = (spu.ctrl[SC_CONTROL] & 0xc0) ? 2 : 4; const int32_t volume = (int16_t)spu.ctrl[SC_MAINVOL];
+    spu_next_fp += (uint64_t)due * spu_step_fp;
+    while (due) {
+        const int n = due > SPU_BLOCK ? SPU_BLOCK : (int)due; due -= (uint32_t)n;
+#ifdef SMART_SPU_REFERENCE
+        static Spu ref; ref = spu; const uint32_t beats = spu_beats;
+#endif
+        spu_block(&spu, n, lt, rt);
+#ifdef SMART_SPU_REFERENCE
+        { const uint32_t after = spu_beats; int bad = 0; spu_beats = beats;
+          for (int i = 0; i < n; i++) { int l, r; spu_sample(&ref, &l, &r); if (l != (int16_t)(((lt[i] >> shift) * volume) >> 7) || r != (int16_t)(((rt[i] >> shift) * volume) >> 7)) bad = 1; }
+          if (memcmp(&ref, &spu, sizeof spu) || spu_beats != after) bad = 1;
+          if (bad) spu_blocks_bad++; else spu_blocks_ok++; }
+#endif
+        for (int i = 0; i < n; i++) {
+            mixl_i += (int16_t)(((lt[i] >> shift) * volume) >> 7); mixr_i += (int16_t)(((rt[i] >> shift) * volume) >> 7); an_i += 1; aacc_fp += out_step_fp;
+            if (aacc_fp >= spu_rate_fp) {
+                aacc_fp -= spu_rate_fp; const int32_t sum = mixl_i + mixr_i;
+                int32_t m = (an_i == 1 ? sum / 2 : (an_i == 2 ? sum / 4 : sum / (2 * an_i))) * 4; if (m > 32767) m = 32767; if (m < -32768) m = -32768;
+                if (sleeping && (m > 16 || m < -16)) sleeping = 0;       /* a sound means awake: the app has the amplifier off and its sound task resting while this says asleep, and with the fast wake a care call starts before the half second is over */
+                aring[aw++ & (AUDIO_RING - 1)] = (int16_t)m; mixl_i = mixr_i = 0; an_i = 0;
+            }
+        }
+    }
+}
+#ifdef SMART_SPU_REFERENCE
+EXPORT void sm_spu_checked(uint64_t *o) { o[0] = spu_blocks_ok; o[1] = spu_blocks_bad; }
+#endif
 EXPORT UNSP_HOT void sm_run(uint64_t target_cycles)
 {
     while (LC.cycles < target_cycles) {
@@ -478,44 +702,24 @@ EXPORT UNSP_HOT void sm_run(uint64_t target_cycles)
         { uint32_t p1 = SM_NOW(); prof_run += p1 - p0; p0 = p1; }
 #endif
         uint64_t cy = LC.cycles;
-        while (cy >= ev_frame) { if (snap_want) snap_take(); io[0x8a0] |= 0x2000; RAM(0x7063) |= 1; ev_frame += cyc_frame; frame_irqs++; }
+        while (cy >= ev_frame) { if (snap_want && snap_frame != frame_irqs) snap_take(); io[0x8a0] |= 0x2000; RAM(0x7063) |= 1; ev_frame += fast_menus ? step_cycles() : cyc_frame; frame_irqs++; }
         while (cy >= ev_t10) { if (io[0xa10] & 0x2000) io[0xa10] |= 0x8000; ev_t10 += cyc_t10; }          /* a timer only fires when enabled: the game turns 0x7a00 off at boot, and its interrupt would tick the sound driver through a stale pointer and overwrite scene memory */
         while (cy >= ev_t00) { if (io[0xa00] & 0x2000) io[0xa00] |= 0x8000; ev_t00 += cyc_t00; }
         while (cy >= ev_t08) { if (io[0xa08] & 0x2000) io[0xa08] |= 0x8000; ev_t08 += cyc_t08; }
-        if (irq2_on()) { while (cy >= ev_rtc) { io[0x8a0] |= 0x0001; ev_rtc += cyc_rtc; } } else ev_rtc = cy + cyc_rtc;       /* IRQ2 = the motion sensor's interrupt: only while the device is shaken */
-        io[0x8a2] = (uint16_t)(((io[0xa00] & 0x8000) ? 0x100 : 0) | ((io[0xa08] & 0x8000) ? 0x200 : 0) | ((io[0xa10] & 0x8000) ? 0x400 : 0));
-        unsp_irq_line(&LC, 5, io[0x8a2] != 0 || spu_beat_irq(&spu));
-        unsp_irq_line(&LC, 3, (io[0x8a0] & 0x0001) != 0);
+        if (motion_period) {                                                              /* the motion sensor's readings (its interrupt: IRQ2) */
+            if (motion_fed || shake_on) while (cy >= motion_next) { motion_next += motion_period; motion_tick(); }
+            else motion_next = cy + motion_period;
+        }
         if (adc_period) { while (cy >= adc_next) { adc_next += adc_period; io[0x9b3] |= 0x8000; } unsp_irq_line(&LC, 2, (io[0x9b3] & 0xc000) == 0xc000); }   /* the microphone's samples (IRQ1) */
-        unsp_irq_line(&LC, 6, (io[0x8a0] & 0x2000) != 0);
         if (touch_pending && LC.cycles >= touch_due) { touch_pending = 0; io[0x8a1] |= 0x80; }
         while (cy >= half_next) { half_next += (uint64_t)(cpu_hz / 2.0); half_n++; sbus_reg[0x40] |= 0x01; if (!(half_n & 1)) sbus_reg[0x40] |= 0x02; if (!(half_n % 120)) sbus_reg[0x40] |= 0x04; if (halted && (io[0x88d] & 0x40)) io[0x8a0] |= 0x0001; }   /* its line on, the motion sensor's FIFO reaches its mark every half second (25 samples at 50 Hz), moving or not: the sleeping game's heartbeat */
         if (halted && ((io[0x8ab] & 0x400) || (io[0x8a0] & 0x0001) || (sbus_reg[0x40] & sbus_reg[0x50] & 0x0f))) { halted = 0; halt_end = LC.cycles; }
-        unsp_irq_line(&LC, 8, (sbus_reg[0x40] & 0x0f) != 0);
         last_cycles = cy; while (tb_period && cy >= tb_next) { tb_next += tb_period; io[0xb2] |= 0x8000; }                 /* TimeBase C tick (IRQ6) */
-        unsp_irq_line(&LC, 7, (io[0x8a1] & 0x80) != 0 || (io[0xb2] & 0x8000) != 0);
+        irq_lines(&LC);
 #ifdef SM_NOW
         { uint32_t p1 = SM_NOW(); prof_ev += p1 - p0; p0 = p1; }
 #endif
-        while (((uint64_t)cy << 16) >= spu_next_fp + (spu_step_fp << SM_SPU_BATCH_SHIFT)) {                                                /* one sound step (70312.5 Hz); whole-number maths only: the ESP32 has no double-precision hardware */
-            int l, r;
-            uint64_t diff = ((uint64_t)cy << 16) - spu_next_fp; uint32_t due = diff < 0xffffffffull ? (uint32_t)diff / (uint32_t)spu_step_fp + 1 : 4096;        /* 32-bit division: a 64-bit one is a slow library call on the ESP32 */
-            int kq = !quiet_off ? spu_quiet_run(&spu, due > 4096 ? 4096 : (int)due, &l, &r) : 0;
-            if (kq > 0) {                                                                              /* a stretch of identical samples (idle channels): mix them in one go */
-                spu_next_fp += (uint64_t)kq * spu_step_fp;
-                for (int i = 0; i < kq; i++) {
-                    mixl_i += l; mixr_i += r; an_i += 1; aacc_fp += out_step_fp;
-                    if (aacc_fp >= spu_rate_fp) { aacc_fp -= spu_rate_fp; int32_t sum = mixl_i + mixr_i; int32_t m = (an_i == 1 ? sum / 2 : (an_i == 2 ? sum / 4 : sum / (2 * an_i))) * 4; if (m > 32767) m = 32767; if (m < -32768) m = -32768;
-                        aring[aw++ & (AUDIO_RING - 1)] = (int16_t)m; mixl_i = mixr_i = 0; an_i = 0; }
-                }
-                continue;
-            }
-            spu_sample(&spu, &l, &r);
-            spu_next_fp += spu_step_fp;
-            mixl_i += l; mixr_i += r; an_i += 1; aacc_fp += out_step_fp;
-            if (aacc_fp >= spu_rate_fp) { aacc_fp -= spu_rate_fp; int32_t sum = mixl_i + mixr_i; int32_t m = (an_i == 1 ? sum / 2 : (an_i == 2 ? sum / 4 : sum / (2 * an_i))) * 4; if (m > 32767) m = 32767; if (m < -32768) m = -32768;
-                aring[aw++ & (AUDIO_RING - 1)] = (int16_t)m; mixl_i = mixr_i = 0; an_i = 0; }
-        }
+        if (((uint64_t)cy << 16) >= spu_next_fp + spu_step_fp * (SPU_BLOCK - 1)) sound_run(cy);                    /* a whole block is due */
 #ifdef SM_NOW
         prof_spu += SM_NOW() - p0;
 #endif
@@ -524,6 +728,7 @@ EXPORT UNSP_HOT void sm_run(uint64_t target_cycles)
 EXPORT uint64_t sm_cycles(void) { return LC.cycles; }
 EXPORT int sm_audio_pop(int16_t *out, int max)
 {
+    if ((unsigned)(aw - ar) > AUDIO_RING) ar = aw - AUDIO_RING;                 /* after a sleep nobody read for longer than the ring holds: only what is still there, in order */
     int n = 0; while (ar != aw && n < max) { out[n++] = aring[ar++ & (AUDIO_RING - 1)]; }
     if ((unsigned)(aw - ar) > AUDIO_RING / 2) ar = aw;
     return n;
@@ -533,7 +738,7 @@ EXPORT const uint8_t *sm_picture(void)             /* 128x128 RGB (the LCD's win
 {
     static uint8_t *full, *crop; if (!full) { full = (uint8_t *)SM_ALLOC(320 * 240 * 3); crop = (uint8_t *)SM_ALLOC(128 * 128 * 3); }
     ppu_render(full, 320, 240);
-    for (int y = 0; y < 128; y++) memcpy(crop + y * 128 * 3, full + (y * 320 + 96) * 3, 128 * 3);
+    for (int y = 0; y < PPU_WIN; y++) memcpy(crop + y * PPU_WIN * 3, full + ((PPU_WIN_Y + y) * 320 + PPU_WIN_X) * 3, PPU_WIN * 3);
     return crop;
 }
 EXPORT int sm_save(const char *path)
@@ -541,7 +746,11 @@ EXPORT int sm_save(const char *path)
     FILE *o = fopen(path, "wb"); if (!o) return 1; fwrite(flash, 2, flash_words, o); fclose(o); return 0;
 }
 
-EXPORT void sm_shake(int on) { shake_on = on; }
+EXPORT void sm_shake(int on) { shake_on = on; }          /* the PC player's: as if it were being shaken */
+/* What the device's own motion sensor reads, 4096 = 1 g (lying still: 1 g on one axis). From any task, some 50 times a second while the game is awake. */
+EXPORT void sm_motion(int x, int y, int z) { motion_now[0] = (int16_t)x; motion_now[1] = (int16_t)y; motion_now[2] = (int16_t)z; motion_fed = 1; }
+EXPORT void sm_motion_stop(void) { motion_fed = 0; }           /* no more of them until the next call (its sensor is off) */
+EXPORT int sm_motion_game(void) { return motion_period && (i2c.regs[0x22] & 0x10); }    /* the game takes single readings, not the day's steps: Shake to Wash, Groove */
 EXPORT int sm_peek(int a) { return a >= 0 && a < 0x9000 ? RAM(a) : -1; }
 EXPORT uint16_t sm_mem(uint32_t a) { return mem24(a & 0x3fffff); }   /* a word as the picture chip and DMA see it: RAM, then the flash image from 0x9000 (diagnostics) */
 EXPORT uint16_t sm_io(int a) { return io[a & 0xfff]; }   /* a peripheral register as last written (diagnostics) */
@@ -550,11 +759,11 @@ EXPORT uint64_t sm_instr(void) { return LC.instr; }
 EXPORT void sm_picture565(uint16_t *out)           /* 128x128 RGB565 of the LCD window (rendered directly: no 320x240 buffer) */
 {
     if (render_lock) render_lock(1);
-    ppu_render_win(out, 96, 0, 128, 128);
+    ppu_render_win(out);
     if (render_lock) render_lock(0);
 }
 EXPORT void sm_set_render_lock(void (*lock)(int take)) { render_lock = lock; }   /* see render_lock */
-EXPORT int sm_frame_snap_request(void)              /* asks for a snapshot at the next frame interrupt; 0 if there is no memory for one */
+EXPORT int sm_frame_snap_request(void)              /* asks for a snapshot of the game's next step; 0 if there is no memory for one */
 {
     if (!snap_buf) snap_buf = (uint16_t *)SM_ALLOC((PPU_SNAP_REGS + 1024 + 0x800) * sizeof(uint16_t));
     if (!snap_buf) return 0;
@@ -567,7 +776,7 @@ EXPORT void sm_picture565_snap(uint16_t *out)      /* as sm_picture565, from the
 {
     if (render_lock) render_lock(1);
     ppu_regs = snap_buf; ppu_pal = snap_buf + PPU_SNAP_REGS; ppu_spr = snap_buf + PPU_SNAP_REGS + 1024;
-    ppu_render_win(out, 96, 0, 128, 128);
+    ppu_render_win(out);
     ppu_regs = NULL; ppu_pal = palram; ppu_spr = spram;
     if (render_lock) render_lock(0);
 }
@@ -598,9 +807,6 @@ EXPORT uint32_t sm_bench_run(uint32_t n)            /* the same through unsp_run
 /* the chip clock (seconds counter): read / set it so the host can keep it across restarts */
 EXPORT double sm_chip_counter(void) { double t = chip_base + SM_NOWSEC(&LC); return t < 0 ? 0 : t; }
 EXPORT void sm_chip_set_counter(double v) { chip_base = v - SM_NOWSEC(&LC); }
-/* the real-time clock on the I2C bus (its 24-bit seconds counter, regs 0x28..0x2d): the same, so the game's date survives a restart */
-EXPORT double sm_rtc_counter(void) { double t = rtc_base + SM_NOWSEC(&LC); return t < 0 ? 0 : t; }
-EXPORT void sm_rtc_set_counter(double v) { rtc_base = v - SM_NOWSEC(&LC); }
 EXPORT void sm_chip_regs(uint16_t *out) { memcpy(out, sbus_reg, sizeof sbus_reg); }          /* the clock chip's 256 registers (its marker, alarms, ...) */
 EXPORT void sm_chip_set_regs(const uint16_t *in) { memcpy(sbus_reg, in, sizeof sbus_reg); sbus_reg[0x40] = 0; }   /* without the tick flags it had raised */
 EXPORT int sm_iolog_start(unsigned n)                /* log the next n flash-chip commands and DMA transfers (diagnostics) */
@@ -613,8 +819,6 @@ EXPORT int sm_iolog_take(char *kind, unsigned *b, uint32_t *x, uint32_t *y, uint
     if (!iolog2 || io2_r == io2_w) return 0;
     IoLog *e = &iolog2[io2_r++ % io2_n]; *kind = (char)e->kind; *b = e->b; *x = e->x; *y = e->y; *z = e->z; *pc = e->pc; return 1;
 }
-EXPORT void sm_rtc_regs(uint8_t *out) { memcpy(out, i2c.regs, sizeof i2c.regs); }           /* its other registers, 256 bytes: a real one keeps them on its battery */
-EXPORT void sm_rtc_set_regs(const uint8_t *in) { memcpy(i2c.regs, in, sizeof i2c.regs); }
 
 /* The machine as the game left it, so that it can go on after the board restarts (an app switch): RAM, the I/O registers, the
  * picture and sound chips, the CPU and every timer. Not what sm_boot() sets up (callbacks, predecoded code, the hooks), not the
@@ -630,9 +834,9 @@ EXPORT void sm_rtc_set_regs(const uint8_t *in) { memcpy(i2c.regs, in, sizeof i2c
     X(io, sizeof io) X(palram, sizeof palram) X(spram, sizeof spram) X(&spu, offsetof(Spu, rd)) X(&LC, offsetof(UnspCore, rd)) \
     X(sbus_reg, sizeof sbus_reg) X(&i2c, sizeof i2c) X(&nor_cmd, sizeof nor_cmd) X(&nor_pos, sizeof nor_pos) X(&nor_wel, sizeof nor_wel) \
     X(&nor_prog_on, sizeof nor_prog_on) X(&nor_prog_addr, sizeof nor_prog_addr) X(&nor_rx, sizeof nor_rx) \
-    X(&rtc_base, sizeof rtc_base) X(&half_next, sizeof half_next) X(&half_n, sizeof half_n) X(&shake_on, sizeof shake_on) \
+    X(&state_spare, sizeof state_spare) X(&half_next, sizeof half_next) X(&half_n, sizeof half_n) X(&shake_on, sizeof shake_on) \
     X(&tb_next, sizeof tb_next) X(&tb_period, sizeof tb_period) X(&last_cycles, sizeof last_cycles) \
-    X(&ev_frame, sizeof ev_frame) X(&ev_t10, sizeof ev_t10) X(&ev_t00, sizeof ev_t00) X(&ev_t08, sizeof ev_t08) X(&ev_rtc, sizeof ev_rtc) \
+    X(&ev_frame, sizeof ev_frame) X(&ev_t10, sizeof ev_t10) X(&ev_t00, sizeof ev_t00) X(&ev_t08, sizeof ev_t08) X(&motion_next, sizeof motion_next) \
     X(&touch_next, sizeof touch_next) X(&live_mask, sizeof live_mask) X(touches, sizeof touches) X(&ntouches, sizeof ntouches) \
     X(&touch_pending, sizeof touch_pending) X(&spu_next_fp, sizeof spu_next_fp) X(&aacc_fp, sizeof aacc_fp) \
     X(&mixl_i, sizeof mixl_i) X(&mixr_i, sizeof mixr_i) X(&an_i, sizeof an_i) \
@@ -655,6 +859,7 @@ EXPORT int sm_state_load(const uint8_t *in, size_t n)       /* 0: loaded; else n
     SM_STATE_PARTS(SM_STATE_LOAD)
     aw = ar = 0;                                          /* the host's sound queue starts empty */
     adc_period = 0; adc_set();                            /* the microphone's timing is not in the state: from the registers */
+    motion_period = 0; motion.count = 0; motion.fresh = 0; motion_set();                                              /* and the motion sensor's; its FIFO starts empty */
     return 0;
 }
 
@@ -670,7 +875,8 @@ EXPORT uint32_t sm_chip_restarts(uint32_t *why) { for (int k = 0; k < 6; k++) wh
 EXPORT uint32_t sm_pc(void) { return unsp_lpc(&LC); }
 EXPORT double sm_cpu_hz(void) { return cpu_hz; }
 EXPORT uint64_t sm_frame_cycles(void) { return cyc_frame; }
-EXPORT void sm_set_frame_hz(double hz) { frame_hz = hz; cyc_frame = (uint64_t)(cpu_hz / hz); }   /* takes effect from the next frame; kept across chip restarts */   /* where the game is (serial 'q' trace) */
+EXPORT void sm_set_frame_hz(double hz) { frame_hz = hz; set_steps(); }   /* takes effect from the next frame; kept across chip restarts */
+EXPORT void sm_set_fast_menus(int on) { fast_menus = on; fast_left = fade_was = touch_new = 0; }   /* where the game is (serial 'q' trace) */
 EXPORT int sm_sleeping(void) { return sleeping; }
 EXPORT uint64_t sm_cycles_to_tick(void) { return half_next > LC.cycles ? half_next - LC.cycles : 0; }
 

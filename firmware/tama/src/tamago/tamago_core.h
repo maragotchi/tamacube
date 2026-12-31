@@ -104,6 +104,14 @@ struct TamaGo {
     uint8_t  link_txq_head, link_txq_tail, link_rxq_head, link_rxq_tail;
     /* EEPROM bytes the game read and wrote since tg_reset: [0] in the first TG_BOOT_CYCLES, [1] after them (tg_boot_choice reads these) */
     uint32_t ee_reads[2], ee_writes[2];
+    /* the pictures the game draws (draw_parse in the core; tamago_petting.c uses this): every one goes through one routine that looks up picture
+     * number $8E/$8F in the ROM's table and takes its place from X and Y. The last ones are kept here, and the numbers draw_skip_lo ..
+     * draw_skip_hi - 1 are drawn off the screen instead, so the game runs on without them. */
+    uint16_t draw_at;                   /* that routine's address (0 = not found in this ROM) */
+    uint8_t  draw_bank;                 /* the bank with the table (at $4009, three bytes a picture; how many pictures stands at $4007) */
+    uint16_t draw_skip_lo, draw_skip_hi;
+    uint32_t draw_n;                    /* how many were drawn: the last one is draws[(draw_n - 1) & 15] */
+    struct { uint16_t pic; int8_t x, y; uint8_t how; uint64_t cycle; } draws[16];   /* how ($80): 0 all of it, $18/$28/$38 shade 1/2/3 is see-through */
 };
 
 /* What the toy did about its own saved game after a reset (the reset button's DOWNLOAD / RESET question), told from its EEPROM traffic alone,

@@ -6,7 +6,7 @@
 // its RAM comes from a block of PSRAM (src/app/toyram); the camera sees a picture from /pix_camera (src/app/camera).
 //
 // On the board: the 128 x 128 picture 3x in the middle of the panel; the touch screen is the toy's three buttons A B C (left, middle,
-// right thirds), keys A and B are A and B too, key C is the shutter; hold C alone 1.5 s for the menu (src/app/input.h, menu.h).
+// right thirds), keys A and B are A and B too, key C is C; the shutter comes where the toy takes photos; hold C alone 1.5 s for the menu (src/app/input.h, menu.h).
 // The toy switches itself off about 25 s after the last press: the panel goes dark and any key or touch wakes it, or its clock chip does.
 //
 // Tasks, as in the Smart app: the core runs in the loop task (core 1), one toy frame per 1/75 s while it keeps up; the renderer, which
@@ -20,8 +20,8 @@
 //   sound (ring 64 KB, stretcher 35 KB)   ~100 KB
 //   the flash cache                       up to 3 MB (768 pages): the 256 pages of main code stay, the rest is shared by the pictures
 //                                                  (2.6 MB of them in the flash) and the saves; it takes what is left above the reserve
-//   kept free (FLASH_CACHE_RESERVE)       1.4 MB   the menu's canvas (460 KB) and panel copy (200 KB) while the menu is open, the card's
-//                                                  file buffers, /pix.sav streaming, the picture copies and what the system takes
+//   kept free (FLASH_CACHE_RESERVE)       1.4 MB   the menu's canvas (460 KB) and pictures (200 KB) while the menu is open, a border
+//                                                  (330 KB), the card's file buffers, /pix.sav streaming, the picture copies, the system
 // Internal RAM: the interpreter's and the renderer's code (hot.ld puts them into instruction RAM) and their static data; first thing
 // in setup(), the toy's 64 KB program RAM (the code it runs most: 87% of the game's fetches), unless less than BOOT_INTERNAL_RESERVE
 // would be left (then PSRAM, with a loud log line); then only what must be internal (the display's DMA band, task stacks, the codec's
@@ -32,12 +32,17 @@
 #include <Preferences.h>
 #include <SD.h>
 #include <TamaBoard.h>
+#include <board_files.h>
+#include <board_frame.h>
 #include <board_games.h>
+#include <board_mods.h>
+#include <board_serial.h>
+#include <board_replay.h>
+#include <board_shot.h>
 #include <driver/gpio.h>
 #include <esp_sleep.h>
 #include <sys/time.h>
 
-#include <esp_rom_crc.h>
 #include "hal/usb_serial_jtag_ll.h"
 #include "src/app/batlog.h"
 #include "src/app/survey.h"
@@ -47,10 +52,12 @@
 #include "src/app/game.h"
 #include "src/app/input.h"
 #include "src/app/menu.h"
+#include "src/app/mods.h"
 #include "src/app/pixflash.h"
 #include "src/app/profiler.h"
 #include "src/app/resume.h"
 #include "src/app/screen.h"
+#include "src/app/shake.h"
 #include "src/app/sound.h"
 #include "src/app/toyram.h"
 
@@ -160,8 +167,6 @@ static void stopWithMessage(const char *line1, const char *line2) {
   boardLoadingForget();
   Serial.printf("[pix] STOPPED: %s %s\n", line1, line2 ? line2 : "");
   screenSetMenuOpen(true);  // the renderer stays off the panel from now on
-  delay(80);
-  gfx->displayOn();
   gfx->fillScreen(RGB565_BLACK);
   screenMessage(line1, 210);
   if (line2)
@@ -174,6 +179,7 @@ static void stopWithMessage(const char *line1, const char *line2) {
 // shows. Nothing is saved on the way: no toy is running, and the card may be why it stopped.
 static void stoppedCheckLeave() {
   static uint32_t heldSince = 0;
+  inputPoll(false);  // the renderer, off the panel, does not read the keys either
   const RawKeys keys = inputKeys();
   if (!keys.c || keys.a || keys.b) {
     heldSince = 0;
@@ -324,7 +330,7 @@ void setup() {
 
   if (!screenBegin())
     Serial.println("[pix] no memory for the display buffers");
-  boardLoadingShow(gfx, "Pix");  // the name the Tamagotchi app's switch showed: the words stay as they are  // TamaBoard's loading screen until the toy runs (the switch to here was black for seconds)
+  boardLoadingShow(gfx, game().name);  // the name the switch to here showed: the words stay as they are. TamaBoard's loading screen until the toy runs (the switch to here was black for seconds)
   boardLoadingProgress(gfx, 25);
   memMark("screen");
   boardBegin();
@@ -332,6 +338,7 @@ void setup() {
   inputBegin();
   menuBegin();
   Serial.printf("[pix] touch %s\n", touchBegin() ? "ok" : "missing");
+  replayBegin();
   boardMicOff();  // nothing here listens
   surveyChargerOn();  // (a power survey cut short by a restart leaves the charger off)
   memMark("board+prefs+touch");
@@ -350,12 +357,12 @@ void setup() {
     Serial.println("[pix] no sound");
   memMark("sound");
   pixFlashLoaded();  // the main code is in, and the read-ahead's stack is internal RAM again before the tasks and the fast-RAM pool
+  boardFrameBegin("pix");
   boardLoadingProgress(gfx, 90);
   memMark("read-ahead");
   if (!problem && !cameraBegin())
     Serial.println("[pix] no memory for the camera picture: the camera sees black");
   memMark("camera");
-  screenSetStatus("");  // no title over the toy's screen (the owner asked for "Tamagotchi Pix" to go, 13 November); the strip stays for the shutter's pill
   boardLoadingForget();  // the loading screen off: from here the renderer owns the panel
   gfx->fillScreen(RGB565_BLACK);
   screenStartTask();  // before the core: its stack is internal RAM, and the toy's fast-RAM pages take what is left
@@ -374,6 +381,7 @@ void setup() {
     return;
   }
   running = true;
+  modsBegin();
   batlogBegin();
   dueUs = esp_timer_get_time();
   Serial.println("[pix] running");
@@ -541,12 +549,27 @@ static void startDrawTask() {
   }
 }
 
+// When the toy last left a camera view, looked at after each of its frames (0: it has not, or is in one again). A scene that ends counts
+// (EXPLORE, a party's photo); the little camera that comes and goes in the middle of EXPLORE does not: the toy's camera runs on there.
+static uint32_t viewLeftMs = 0;
+static void noteViewLeft(int photo) {
+  static int before = PIX_PHOTO_NO;
+  if (pix_scene_over() || (photo == PIX_PHOTO_NO && before != PIX_PHOTO_NO && before != PIX_PHOTO_ICON))
+    viewLeftMs = millis() | 1;
+  else if (photo != PIX_PHOTO_NO)
+    viewLeftMs = 0;
+  before = photo;
+}
+
 // One frame of the toy while it is on: buttons in, picture and sound out. dueUs is this frame's due time.
 static void runFrame() {
   pix_buttons(toyButtons());
   int64_t t = esp_timer_get_time();
   const int why = pix_frame();
   tFrame.add(usSince(t));
+  const int photo = pix_photo();
+  inputSetPhoto(photo);
+  noteViewLeft(photo);
   if (checkStops(why))
     return;
   t = esp_timer_get_time();
@@ -644,7 +667,8 @@ static void powerRest() {
   const uint32_t ms = millis();
   powerOnBattery = screenOnBattery();  // read by the renderer task, the only one that talks to the power chip
   const bool quiet = ms - toyOffSinceMs > POWER_QUIET_MS && ms > POWER_AFTER_BOOT_MS && ms - lastSerialMs > POWER_AFTER_SERIAL_MS &&
-                     !inputMask() && !screenMenuOpen() && !drawBusy && !profilerBusy() && pix_flash_dirty(0) < 0 && !pixFlashFailed();
+                     !inputMask() && !screenMenuOpen() && !drawBusy && !profilerBusy() && pix_flash_dirty(0) < 0 && !pixFlashFailed() &&
+                     !boardShotWaiting() && !boardReplaySaving() && !menuPreparing() && !cameraLoading();
   if (!quiet) {
     delay(5);
     return;
@@ -673,7 +697,12 @@ static void powerRest() {
     return;
   }
   const bool allowed = powerOnBattery || (int32_t)(powerForcedUntilMs - ms) > 0;
-  if (!allowed || !digitalRead(PIN_BTN_A) || !digitalRead(PIN_BTN_C)) {
+#ifdef TAMA_BOARD_LCD154  // key B is a pin there, and ends a sleep like A and C
+  const bool keyBDown = !digitalRead(PIN_BTN_B);
+#else
+  constexpr bool keyBDown = false;
+#endif
+  if (!allowed || !digitalRead(PIN_BTN_A) || keyBDown || !digitalRead(PIN_BTN_C)) {
     delay(5);
     return;
   }
@@ -691,6 +720,9 @@ static void powerRest() {
   esp_sleep_enable_timer_wakeup((uint64_t)sleepUs);
   gpio_wakeup_enable(keyA, GPIO_INTR_LOW_LEVEL);
   gpio_wakeup_enable(keyC, GPIO_INTR_LOW_LEVEL);
+#ifdef TAMA_BOARD_LCD154
+  gpio_wakeup_enable((gpio_num_t)PIN_BTN_B, GPIO_INTR_LOW_LEVEL);
+#endif
   esp_sleep_enable_gpio_wakeup();
   const int64_t before = esp_timer_get_time();
   esp_light_sleep_start();
@@ -701,6 +733,9 @@ static void powerRest() {
   // has the whole story). Nothing of this may be left for this app's next start or for another app.
   gpio_wakeup_disable(keyA);
   gpio_wakeup_disable(keyC);
+#ifdef TAMA_BOARD_LCD154
+  gpio_wakeup_disable((gpio_num_t)PIN_BTN_B);
+#endif
   boardKeysNoInterrupt();
   // The renderer task reads the keys now (its own 10 ms turns stood still with the chip): inputMask() then shows a press.
   const uint32_t polled = inputPolls();
@@ -853,6 +888,8 @@ static void printStats() {
                 (unsigned)pix_stat(PIX_STAT_RAM_PAGES_LOST), f.cached, f.slots, f.resident, (unsigned)(f.loads - lastLoads),
                 (unsigned)(f.loadMs - lastLoadMs), (unsigned)(f.evictions - lastEvictions), (unsigned)f.writes, (unsigned)f.skipped,
                 (unsigned)f.remounts);
+  if (f.remounts)
+    Serial.printf("[card] last restart: %s, %u s ago, took %u ms\n", f.remountWhy, (unsigned)((millis() - f.remountAtMs) / 1000), (unsigned)f.remountTookMs);
   static uint32_t lastUnder[3] = {0, 0, 0}, lastSkipped = 0, lastForced = 0, lastSame = 0;
   uint32_t under[3];
   for (int i = 0; i < 3; i++) {
@@ -879,11 +916,13 @@ static void printStats() {
   const double secs = STATS_US / 1e6;
   const ScreenDrawStats d = screenTakeDrawStats();
   Serial.printf("[pix] us avg/worst: frame %u/%u, sound %u/%u, picture %u/%u, present %u/%u, write-back %u/%u (%u passes), loop gap "
-                "worst %u; pictures made %.1f/s (%.1f/s skipped as identical, %u held back as late, %u forced), drawn %.1f/s at %u/%u us\n",
+                "worst %u; pictures made %.1f/s (%.1f/s skipped as identical, %u held back as late, %u forced), drawn %.1f/s at %u/%u us; "
+                "%u sent, behind their turn by %u/%u us\n",
                 tFrame.avg(), tFrame.max, tAudio.avg(), tAudio.max, tPicture.avg(), tPicture.max, tPresent.avg(), tPresent.max,
                 tWrite.avg(), tWrite.max, tWrite.count, tGap.max, tPicture.count / secs, (picturesSame - lastSame) / secs,
                 picturesSkippedLate - lastSkipped,
-                picturesForced - lastForced, d.drawn / secs, d.drawn ? d.usSum / d.drawn : 0, d.usMax);
+                picturesForced - lastForced, d.drawn / secs, d.drawn ? d.usSum / d.drawn : 0, d.usMax,
+                (unsigned)d.sent, d.sent ? (unsigned)(d.behindSum / d.sent) : 0, (unsigned)d.behindMax);
   {
     static uint32_t lastDraws = 0, lastWaits = 0, lastWaitUs = 0;
     const uint32_t draws = drawCount, sum = drawUsSum;
@@ -1041,102 +1080,8 @@ static void bench(bool full) {
   tFrame = tAudio = tPicture = tPresent = tWrite = tGap = Timing();  // the bench's times are not the loop's
 }
 
-// "F/pix_camera/name.yuv,153600" + the bytes, one '.' back per 4 KB (tools/sdput.py, as in the other two apps): a camera picture onto
-// the card, replacing one of the same name. Any other file ("F/folder/name,bytes") only if the card does not have it yet: the games'
-// images are on the same card and nothing that may hold a game is written over from here. Only while the toy is switched off:
-// nothing of the toy runs while the bytes come in.
-static void receivePicture(const String &line) {
-  const int comma = line.lastIndexOf(',');
-  const uint32_t size = comma > 0 ? (uint32_t)strtoul(line.c_str() + comma + 1, 0, 10) : 0;
-  const String path = line.substring(0, comma > 0 ? comma : line.length());
-  const String folder = String(CAMERA_FOLDER) + "/";
-  // (Until 16 November the only other file taken was the other game's image; the move to another card, tools/cardcopy.py, needs
-  // them all.) A new file that broke off half-way is taken away again.
-  const bool picture = size == CAMERA_BYTES && path.startsWith(folder) && path.indexOf("..") < 0 && path.indexOf('/', folder.length()) < 0 &&
-                       path.endsWith(".yuv") && path.length() < 60;
-  const bool otherGame = !picture;
-  if (!pixFlashCardThere()) {
-    Serial.println("[sdput] FAILED: the card was never started");
-    return;
-  }
-  if (otherGame) {
-    // ("F/folder/,0" makes only the folder.)
-    if (comma <= 0 || !path.startsWith("/") || path.length() < 2 || (path.endsWith("/") && size) || path.indexOf("..") >= 0 ||
-        path.indexOf("//") >= 0 || path.length() >= 200) {
-      Serial.println("[sdput] FAILED: F/folder/name,bytes");
-      return;
-    }
-    pixFlashLock();
-    const bool there = SD.exists(path.c_str());
-    pixFlashUnlock();
-    if (there) {
-      Serial.printf("[sdput] FAILED: %s is on the card already (it may hold a game): not written over\n", path.c_str());
-      return;
-    }
-  }
-  if (running && pix_power()) {
-    Serial.println("[sdput] FAILED: the toy is on; wait until it has switched itself off");
-    return;
-  }
-  uint8_t *buffer = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
-  if (!buffer) {
-    Serial.println("[sdput] FAILED: no memory");
-    return;
-  }
-  pixFlashLock();
-  for (int slash = path.indexOf('/', 1); slash > 0; slash = path.indexOf('/', slash + 1))  // its folders
-    if (!SD.exists(path.substring(0, slash).c_str()))
-      SD.mkdir(path.substring(0, slash).c_str());
-  if (path.endsWith("/")) {  // only the folder
-    const bool made = SD.exists(path.substring(0, path.length() - 1).c_str());
-    pixFlashUnlock();
-    free(buffer);
-    Serial.println("[sdput] ready");
-    Serial.printf("[sdput] %s %s: 0 of 0 bytes, crc 00000000, 0 ms\n", made ? "done" : "FAILED", path.c_str());
-    return;
-  }
-  if (picture)
-    SD.remove(path.c_str());
-  File f = SD.open(path.c_str(), FILE_WRITE);
-  uint32_t left = f ? size : 0, crc = 0;
-  bool ok = (bool)f;
-  const uint32_t t0 = millis();
-  Serial.setTxTimeoutMs(100);
-  Serial.println(ok ? "[sdput] ready" : "[sdput] can't create the file");
-  Serial.setTimeout(5000);
-  while (left) {
-    const size_t chunk = min<size_t>(left, 4096);
-    if (Serial.readBytes(buffer, chunk) != chunk || f.write(buffer, chunk) != chunk) {
-      ok = false;
-      break;
-    }
-    crc = esp_rom_crc32_le(crc, buffer, chunk);
-    left -= (uint32_t)chunk;
-    Serial.write('.');
-  }
-  Serial.setTimeout(1000);
-  if (!ok) {  // whatever of the file is still on its way must not be read as commands
-    const uint32_t until = millis() + 1500;
-    while ((int32_t)(until - millis()) > 0) {
-      while (Serial.available())
-        Serial.read();
-      delay(5);
-    }
-  }
-  if (f)
-    f.close();
-  if (!ok && otherGame)
-    SD.remove(path.c_str());  // part of an image is no image (and would stand in the way of the next try)
-  pixFlashUnlock();
-  free(buffer);
-  Serial.printf("[sdput] %s %s: %u of %u bytes, crc %08x, %u ms\n", ok ? "done" : "FAILED", path.c_str(), (unsigned)(size - left),
-                (unsigned)size, (unsigned)crc, (unsigned)(millis() - t0));
-  Serial.setTxTimeoutMs(0);
-  lastSerialMs = millis();
-}
-
 // Serial: S stats now, W write the toy's changed pages and the clocks now, C restart the card (as a failure does), B / b the benchmark,
-// F a camera picture (or the other game's flash image, if the card has none) onto the card, R the camera picture "random", h this list.
+// R the camera picture "random", h this list.
 // Serial M (the toy off): how fast this board's memory moves bytes, since the toy's RAM pages and its flash image are all in PSRAM
 // and a screen load is mostly copying between them. Blocks larger than the 32 KB data cache, at the full CPU clock.
 static void memoryBench() {
@@ -1194,8 +1139,7 @@ static void memoryBench() {
 static bool cardHold = false;
 constexpr uint32_t CARD_HOLD_MS = 15 * 60 * 1000;
 
-static void cardCommand(int c) {
-  const String path = c == 'O' || c == 'o' || c == 'D' ? Serial.readStringUntil('\n') : String();
+static void cardCommand(int c, const String &path) {
   if (!pixFlashCardThere()) {
     Serial.println("[card] FAILED: the card was never started");
     return;
@@ -1227,8 +1171,6 @@ static void cardCommand(int c) {
       pixFlashCardEject();
     else
       pixFlashCardMount();
-  } else if (c == 'l') {
-    pixFlashCardList();
   } else if (c == 'D') {
     // Only the board's own logs and the copy tool's test file: a card that is to get another card's files has a battery log of
     // its own within minutes, and F writes over nothing. Never anything that can hold a game.
@@ -1250,16 +1192,82 @@ static void cardCommand(int c) {
   lastSerialMs = millis();
 }
 
+// For the web app (TamaBoard's board_files.h, board_mods.h), which is answered whatever goes on here, a menu included: v which app this is, * its
+// Mods tab, w a save before an update, and the card's files. The toy stands still meanwhile. False: none of these.
+static bool pageCommand(int c, const String &path) {
+  if (c == 'v') {
+    boardFilesVersion("pix");
+    return true;
+  }
+  if (c == '*') {  // its Mods tab (TamaBoard's board_mods.h)
+    boardModsCommand(path.c_str());
+    lastSerialMs = millis();
+    return true;
+  }
+  if (c == 'w') {  // the page installs an update: the toy as it is now, to go on from
+    const bool saved = !running || stopped || menuSaveToy();
+    Serial.println(saved ? "[state] saved the game" : "[state] could not save the game");
+    return true;
+  }
+  const bool alone = !path.length();
+  if (alone ? c != 'l' && c != 'J' : !strchr("fFEm", c) || path[0] != '/')
+    return false;  // (E, m and F alone are the copy tool's)
+  if (!pixFlashCardThere()) {
+    Serial.println("[ls] no card");
+    return true;
+  }
+  if (c == 'J')
+    menuAwaitGames();
+  soundSetSupply(SOUND_SUPPLY_NONE);  // the toy is paused: a sound cut short now is not the toy's speed
+  pixFlashLock();
+  const BoardFilesHost host = {running ? game().name : "", running ? game().romPath : "", prefs};
+  bool changed;
+  boardFilesCommand((char)c, path, host, &changed);
+  pixFlashUnlock();
+  if (changed) {
+    menuCardChanged();
+    if (strstr(path.c_str(), CAMERA_FOLDER))
+      cameraReadFolder();
+  }
+  lastSerialMs = millis();
+  return true;
+}
+
+// What follows a command on its line; nothing when it was sent alone.
+static String restOfLine() {
+  for (const uint32_t t0 = millis(); !Serial.available() && millis() - t0 < 20;)
+    delay(1);
+  String rest = Serial.available() ? Serial.readStringUntil('\n') : String();
+  rest.trim();
+  return rest;
+}
+
+void consoleInMenu() {  // menu.h
+  const int c = Serial.read();
+  const String rest = restOfLine();
+  int x, y, ms;
+  if (c == 'T' && sscanf(rest.c_str(), "%d,%d,%d", &x, &y, &ms) == 3)  // testing: a finger on the panel, for the menu too
+    inputSimulateTouch(x, y, (uint32_t)ms);
+  else
+    pageCommand(c, rest);  // the other commands are the toy's, which is paused; their numbers are no keys for the menu either
+}
+
 static void console() {
+  boardSerialTick();
+  menuForgetUpdateSave();
   while (Serial.available()) {
     const int c = Serial.read();
     lastSerialMs = millis();
-    if (c == 'H' || c == 'E' || c == 'm' || c == 'l' || c == 'O' || c == 'o' || c == 'D') {
-      cardCommand(c);
+    const String path = strchr("OoDfFEJm*", c) ? restOfLine() : String();
+    if (pageCommand(c, path))
+      continue;
+    if (c == 'o' && !path.length()) {
+      if (running && !stopped && pix_power())
+        screenshotNow();
       continue;
     }
-    if (c == 'F' && !running) {  // a card without the game's image: the files can be put on it
-      receivePicture(Serial.readStringUntil('\n'));
+    if (c == 'H' || c == 'E' || c == 'm' || c == 'O' || c == 'o' || c == 'D') {
+      cardCommand(c, path);
       continue;
     }
     if (c == '~' && running) {  // holds C long enough to open the menu, as '~' does in every app (TamaBoard's board_menu.h)
@@ -1302,12 +1310,7 @@ static void console() {
       clocksSave();
       Serial.printf("[pix] written back; %d pages could not be\n", left);
     } else if (c == 'R' && running) {
-      if (pix_power())
-        Serial.println("[pix] camera: the toy is on; R works once it has switched itself off");
-      else
-        cameraChooseRandom();  // prints the picture it starts with
-    } else if (c == 'F' && running) {
-      receivePicture(Serial.readStringUntil('\n'));
+      cameraChooseRandom();
     } else if (c == 'L' && running) {
       delay(20);  // L1 / L0 switch the battery log; L alone prints it
       const int next = Serial.peek();
@@ -1315,8 +1318,12 @@ static void console() {
         batlogSet(Serial.read() == '1');
       else
         batlogPrint();
-    } else if (c == 'G' && running) {
-      menuPrintGames();
+    } else if (c == 'K' && running) {  // testing: K<buttons>,<ms>, the toy's (A 1, B 2, C 4, shutter 8)
+      const long buttons = Serial.parseInt(), ms = Serial.parseInt();
+      inputSimulateButtons((unsigned)buttons, (uint32_t)ms);
+    } else if (c == 'T' && running) {  // testing: T<x>,<y>,<ms>, a finger on the panel
+      const long x = Serial.parseInt(), y = Serial.parseInt(), ms = Serial.parseInt();
+      inputSimulateTouch((int)x, (int)y, (uint32_t)ms);
     } else if (c == 'i' && running) {
       Serial.setTxTimeoutMs(200);
       screenRunJob(SURVEY_DUMP);
@@ -1356,29 +1363,29 @@ static void console() {
                                  : "[survey] disarmed");
     } else if (c == 'y' && running) {
       surveyPrint();
-    } else if (c == 'v' || c == 'V') {
-      // v: the key pins' interrupt settings (all 0 is right). V: arms and disarms them as a light sleep does, without sleeping,
-      // and shows the settings after each step: the check that nothing is left behind.
+    } else if (c == 'V') {
+      // The key pins' interrupt settings (all 0 is right), before and after they are armed and disarmed as a light sleep does it, without
+      // sleeping: the check that nothing is left behind.
       int ta, ea, tc, ec;
-      if (c == 'V') {
-        const gpio_num_t keyA = (gpio_num_t)PIN_BTN_A, keyC = (gpio_num_t)PIN_BTN_C;
-        gpio_wakeup_enable(keyA, GPIO_INTR_LOW_LEVEL);
-        gpio_wakeup_enable(keyC, GPIO_INTR_LOW_LEVEL);
-        boardKeyPinState(&ta, &ea, &tc, &ec);
-        Serial.printf("[pwr] key pins armed for a sleep: A type %d enable %d, C type %d enable %d\n", ta, ea, tc, ec);
-        gpio_wakeup_disable(keyA);
-        gpio_wakeup_disable(keyC);
-        boardKeyPinState(&ta, &ea, &tc, &ec);
-        Serial.printf("[pwr] key pins after the wake-up is disarmed: A type %d enable %d, C type %d enable %d\n", ta, ea, tc, ec);
-        boardKeysNoInterrupt();
-      }
+      const gpio_num_t keyA = (gpio_num_t)PIN_BTN_A, keyC = (gpio_num_t)PIN_BTN_C;
+      boardKeyPinState(&ta, &ea, &tc, &ec);
+      Serial.printf("[pwr] key pins before: A type %d enable %d, C type %d enable %d\n", ta, ea, tc, ec);
+      gpio_wakeup_enable(keyA, GPIO_INTR_LOW_LEVEL);
+      gpio_wakeup_enable(keyC, GPIO_INTR_LOW_LEVEL);
+      boardKeyPinState(&ta, &ea, &tc, &ec);
+      Serial.printf("[pwr] key pins armed for a sleep: A type %d enable %d, C type %d enable %d\n", ta, ea, tc, ec);
+      gpio_wakeup_disable(keyA);
+      gpio_wakeup_disable(keyC);
+      boardKeyPinState(&ta, &ea, &tc, &ec);
+      Serial.printf("[pwr] key pins after the wake-up is disarmed: A type %d enable %d, C type %d enable %d\n", ta, ea, tc, ec);
+      boardKeysNoInterrupt();
       boardKeyPinState(&ta, &ea, &tc, &ec);
       Serial.printf("[pwr] key pins now: A type %d enable %d, C type %d enable %d (all 0 is right)\n", ta, ea, tc, ec);
     } else if (c == 'C') {
       pixFlashRestartCard("asked over serial");
     } else if (c == 'h') {
-      Serial.println("[pix] S stats, W write changed pages and clocks now, C restart the card, L the battery log, G the games Game selection lists, B benchmark of the core alone (240 and "
-                     "160 MHz), b benchmark as normal running, I the core alone with the idle skips off, N the same with the natives off then on, P profile core 1 for 3 s, n every native routine's counts, Z allow the light sleep on USB power for 40 s, v the key pins' interrupt settings (V: after arming and disarming them as a sleep does), l every file on the card, O/path a file to the PC, o/path its size and checksum, F/path,bytes a new file onto the card, H hold the toy still (H again: it goes on), E let go of the card, m start the card in the slot, D/path remove one of the board's own logs, Q restart (only when stopped), i the chips' settings, r the charger off and on (the cell's resistance), Y the power survey (charger off, then pull the cable when asked), y its results, "
+      Serial.println("[pix] S stats, W write changed pages and clocks now, C restart the card, L the battery log, K<buttons>,<ms> holds the toy's buttons (A 1, B 2, C 4, shutter 8) or the board's keys (A 16, B 32, C 64), T<x>,<y>,<ms> touches the panel, B benchmark of the core alone (240 and "
+                     "160 MHz), b benchmark as normal running, I the core alone with the idle skips off, N the same with the natives off then on, P profile core 1 for 3 s, n every native routine's counts, Z allow the light sleep on USB power for 40 s, v which app and version this is, V the key pins' interrupt settings before and after arming them as a sleep does, l every file on the card, f/path a file for the web app, E/path deletes a screenshot, o takes one, O/path a file to the PC, o/path its size and checksum, F/path,bytes a new file onto the card, H hold the toy still (H again: it goes on), E let go of the card, m start the card in the slot, D/path remove one of the board's own logs, Q restart (only when stopped), i the chips' settings, r the charger off and on (the cell's resistance), Y the power survey (charger off, then pull the cable when asked), y its results, "
                      "h help");
     }
   }
@@ -1405,6 +1412,32 @@ static void updateSupply(bool on) {
   soundSetSupply(now);
 }
 
+// The menu's list of games is read from the card once, when the toy has not had to wait for the card for a while.
+static void prepareMenu() {
+  constexpr uint32_t AFTER_START_MS = 8000, QUIET_MS = 3000;
+  static bool prepared = false;
+  static uint32_t loads = 0, loadedMs = 0;
+  if (prepared)
+    return;
+  const uint32_t now = millis(), loadsNow = pixFlashStats().loads;
+  if (loadsNow != loads) {
+    loads = loadsNow;
+    loadedMs = now;
+  }
+  if (now < AFTER_START_MS || now - loadedMs < QUIET_MS)
+    return;
+  prepared = true;
+  menuPrepare();
+}
+
+// The colour circles go with the view: the camera's last frame comes up to 0.2 s after the toy has left it, and cameraOn() waits 0.6 s more for
+// another one. All that time they lay over the list that came next.
+static bool circlesWanted() {
+  constexpr uint32_t LEFT_MS = 900;
+  const bool left = viewLeftMs && millis() - viewLeftMs < LEFT_MS;
+  return cameraOn() && !left && !downloadReaderOn();  // (a code-reading screen has the download list instead)
+}
+
 void loop() {
   static int64_t lastLoopUs = 0;
   const int64_t entered = esp_timer_get_time();
@@ -1416,7 +1449,7 @@ void loop() {
   const int colourTap = inputTakeColourTap();
   if (colourTap >= 0)
     cameraTapColour(colourTap);
-  screenSetColourDots(running && cameraOn() && pix_power() && !downloadReaderOn());  // (a code-reading screen has the download list instead)
+  screenSetColourDots(running && pix_power() && circlesWanted());
   profilerPoll();
   if (!running || stopped || cardHold) {
     static uint32_t saidMs = 0;
@@ -1435,6 +1468,8 @@ void loop() {
     return;
   }
   checkMenuHold();
+  screenshotPoll();
+  prepareMenu();
   powerAmp();
   batlogPoll(pix_power() != 0, powerAsleepUs, powerSlowUs + (powerSlow ? esp_timer_get_time() - powerSlowSinceUs : 0));
   if (downloadPoll())  // the download list was shown: the toy stood still, and goes on from now

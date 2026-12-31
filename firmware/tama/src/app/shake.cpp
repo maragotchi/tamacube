@@ -7,6 +7,7 @@
 #include <esp_timer.h>
 #include <math.h>
 
+#include <board_replay.h>
 #include "app.h"
 #include "audio.h"
 #include "bezel.h"
@@ -14,8 +15,7 @@
 #include "game.h"
 #include "layout.h"
 #include <esp_rom_crc.h>
-#define PNG_WRITER_IMPLEMENTATION
-#include "png_writer.h"
+#include <png_writer.h>
 
 namespace {
 
@@ -114,10 +114,9 @@ uint16_t *picture = nullptr;  // LCD_PX x LCD_PX, RGB565, in PSRAM (kept for the
 uint32_t catchStartMs = 0;
 File out;
 int rowsLeft = 0;
-// Room for the longest name openFile() can make: 40 bytes cut the end off for a game file name of 18 letters or more
+// Room for the longest name shotOpen() can make: 40 bytes cut the end off for a game file name of 18 letters or more
 // ("tamagotchi-friends" was saved as ..._0001.pn, the owner, 5 December; longer ones lost the number too and overwrote one file).
-constexpr size_t STEM_BYTES = 24;  // the game's file name in a screenshot's name: up to 23 letters
-char path[sizeof "/screenshots/" - 1 + STEM_BYTES - 1 + sizeof "_0000.png"];
+char path[SHOT_PATH_BYTES];
 // A little at a time: rows for up to WRITE_BUDGET_US, then at least WRITE_GAP_MS for the game. 32 rows (37 KB) a pass held the game up
 // for about 0.6 s in all, and its sound with it: a note stuck on, then silence (the owner's video, 30 November). Saving now takes about
 // a second and a half, with the game running all through.
@@ -126,7 +125,7 @@ uint32_t nextWriteMs = 0, saveStartMs = 0, longestStepUs = 0;
 // PNG (the owner, 30 November: a BMP was 442 KB, the same picture as a PNG ~10-30 KB): png_writer.h packs a row at a time
 constexpr size_t PNG_OUT_BYTES = 16384;
 PngWriter png;
-uint8_t pngPrevious[LCD_PX * 3];
+uint8_t *pngRows = nullptr;  // the writer's rows, then one line of the picture (LCD_PX * 3): only while a screenshot is written
 uint8_t *pngOut = nullptr;  // PSRAM, kept
 uint32_t pngCrc(uint32_t crc, const uint8_t *data, size_t n) {
   return esp_rom_crc32_le(crc, data, (uint32_t)n);
@@ -160,32 +159,18 @@ void gameStem(char *stem, size_t size) {
     strlcpy(stem, "screen", size);
 }
 
-// /screenshots/<game>_NNNN.png, numbered per game (the owner, 30 November): the first free number, looked for from the last one this
-// game used since the board started
 bool openFile() {
-  if (!SD.exists("/screenshots"))
-    SD.mkdir("/screenshots");
-  static char lastStem[STEM_BYTES] = "";
-  static unsigned lastNumber = 0;
-  char stem[STEM_BYTES];
-  gameStem(stem, sizeof stem);
-  unsigned number = strcmp(stem, lastStem) ? 0 : lastNumber;
-  do {
-    number++;
-    snprintf(path, sizeof path, "/screenshots/%s_%04u.png", stem, number);
-  } while (number < 9999 && SD.exists(path));
-  strlcpy(lastStem, stem, sizeof lastStem);
-  lastNumber = number;
   if (!pngOut)
     pngOut = (uint8_t *)heap_caps_malloc(PNG_OUT_BYTES, MALLOC_CAP_SPIRAM);
-  if (!pngOut)
+  if (!pngRows)
+    pngRows = (uint8_t *)malloc(PNG_ROW_BYTES(LCD_PX) + LCD_PX * 3);
+  if (!pngOut || !pngRows)
     return false;
-  out = SD.open(path, FILE_WRITE);
-  if (!out)
+  if (!shotOpen(&out, path, "png"))
     return false;
   uint8_t header[33];
   const size_t n = pngHeader(header, LCD_PX, LCD_PX, pngCrc);
-  pngBegin(&png, LCD_PX, pngPrevious, pngOut, PNG_OUT_BYTES);
+  pngBegin(&png, LCD_PX, pngRows, pngOut, PNG_OUT_BYTES);
   return out.write(header, n) == n;
 }
 
@@ -203,7 +188,7 @@ bool flushPng() {
 }
 
 void writeSomeRows() {
-  static uint8_t line[LCD_PX * 3];
+  uint8_t *const line = pngRows + PNG_ROW_BYTES(LCD_PX);
   const int64_t t0 = esp_timer_get_time();
   bool ok = true;
   while (ok && rowsLeft > 0 && esp_timer_get_time() - t0 < WRITE_BUDGET_US) {
@@ -233,6 +218,12 @@ void writeSomeRows() {
     longestStepUs = took;
 }
 
+void endShot() {
+  free(pngRows);
+  pngRows = nullptr;
+  shot = Shot::Idle;
+}
+
 void shotStep(uint32_t ms) {
   if (shot == Shot::Catching) {
     if (!displayCaptureDone()) {
@@ -243,6 +234,8 @@ void shotStep(uint32_t ms) {
       }
       return;
     }
+    if (boardReplaySaving())
+      return;  // a GIF on its way to the card first (it looks for a free number too)
     displayCaptureStop();
     // The picture is taken: the flash now, as a camera's goes off with the shot (after the ~2 s save it came late, the owner,
     // 30 November). No click: a jingle takes the game's own sound channel and cut the game off. The saving goes on unseen.
@@ -251,7 +244,7 @@ void shotStep(uint32_t ms) {
       Serial.printf("[shake] screenshot NOT saved: could not write %s\n", path);
       if (out)
         out.close();
-      shot = Shot::Idle;
+      endShot();
       return;
     }
     rowsLeft = LCD_PX;
@@ -269,7 +262,7 @@ void shotStep(uint32_t ms) {
     return;
   const bool ok = rowsLeft == 0;
   out.close();
-  shot = Shot::Idle;
+  endShot();
   Serial.printf("[shake] screenshot %s %s (in %lu ms, longest step %.1f ms)\n", ok ? "saved" : "NOT saved (card write failed)", path,
                 (unsigned long)(millis() - saveStartMs), longestStepUs / 1000.0f);
 }
@@ -283,6 +276,26 @@ bool enabledNow() {
 }
 
 }  // namespace
+
+// /screenshots/<game>_NNNN.png, numbered per game (the owner, 30 November): the first number free for both kinds, looked for from the last one
+// since the board started (the game is the same all that time: another one starts the board again)
+bool shotOpen(File *file, char (&path)[SHOT_PATH_BYTES], const char *ending) {
+  if (!SD.exists("/screenshots"))
+    SD.mkdir("/screenshots");
+  static unsigned number = 0;
+  char stem[SHOT_STEM_BYTES];
+  gameStem(stem, sizeof stem);
+  const auto taken = [&](const char *kind) {
+    snprintf(path, SHOT_PATH_BYTES, "/screenshots/%s_%04u.%s", stem, number, kind);
+    return SD.exists(path);
+  };
+  do
+    number++;
+  while (number < 9999 && (taken("png") || taken("gif")));
+  snprintf(path, SHOT_PATH_BYTES, "/screenshots/%s_%04u.%s", stem, number, ending);
+  *file = SD.open(path, FILE_WRITE);
+  return (bool)*file;
+}
 
 bool shakeAvailable() {
   return chipFound();

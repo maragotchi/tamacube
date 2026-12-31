@@ -51,13 +51,12 @@ ensure_dependencies()
 import boardlink  # noqa: E402  (needs pyserial)
 import find_device  # noqa: E402
 
-# The devices: the name, the folder with its firmware, and whether the Smart and Pix apps are made for it.
+# The devices: the name and the folder with its firmware.
 DEVICES = {
-    "amoled216": {"name": "2.16-inch AMOLED", "size": "2.16", "folder": "prebuilt", "build": "python tools/build.py", "smart_pix": True},
-    "lcd154": {"name": "1.54-inch LCD", "size": "1.54", "folder": "prebuilt/lcd154", "build": "python tools/build.py --board lcd154",
-               "smart_pix": False},
+    "amoled216": {"name": "2.16-inch AMOLED", "size": "2.16", "folder": "prebuilt", "build": "python tools/build.py"},
+    "lcd154": {"name": "1.54-inch LCD", "size": "1.54", "folder": "prebuilt/lcd154", "build": "python tools/build.py --board lcd154"},
 }
-LCD154_MARK = b" for LCD-1.54"  # in the version line of the 1.54's apps (firmware/tama/src/app/console.cpp)
+LCD154_MARK = b" for LCD-1.54"  # in the version line of the 1.54's apps (console.cpp of the Tamagotchi app, board_files.cpp of the others)
 
 # ROM files we know, and what they are
 KNOWN_ROMS = {
@@ -186,10 +185,9 @@ def check_layout(pre, parts, device):
         image = os.path.getsize(os.path.join(pre, name))
         if image > size:
             sys.exit("%s/%s is %d bytes, more than its slot %s (%d bytes)." % (folder, name, image, label, size))
-        if key in ("tama", "meets"):
-            with open(os.path.join(pre, name), "rb") as f:
-                if (LCD154_MARK in f.read()) != (device == "lcd154"):
-                    sys.exit("%s/%s is not firmware for the %s: nothing was written." % (folder, name, DEVICES[device]["name"]))
+        with open(os.path.join(pre, name), "rb") as f:
+            if (LCD154_MARK in f.read()) != (device == "lcd154"):
+                sys.exit("%s/%s is not firmware for the %s: nothing was written." % (folder, name, DEVICES[device]["name"]))
 
 
 def flash_firmware(port, with_smart, with_pix, device):
@@ -208,12 +206,12 @@ def flash_firmware(port, with_smart, with_pix, device):
         print("%s/meets.bin is not here: the Meets and On games will not start (build it: %s)." % (
             folder, build.replace("build.py", "build.py meets")))
     if with_smart and not os.path.exists(os.path.join(pre, "smart.bin")):
-        print("prebuilt/smart.bin is not here (the Smart app needs code generated from your own Smart dump): installing without it.")
+        print("%s/smart.bin is not here: installing without the Smart app (%s)." % (folder, build.replace("build.py", "build.py smart")))
         with_smart = False
     if with_smart:
         parts.append(("smart", "smart.bin"))
     if with_pix and not os.path.exists(os.path.join(pre, "pix.bin")):
-        print("prebuilt/pix.bin is not here: installing without the Pix app.")
+        print("%s/pix.bin is not here: installing without the Pix app." % folder)
         with_pix = False
     if with_pix:
         parts.append(("pix", "pix.bin"))
@@ -315,14 +313,10 @@ def main():
         if not ask("Put the Tamagotchi emulator firmware on %s (MAC %s)?" % (port, mac), True, args.yes):
             args.no_firmware = True
     if not args.no_firmware:
-        smart_pix = DEVICES[device]["smart_pix"]
-        if not smart_pix and (args.smart or args.pix):
-            print("The Smart and Pix apps are not made for the %s: installing without them." % DEVICES[device]["name"])
-            with_smart = args.pix = False
-        if smart_pix and not args.smart and not args.yes:
+        if not args.smart and not args.yes:
             with_smart = ask("Also install the Tamagotchi Smart app (experimental, needs the Smart ROM)?", False)
         with_pix = args.pix
-        if smart_pix and not args.pix and not args.yes and os.path.exists(os.path.join(HERE, "prebuilt", "pix.bin")):
+        if not args.pix and not args.yes and os.path.exists(os.path.join(HERE, DEVICES[device]["folder"], "pix.bin")):
             with_pix = ask("Also install the Tamagotchi Pix app (it needs your Pix dump on the card as /pix_party.bin)?", False)
         flash_firmware(port, with_smart, with_pix, device)
 

@@ -93,9 +93,9 @@ sets its default date. The emulator cleared all the clock chip's registers on ev
 own chip restarts, so the date reset on each of them. Now:
 
 * `sm_boot()` keeps the clock chip's registers (a CPU reset does not clear them on the real toy);
-* `clocksSave()` (every 30 s, on a switch and on power off) stores the chip's counter (`smclk`), its registers (`smchipr`), and the I2C
-  real-time clock's counter and registers (`smrtc`, `smrtcr`); `clocksRestore()` puts them back at start-up;
-* the I2C clock is set and read on the same time base (it was set from the wall clock and read from emulated cycles).
+* `clocksSave()` (every 30 s, on a switch and on power off) stores the chip's counter (`smclk`) and its registers (`smchipr`);
+  `clocksRestore()` puts them back at start-up. (A second, "I2C real-time clock" was kept here too until 24 December 2026. There is none:
+  the chip on that bus is the motion sensor, see `firmware/smart/src/core/smart_pc.h`.)
 
 Time spent switched off or in the other app is still not counted, as before.
 

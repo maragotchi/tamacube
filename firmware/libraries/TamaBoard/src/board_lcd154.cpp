@@ -1,10 +1,12 @@
-#include "lcd154_panel.h"
+#include "board_lcd154.h"
 
 #ifdef TAMA_BOARD_LCD154
-#include <TamaBoard.h>
 #include <driver/gpio.h>
 
 #include <algorithm>
+
+#include "TamaBoard.h"
+#include "board_loading.h"
 
 namespace {
 constexpr int LCD_W = 240, LCD_H = 240, SHRINK = 2;
@@ -30,7 +32,7 @@ constexpr int PUSH_ROWS = 8;  // LCD rows collected before one push (each push c
 uint16_t rows[LCD_W * PUSH_ROWS];
 }  // namespace
 
-bool Lcd154Panel::begin() {
+bool Lcd154Panel::begin(int32_t) {
   ledcAttach(LCD_BL, BACKLIGHT_HZ, BACKLIGHT_BITS);
   // Dark until the app sets its brightness: whatever the LCD holds at power-on is not shown. With a loading screen kept through a restart
   // the light goes on as it was (boardLoadingBeforeRestart may hold the pin on until here).
@@ -84,6 +86,16 @@ void Lcd154Panel::setBrightness(uint8_t value) {
 
 void Lcd154Panel::setFlipped(bool flipped) {
   lcd->setRotation(flipped ? 0 : 2);  // the default way up is the controller's rotation 2 (the first flash was upside down)
+}
+
+void Lcd154Panel::applyDirection() {
+  setFlipped(boardRotationFlipped());
+}
+
+void Lcd154Panel::pushPixels(int x, int y, int w, int h, const uint16_t *pixels) {
+  lcd->draw16bitRGBBitmap(x, y, (uint16_t *)pixels, w, h);
+  if (allBlack)
+    drawn(std::all_of(pixels, pixels + w * h, [](uint16_t c) { return c == 0; }));
 }
 
 void Lcd154Panel::fillScreen(uint16_t colour) {

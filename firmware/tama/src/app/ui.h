@@ -42,6 +42,8 @@ void uiSetTarget(uint16_t *canvas);
 
 // Pushes rows [y0, y0+h) of a canvas to the panel (in strips: draws each strip of them again first).
 void uiPush(const uint16_t *canvas, int y0, int h);
+// The same where nothing outside columns [x0, x1) has changed (even numbers): the 2.16 sends only those.
+void uiPushSheet(const uint16_t *canvas, int y0, int h, int x0, int x1);
 
 // Drawing touches only rows [y0, y1) until uiClipRows(0, UI_H): a menu redraws just the rows a key changed.
 void uiClipRows(int y0, int y1);
@@ -76,6 +78,8 @@ void uiFillRect(int x, int y, int w, int h, uint16_t colour);
 // Rounded rectangle, filled / outlined, with optional opacity alpha (0..16).
 void uiFillRound(int x, int y, int w, int h, int radius, uint16_t colour, int alpha = 16);
 void uiStrokeRound(int x, int y, int w, int h, int radius, int thickness, uint16_t colour, int alpha = 16);
+// A tick box of size x size, with its tick or empty.
+void uiTickBox(int x, int y, int size, bool ticked, uint16_t colour);
 
 // Text, UTF-8, drawn with its baseline at y. Characters outside the atlas show as a dot.
 void uiText(UiFontId font, int x, int y, const char *text, uint16_t colour);
@@ -85,7 +89,7 @@ void uiTextRight(UiFontId font, int rightX, int y, const char *text, uint16_t co
 
 // A notice outside the menus ("Saving...", "Can't save", a game that will not start), in the menus' look (the owner, 5 December: they
 // were in the panel library's own font at places of their own): `title` as a menu's title (red with `danger`), `head` in white under
-// it, up to two grey lines, and B's word over the B key when B does something there. Each is cut to the menus' text width. It takes
+// it (a line for each "\n"), up to two grey lines, and B's word over the B key when B does something there. Each is cut to the menus' text width. It takes
 // a canvas for as long as it draws (in strips when memory is short). False: nothing drawn (no memory at all, or the panel's band
 // buffer is not there yet): the caller writes it in plain text.
 bool uiNotice(const char *title, const char *head = nullptr, const char *line1 = nullptr, const char *line2 = nullptr,

@@ -4,6 +4,7 @@
 #include <SD.h>
 #include <SPI.h>
 #include <TamaBoard.h>
+#include <card_pages.h>
 #include <esp_rom_crc.h>
 
 #include "core.h"
@@ -28,8 +29,21 @@ static uint8_t *scratch;          // one page, for reading back before the first
 static volatile bool cardFailed = false, fileChanged = false;
 static bool verifyBeforeWrite = true;  // the first write after a mount reads the page back first (see pixflash.h)
 static uint32_t loads = 0, loadMs = 0, evictions = 0, writes = 0, skipped = 0, remounts = 0;
+static const char *remountWhy = "";  // the last one
+static uint32_t remountAtMs = 0, remountTookMs = 0;
 static uint64_t writesSeen = 0;
 static uint32_t writesChangedMs = 0;
+
+// Where the image's pages lie on the card: read straight from there, without the file system looking for the place each time
+// (card_pages.h). The toy's saves go into the file where it lies, so this stays true until the card or the file is another one.
+static CardPages cardPages;
+
+static void mapImage() {
+  const uint32_t t0 = millis();
+  const int found = cardPages.begin(PIX_ROM_PATH, 0, PIX_PAGE_BYTES, PAGES);
+  Serial.printf("[card] %d of %d pages of the image found on the card in %u ms (clusters of %u bytes): these are read straight from it\n", found, PAGES,
+                (unsigned)(millis() - t0), (unsigned)cardPages.clusterBytes());
+}
 
 static uint32_t crcOf(const uint8_t *page) {
   return esp_rom_crc32_le(0, page, PIX_PAGE_BYTES);
@@ -60,6 +74,7 @@ static bool cardRemount(const char *why) {
   const uint32_t t0 = millis();
   if (romFile)
     romFile.close();
+  cardPages.end();
   SD.end();
   cardSpi.end();
   delay(50);
@@ -67,7 +82,12 @@ static bool cardRemount(const char *why) {
   const bool mounted = SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ);
   if (mounted)
     romFile = SD.open(PIX_ROM_PATH, "r+");
+  if (romFile && romFile.size() == PIX_ROM_BYTES)
+    mapImage();
   remounts++;
+  remountWhy = why;
+  remountAtMs = t0;
+  remountTookMs = millis() - t0;
   verifyBeforeWrite = true;  // it may be another card now
   Serial.printf("[card] restart (%s): %s in %u ms; mount %s, file %s; internal free %u\n", why,
                 mounted && romFile ? "fine" : "FAILED", (unsigned)(millis() - t0), mounted ? "ok" : "failed",
@@ -146,41 +166,9 @@ void pixFlashRestartCard(const char *why) {
 
 // ---- the whole card over USB (tools/cardcopy.py) ----------------------------------------------------------------------------------
 // 16 November: the card draws most of the board's sleep current and the owner has no card reader, so everything on it goes to the
-// PC and from there onto another card through the board. Serial l: every file and folder, in the folders' own order.
+// PC and from there onto another card through the board. (Serial l, every file and folder: TamaBoard's board_files.h.)
 bool pixFlashCardThere() {
   return cardMutex != NULL;
-}
-
-static void listFolder(File &folder, const String &base, int depth, uint32_t *files, uint64_t *bytes) {
-  for (File f = folder.openNextFile(); f; f = folder.openNextFile()) {
-    const String path = base + "/" + f.name();
-    if (f.isDirectory()) {
-      Serial.printf("[ls] dir %s\n", path.c_str());
-      if (depth < 6)
-        listFolder(f, path, depth + 1, files, bytes);
-      else
-        Serial.printf("[ls] TOO DEEP %s\n", path.c_str());
-    } else {
-      Serial.printf("[ls] %u %s\n", (unsigned)f.size(), path.c_str());
-      (*files)++;
-      *bytes += f.size();
-    }
-    f.close();
-  }
-}
-
-void pixFlashCardList() {
-  pixFlashLock();
-  uint32_t files = 0;
-  uint64_t bytes = 0;
-  File root = SD.open("/");
-  const bool mounted = (bool)root;
-  if (mounted) {
-    listFolder(root, "", 1, &files, &bytes);
-    root.close();
-  }
-  Serial.printf("[ls] end: %u files, %llu bytes%s\n", (unsigned)files, bytes, mounted ? "" : " (no card)");
-  pixFlashUnlock();
 }
 
 // Serial O/path: the file to the PC as the Smart app sends it ("[sdget] <bytes>", the bytes, "[sdget] crc <crc>, <n> bytes left";
@@ -240,6 +228,7 @@ void pixFlashCardEject() {
   pixFlashLock();
   if (romFile)
     romFile.close();
+  cardPages.end();
   SD.end();
   cardSpi.end();
   Serial.println("[card] let go of: it can be taken out");
@@ -258,8 +247,8 @@ bool pixFlashCardMount() {
 
 // One page from the file, with retries. False: the card does not answer (cardFailed is then set).
 static bool readPage(int page, uint8_t *out) {
-  bool ok = false;
   pixFlashLock();
+  bool ok = !cardFailed && cardPages.read((uint32_t)page, out);
   for (int tries = 0; !ok && tries < READ_TRIES && !cardFailed; tries++) {
     if (tries && !cardRemount("page read failed"))
       continue;
@@ -459,7 +448,7 @@ static void loadMainCode() {
     if (slotsUsed + n > slotCount)
       break;
     uint8_t *p = slotMemory(slotsUsed);
-    if (!romFile.seek((uint32_t)page * PIX_PAGE_BYTES) || romFile.read(p, bytes) != bytes)
+    if (!cardPages.read((uint32_t)page, p, (uint32_t)n) && (!romFile.seek((uint32_t)page * PIX_PAGE_BYTES) || romFile.read(p, bytes) != bytes))
       break;
     for (int i = 0; i < n; i++, p += PIX_PAGE_BYTES) {
       savedCrc[page + i] = crcOf(p);
@@ -501,7 +490,7 @@ static void loadRemembered() {
     if (slotsUsed + n + REMEMBER_FREE_SLOTS > slotCount)
       break;
     uint8_t *p = slotMemory(slotsUsed);
-    if (!romFile.seek((uint32_t)page * PIX_PAGE_BYTES) || romFile.read(p, bytes) != bytes)
+    if (!cardPages.read((uint32_t)page, p, (uint32_t)n) && (!romFile.seek((uint32_t)page * PIX_PAGE_BYTES) || romFile.read(p, bytes) != bytes))
       break;  // the rest comes as the toy asks, with pixFlashPage's retries
     for (int i = 0; i < n; i++, p += PIX_PAGE_BYTES) {
       savedCrc[page + i] = crcOf(p);
@@ -610,6 +599,7 @@ PixRomStatus pixFlashBegin(int slots) {
       p.end();
     }
   }
+  mapImage();
   aheadDone = xSemaphoreCreateBinary();
   if (!aheadDone || xTaskCreatePinnedToCore(aheadMain, "pixahead", 4096, nullptr, 1, &aheadTask, 0) != pdPASS) {
     aheadTask = NULL;  // no memory for the task: the pages come as the toy asks for them
@@ -642,5 +632,5 @@ PixFlashStats pixFlashStats() {
   int residentNow = 0;
   for (int p = WINDOW_FIRST; p <= WINDOW_LAST; p++)
     residentNow += slotOfPage[p] >= 0;
-  return {slotCount, slotsUsed, residentNow, loads, loadMs, evictions, writes, skipped, remounts};
+  return {slotCount, slotsUsed, residentNow, loads, loadMs, evictions, writes, skipped, remounts, remountWhy, remountAtMs, remountTookMs};
 }

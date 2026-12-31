@@ -26,6 +26,7 @@
 #define R_TM1L     0x14
 #define R_TM1H     0x15
 #define R_WAKE     0x18
+#define R_PB_ATTR  0x28
 #define R_PB_DIR   0x29
 #define R_PC_ATTR  0x2A
 #define R_PC_DIR   0x2B
@@ -107,8 +108,14 @@ static uint8_t port_read(const Ura *u, uint8_t attr, uint8_t dir, uint8_t latch,
     return (uint8_t)((~dir & (input | (pullup & ~input_mask))) | (dir & latch & (pullup | ~attr)));
 }
 
+ConIr *ura_ir;
+/* port B's direction and attribute registers have one bit for each two pins */
+static uint8_t pairs(uint8_t v) { return (uint8_t)((v & 1) * 3 | (v & 2) * 6 | (v & 4) * 12 | (v & 8) * 24); }
+static uint8_t port_b(Ura *u, uint8_t input) { return port_read(u, pairs(u->reg[R_PB_ATTR]), pairs(u->reg[R_PB_DIR]), u->reg[R_PB], input, 4, 0); }
+
 static uint8_t reg_read(Ura *u, uint8_t r) {
     switch (r) {
+    case R_PB:    return ura_ir ? port_b(u, conir_read(ura_ir, u->cycles * 4) ? 4 : 0) : u->reg[r];
     case R_INT:   return u->ireq;
     case R_TBASE: return (uint8_t)u->t1k;
     case R_PA:    return port_read(u, u->reg[R_PA_ATTR], u->reg[R_PA_DIR], u->reg[R_PA], u->keys & 7, 7, 0);
@@ -133,6 +140,7 @@ static void reg_write(Ura *u, uint8_t r, uint8_t v) {
     case R_TM1H:    u->tm1_reload = (u->tm1_reload & 0xFFu) | (uint32_t)v << 8; u->tm1 = u->tm1_reload; return;
     case R_WAKE:    u->wake_ctrl = v; u->wake_req &= v; return;
     case R_PC: case R_PC_DIR: u->reg[r] = v; ee_lines(u); return;
+    case R_PB: case R_PB_DIR: case R_PB_ATTR: u->reg[r] = v; if (ura_ir) conir_pin(ura_ir, u->cycles * 4, port_b(u, 0) & 1); return;
     case 0x3E: {    /* P_AUX_Byte_Mirror: reads back with its bits in reverse order (sprites drawn facing the other way) */
         uint8_t b = (uint8_t)((v >> 4) | (v << 4));
         b = (uint8_t)(((b & 0xCC) >> 2) | ((b & 0x33) << 2));

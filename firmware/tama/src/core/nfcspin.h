@@ -33,6 +33,7 @@
 #include "emu.h"
 
 #define NFCSPIN_MAX_HEADS    24
+#define NFCSPIN_MAX_DELAYS   160          /* the 4U and the 4U+ have 132 */
 #define NFCSPIN_SEARCH_BYTES 0xA000u      /* the driver and the protocol code after it, from the driver's first byte */
 #define NFCSPIN_WINDOW_LO    0x4000u      /* the driver's variables: the two serial rings, its tick counter, its buffers and flags */
 #define NFCSPIN_WINDOW_BYTES 0x0A00u
@@ -41,7 +42,9 @@
 #define NFCSPIN_IO_A_BYTES   0x40u
 #define NFCSPIN_IO_B         0x300B00u    /* the serial port the reader chip is on */
 #define NFCSPIN_IO_B_BYTES   0x20u
-#define NFCSPIN_WAIT_ROUND_CYCLES 9u
+/* One round of the wait for an answer: nine halfwords of code, and five cycles for its two jumps and its read once the chip's own timing is on
+ * (tm_chip; 95 in all, measured). */
+#define NFCSPIN_WAIT_ROUND_CYCLES (9u * tm_halfword + (tm_halfword > 1u ? 5u : 0u))
 
 struct NfcSpinChip {                      /* everything of the reader chip a read can show */
     uint8_t reg[0x40];
@@ -73,6 +76,8 @@ struct NfcSpin {
     uint64_t irq_at;                      /* ... at this cycle count: its handler may leave the driver and come back */
     uint64_t skipped_to;                  /* the cycle count the last skip left: unchanged = nothing has run since */
     struct NfcSpinShot *shot;             /* the caller's memory, sizeof(struct NfcSpinShot) */
+    uint32_t delays[NFCSPIN_MAX_DELAYS];  /* where the delay loops start, for the caller's watch list (core/inc/run.h) */
+    int delay_count;
     uint32_t delay_head;                  /* the delay loop last seen, and when: one round is timed before any is skipped */
     uint64_t delay_at;
     uint32_t wait_skips, wait_rounds, ticks_skipped, arms, shots, delay_skips;   /* for the reports */
@@ -122,6 +127,15 @@ static inline int nfcspin_same(Emu *e, const struct NfcSpinShot *s)
     return !memcmp(s->stack, &e->a0ram[e->sp - e->dev.a0ram_base], s->stack_bytes);
 }
 
+/* A delay loop at `a`: "nop ; add rX,1 ; cmp rX,rN ; jrule back" (or jruge.d / jrult.d forms). */
+static inline int nfcspin_is_delay(Emu *e, uint32_t a)
+{
+    if (mem_read16(e, a) != 0) return 0;                                                      /* nop */
+    const uint16_t add = mem_read16(e, a + 2), compare = mem_read16(e, a + 4), branch = mem_read16(e, a + 6);
+    if ((add & 0xFFF0) != 0x6010) return 0;                                                   /* add rX,1 */
+    return (compare & 0xFF0F) == (0x2A00u | (add & 15u)) && (branch == 0x16FD || branch == 0x17FD || branch == 0x0EFD);
+}
+
 /* Call once after a game is loaded. `lo` is the first byte of the NFC driver, `shot` memory for one struct NfcSpinShot (it may be NULL:
  * then only the wait loop is done). Returns the number of polling loops found; nothing is switched on unless the wait loop is there. */
 static inline int nfcspin_init(Emu *e, uint32_t lo, void *shot)
@@ -135,6 +149,7 @@ static inline int nfcspin_init(Emu *e, uint32_t lo, void *shot)
     nfcspin.lo = lo;
     for (uint32_t a = lo; a < lo + NFCSPIN_SEARCH_BYTES; a += 2) {
         const uint16_t w = mem_read16(e, a);
+        if (!w && nfcspin.delay_count < NFCSPIN_MAX_DELAYS && nfcspin_is_delay(e, a)) nfcspin.delays[nfcspin.delay_count++] = a;
         if (w == wait_code[0] && !nfcspin.wait_pc) {
             int k = 1;
             while (k < 8 && mem_read16(e, a + 2u * (uint32_t)k) == wait_code[k]) k++;
@@ -181,13 +196,14 @@ static inline int nfcspin_step(Emu *e, uint32_t tick_cycles)
         if (e->halted || e->hle_stalled || (e->pending_irq && e->f_ie)) return 0;
         if (e->r[4] != 0 || !e->f_z || e->f_n || e->f_v || e->f_c || mem_read32(e, nfcspin.ring_count) != 0) return 0;
         const uint64_t used = e->cycles - e->last_tick;
-        if (used + NFCSPIN_WAIT_ROUND_CYCLES >= tick_cycles || e->r[5] >= e->r[9]) return 0;
-        uint32_t rounds = (uint32_t)((tick_cycles - 1 - used) / NFCSPIN_WAIT_ROUND_CYCLES);   /* whole rounds that end before the tick is due */
+        const uint32_t round = NFCSPIN_WAIT_ROUND_CYCLES;
+        if (used + round >= tick_cycles || e->r[5] >= e->r[9]) return 0;
+        uint32_t rounds = (uint32_t)((tick_cycles - 1 - used) / round);                       /* whole rounds that end before the tick is due */
         const uint32_t left = e->r[9] - e->r[5] - 1;                                          /* the last round before the time-out runs itself */
         if (rounds > left) rounds = left;
         if (!rounds) return 0;
         e->r[5] += rounds;
-        e->cycles += (uint64_t)rounds * NFCSPIN_WAIT_ROUND_CYCLES;
+        e->cycles += (uint64_t)rounds * round;
         nfcspin.wait_skips++;
         nfcspin.wait_rounds += rounds;
         return 0;
@@ -233,19 +249,29 @@ static inline int nfcspin_step(Emu *e, uint32_t tick_cycles)
     return 1;
 }
 
+/* Right after a tick that nfcspin_step let pass: will it let the next one pass too, if nothing comes up in it? */
+static inline int nfcspin_still(Emu *e)
+{
+    if (!nfcspin.armed || nfcspin.in_irq || nfcspin.at != e->pc || nfcspin.skipped_to != e->cycles) return 0;
+    if (e->halted || e->hle_stalled || (e->pending_irq && e->f_ie)) return 0;
+    struct NfcSpinChip chip;
+    nfcspin_chip(e, &chip);
+    return !memcmp(&chip, &nfcspin.shot->chip, sizeof chip);
+}
+
+/* A round is four halfwords of code: 4 cycles, 42 with the chip's own timing on. Much more than that and an interrupt ran in it. (Until 25
+ * December the limit was 40 for both, so that nothing was skipped then and HI LINK's TOUCH! ran at 0.3 of its speed.) */
+#define NFCSPIN_DELAY_MAX_ROUND_CYCLES (36u + 4u * tm_halfword)
 #define NFCSPIN_DELAY_MAX_CYCLES       1000u   /* per step: under a tick */
-#define NFCSPIN_DELAY_MAX_ROUND_CYCLES 40u     /* more than this and something else (an interrupt) ran in that round */
 
 /* Call after executing an instruction. */
 static inline void nfcspin_delay(Emu *e)
 {
     const uint32_t pc = e->pc;
     if (!nfcspin.enabled || pc - nfcspin.lo >= NFCSPIN_SEARCH_BYTES) return;
-    if (mem_read16(e, pc) != 0) return;                                                       /* nop */
-    const uint16_t add = mem_read16(e, pc + 2), compare = mem_read16(e, pc + 4), branch = mem_read16(e, pc + 6);
-    if ((add & 0xFFF0) != 0x6010) return;                                                     /* add rX,1 */
-    const uint32_t x = add & 15u;
-    if ((compare & 0xFF0F) != (0x2A00u | x) || (branch != 0x16FD && branch != 0x17FD && branch != 0x0EFD)) return;
+    if (!nfcspin_is_delay(e, pc)) return;
+    const uint16_t compare = mem_read16(e, pc + 4);
+    const uint32_t x = mem_read16(e, pc + 2) & 15u;
     const uint64_t round = e->cycles - nfcspin.delay_at;
     const int timed = nfcspin.delay_head == pc;
     nfcspin.delay_head = pc;
@@ -255,7 +281,13 @@ static inline void nfcspin_delay(Emu *e)
     const uint32_t limit = e->r[(compare >> 4) & 15];
     if (limit > 0x100000u || e->r[x] + 1 >= limit) return;
     uint32_t rounds = limit - 1 - e->r[x];
-    if (rounds > NFCSPIN_DELAY_MAX_CYCLES / (uint32_t)round) rounds = NFCSPIN_DELAY_MAX_CYCLES / (uint32_t)round;
+    uint32_t most = NFCSPIN_DELAY_MAX_CYCLES;
+    if (tm_halfword > 1u) {                          /* with the chip's own timing a tick is longer and so is a round: up to the tick */
+        const uint64_t used = e->cycles - e->last_tick;
+        if (used + round >= cpu_tick_cycles) return;
+        most = cpu_tick_cycles - 1 - (uint32_t)used;
+    }
+    if (rounds > most / (uint32_t)round) rounds = most / (uint32_t)round;
     e->r[x] += rounds;
     e->cycles += (uint64_t)rounds * round;
     nfcspin.delay_at = e->cycles;

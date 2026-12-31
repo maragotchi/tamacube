@@ -22,6 +22,8 @@
 - Tamagotchi Friends
 - Tamagotchi Connection v3
 - Ura Jinsei Enjoi Tamagotchi (Uratama)
+- Tamagotchi Smart (English, and the Japanese Mint and Niziu; needs a touch screen)
+- Tamagotchi Pix, Pix Party (needs a touch screen)
 
 No ROMs are included.
 
@@ -50,7 +52,7 @@ There are three buttons on the device, and they're coded to be as similar to the
   shake screenshot, screen direction) and *Power off*.
 - In the menu, **A** goes down, **B** selects, **C** goes up and holding **C** goes back.
 - **Power off:** saves your game and turns off the device. Press **B** to turn it back on.
-- **Shake the device twice** to take a screenshot. It is saved on the card as `/screenshots/<game>_0001.png`. You can remove these by utilizing "Load files via USB" in the menu.
+- **Shake the device twice** to take a screenshot. It is saved on the card as `/screenshots/<game>_0001.png`. You can view, save and delete these in the Screenshots tab of the web app.
 
 <p align="center">
   <img src="docs/screenshots/menu.png" alt="A game's menu" width="200">
@@ -63,7 +65,9 @@ There are three buttons on the device, and they're coded to be as similar to the
 
 - Meets / On can connect to Mixing Meets and MyMeets. Only the official applications for Mixing Meets have been tested. Marriage (up to 25 generations), item transfer and gotchi transfer have been tested.
 - 4U/4U+ supports NFC touch spots by replacing the NFC requirement with a touch requirement instead. This can be turned on/off as needed in settings.
-- The iD, iD L, P's, 4U and 4U+ can have their DLC added to the device (via the web app) and installed directly without any Wi-Fi or Bluetooth required. Meets / On are excluded from this to respect MyMeets + Mixing Meets development.
+- The iD, iD L, P's, 4U, 4U+ and Smart can have their DLC added to the device (via the web app) and installed directly without any Wi-Fi or Bluetooth required. Meets / On are excluded from this to respect MyMeets + Mixing Meets development.
+- **Two devices** can link with each other wirelessly, using the game's own connect menu. This works for the Plus Color, Hexagontchi, iD, iD L, P's, 4U, m!x, Meets, On, Some, Tama-Go, Friends, Connection v3 and Uratama.
+- **Mods** are optional extras, off until you switch them on (*Settings*, *Mods*, or the Mods tab of the web app). *Tap to pet*: tap the screen and your Tamagotchi comes up to the glass to be stroked. *Ezgotchi*: 9,999 Gotchi Points at a time. *Replay*: draw a circle anti-clockwise on the screen to save the last 10 seconds as a GIF. For the color games, Meets, On and Some you can also add mods that people have made. The Mods tab says which of them we have tested. More in [`docs/MODS.md`](docs/MODS.md).
 - On classic monochrome games, Tama-Go and Friends, **hold C → LCD style** (under *Game specific settings* for a game with
   more settings of its own) to preview the paused game.
   Press **B** on *Mode* to cycle through *Original* (the existing grid), *Soft LCD* (thin gaps and a short afterimage)
@@ -93,7 +97,7 @@ Needs [arduino-cli](https://arduino.github.io/arduino-cli/). The first build tak
 python tools/build.py --setup     install the ESP32 core and libraries, then build everything
 python tools/build.py tama        only the Tamagotchi app (also: meets)
 python tools/build.py --board lcd154
-                                  both apps for the 1.54
+                                  the same for the 1.54
 ```
 
 Builds go to `prebuilt/`, the 1.54's to `prebuilt/lcd154/`. Build from a path without brackets in it, as the ESP32 build fails on Windows
@@ -110,6 +114,6 @@ Connection v3 and Uratama support is based on [BrickEmuPy](https://github.com/az
 
 Logo designed by [Squalius-cephalus](https://github.com/Squalius-cephalus).
 
-Included borders designed by [Kip](https://www.instagram.com/tamagotchi.ph/).
+Included borders designed by [Kip](https://www.instagram.com/tamagotchi.ph/) and [Gotchi Garden](https://gotchi-garden.blogspot.com/p/welcome.html).
 
 [Check out the 3D printed case for the Tamacube here!](https://www.printables.com/model/1945535-esp32-s3-216inch-virtual-pet-case/files)

@@ -31,9 +31,9 @@ static inline uint16_t rd16(UnspCore *c, uint32_t a) { return UNSP_RD(c, a & 0x3
 static inline void wr16(UnspCore *c, uint32_t a, uint16_t v) { UNSP_WR(c, a & 0x3fffffu, v); }
 #endif
 #ifdef UNSP_TRVERIFY
-uint16_t tr_rd_log(UnspCore *c, uint32_t a); void tr_wr_log(UnspCore *c, uint32_t a, uint16_t v);
+uint32_t tr_rd_log(UnspCore *c, uint32_t a); void tr_wr_log(UnspCore *c, uint32_t a, uint32_t v, uint32_t mask);
 #define TR_RD(c, a) tr_rd_log(c, a)
-#define TR_WR(c, a, v) tr_wr_log(c, a, v)
+#define TR_WR(c, a, v) tr_wr_log(c, a, v, 0xffff)
 #else
 #define TR_RD(c, a) UNSP_RD(c, a)
 #define TR_WR(c, a, v) UNSP_WR(c, a, v)
@@ -502,19 +502,25 @@ void unsp_host_retf(UnspCore *c) { uint16_t sr = pop(c, U_SP); uint16_t pc = pop
 uint32_t unsp_cov[1 << 22];
 #endif
 #ifdef UNSP_TR
-/* ---- ahead-of-time translated firmware code (tools/tr_gen.py): the generated functions run whole stretches of the firmware without decoding; anything they do not cover exits back to the interpreter ---- */
+/* ---- ahead-of-time translated firmware code (tools/smart/tr_gen.py writes smart_tr_*.c from the owner's dump; smart_trt.h: what the two sides agree on). Whole functions of the game
+ * run as C; whatever is not translated goes back to the interpreter, which carries on from there and comes back at the next entry. ---- */
 #ifdef UNSP_TRVERIFY
 #include <stdio.h>
 #include <stdlib.h>
-static int tr_logging; static uint32_t *tr_log; static uint32_t tr_nlog, tr_logcap = 1 << 20; static int tr_log_over;
-uint16_t tr_rd_log(UnspCore *c, uint32_t a) { uint16_t v = UNSP_RD(c, a); if (tr_logging && a < 0x9000) { if (tr_nlog + 2 > tr_logcap) tr_log_over = 1; else { tr_log[tr_nlog++] = a; tr_log[tr_nlog++] = v; } } return v; }
-void tr_wr_log(UnspCore *c, uint32_t a, uint16_t v) { if (tr_logging && a < 0x9000) { if (tr_nlog + 2 > tr_logcap) tr_log_over = 1; else { tr_log[tr_nlog++] = a | 0x80000000u; tr_log[tr_nlog++] = v; } } UNSP_WR(c, a, v); }
-void fv_log(uint32_t tagged, uint16_t v) { uint32_t a = tagged & 0x7fffffffu; if (tr_logging && a < 0x9000) { if (tr_nlog + 2 > tr_logcap) tr_log_over = 1; else { tr_log[tr_nlog++] = tagged; tr_log[tr_nlog++] = v; } } }
+/* the log: three words an access, the address (bit 31: a write), the value and which of its bits matter */
+static int tr_logging; static uint32_t *tr_log; static uint32_t tr_nlog, tr_logcap = 3 << 19; static int tr_log_over; uint32_t tr_live;
+static void tr_note(uint32_t tagged, uint32_t v, uint32_t mask)
+{
+    if (!tr_logging || (tagged & 0x7fffffffu) >= 0x9000) return;
+    if (tr_nlog + 3 > tr_logcap) { tr_log_over = 1; return; }
+    tr_log[tr_nlog++] = tagged; tr_log[tr_nlog++] = v & 0xffff; tr_log[tr_nlog++] = mask;
+}
+uint32_t tr_rd_log(UnspCore *c, uint32_t a) { a &= 0x3fffffu; uint16_t v = UNSP_RD(c, a); tr_note(a, v, 0xffff); return v; }
+void tr_wr_log(UnspCore *c, uint32_t a, uint32_t v, uint32_t mask) { a &= 0x3fffffu; tr_note(a | 0x80000000u, v, mask); UNSP_WR(c, a, (uint16_t)v); }
+void fv_log(uint32_t tagged, uint16_t v) { tr_note(tagged, v, 0xffff); }
 #endif
-#pragma GCC push_options
-#pragma GCC optimize ("O2")
+#include "smart_trt.h"
 #include "smart_tr_gen.h"
-#pragma GCC pop_options
 uint64_t unsp_tr_calls, unsp_tr_verified, unsp_tr_bad, unsp_tr_skipped;
 uint32_t unsp_prof_tr, unsp_prof_int, unsp_prof_nint;
 static int tr_on;
@@ -538,16 +544,80 @@ static inline UNSP_HOT int tr_find_idx(uint32_t lpc, uint32_t *fi, uint32_t *ei)
         h = (h + 1) & (TR_HSZ - 1);
     }
 }
-static inline UNSP_HOT int tr_find(uint32_t lpc, TrFn *fn, unsigned *ei)
+#ifndef TR_SP_FROM
+#define TR_SP_FROM 0x0400u                    /* the game's stack lies in the main RAM: translated code reaches it without looking. Outside these bounds the interpreter does the work */
+#define TR_SP_TO (0x2800u - 4u)
+#endif
+#ifdef UNSP_TRVERIFY
+static uint32_t tr_run_verified(UnspCore *c, unsigned fi, unsigned ei, uint16_t *sp, int left);
+#endif
+#ifdef TR_STATS
+#include "tr_stats.h"                         /* counters for the bench: tools/smart/bench */
+#else
+#define TR_GOES_IN(c, sp) ((void)0)
+#define TR_CAME_OUT(c) ((void)0)
+#define TR_REFUSED(c) ((void)0)
+#define TR_HOST_CALL(fn) ((void)0)
+#define TR_TOUCHED(way, a) ((void)0)
+#endif
+/* run translated code from here. 0: it did not take it, the interpreter has to do this instruction */
+static UNSP_HOT int tr_enter(UnspCore *c, unsigned fi, unsigned ei)
 {
-    if (lpc - 0x9000u >= TR_MAXADDR - 0x9000u) return 0;
-    uint32_t h = (lpc * 2654435761u) >> (32 - TR_HBITS);
-    for (;;) {
-        uint32_t k = tr_hkey[h];
-        if (k == lpc) { uint32_t v = tr_hval[h]; *fn = tr_fns[v >> 16]; *ei = v & 0xffff; return 1; }
-        if (k == 0xffffffffu) return 0;
-        h = (h + 1) & (TR_HSZ - 1);
-    }
+    const uint32_t sp = c->r[U_SP] & 0xffff;
+    if (sp - TR_SP_FROM >= TR_SP_TO - TR_SP_FROM) { TR_REFUSED(c); return 0; }
+    TR_GOES_IN(c, sp);
+    const uint64_t room = c->limit > c->cycles ? c->limit - c->cycles : 0; const int left = room > 0x3fffffffu ? 0x3fffffff : (int)room;
+    c->tr_end = c->cycles + (uint32_t)left; c->left = left;
+#ifdef UNSP_TRVERIFY
+    const uint32_t back = tr_run_verified(c, fi, ei, TR_BASE + sp, left);
+#else
+    const uint32_t back = tr_fns[fi](c, ei, TR_BASE + sp, left);
+#endif
+    if (!back && c->left == left) { TR_REFUSED(c); return 0; }
+    c->cycles = c->tr_end - (int64_t)c->left;
+    if (back) c->r[U_PC] = back & 0xffff;                    /* (a return: sr, with the page of the address, and sp are set) */
+    TR_CAME_OUT(c);
+    return 1;
+}
+/* what the translated code calls */
+UNSP_HOT uint16_t *tr_mid(UnspCore *c, const TrEntry *e, uint16_t *sp)
+{
+    if (e->bp != TR_NOBP && (c->r[U_BP] & 0xffff) != (uint32_t)(sp + e->bp - TR_BASE)) return 0;      /* bp is not where it stands at this place: not for us */
+    return sp - e->so;
+}
+UNSP_HOT uint32_t tr_exit(UnspCore *c, const TrExit *x, uint16_t *b, int left, uint32_t ds, uint32_t flags)
+{
+    c->r[U_PC] = x->pc; c->r[U_SP] = (uint32_t)(b + x->so - TR_BASE); c->r[U_SR] = (ds & 0x3f) << 10 | (x->flags ? flags : 0) | x->cs; c->left = left - x->pend;
+    return 0;
+}
+UNSP_HOT uint32_t tr_host(UnspCore *c, uint32_t fn, uint16_t *sp, int left)
+{
+    c->r[U_SP] = (uint32_t)(sp - TR_BASE); c->r[U_PC] = fn & 0xffff; c->r[U_SR] = (c->r[U_SR] & 0xffc0) | fn >> 16; c->left = left;
+#ifndef UNSP_TRVERIFY                                     /* (the self test has to see the game's own function) */
+    TR_HOST_CALL(fn);
+    if (c->hook) { c->cycles = c->tr_end - (int64_t)left; if (c->hook(c, fn)) { c->left = (int32_t)(c->tr_end - c->cycles); return LPC(c); } }
+#endif
+    return 0;
+}
+UNSP_HOT uint32_t tr_rd(uint32_t a) { a &= 0x3fffffu; TR_TOUCHED(0, a); return UNSP_RD(&LC, a); }
+UNSP_HOT void tr_wr(uint32_t a, uint32_t v) { a &= 0x3fffffu; TR_TOUCHED(1, a); UNSP_WR(&LC, a, (uint16_t)v); }
+UNSP_HOT uint32_t tr_rd_timed(UnspCore *c, uint32_t a, int left) { c->cycles = c->tr_end - (int64_t)left; return UNSP_RD(c, a); }
+UNSP_HOT void tr_divq(UnspCore *c) { t_divq(c, (TrRegs *)c->r); }
+UNSP_HOT uint32_t tr_get_fr(UnspCore *c) { return t_get_fr(c); }
+UNSP_HOT void tr_set_fr(UnspCore *c, uint32_t v) { t_set_fr(c, (TrRegs *)c->r, (uint16_t)v); }      /* (never a change of the register bank) */
+UNSP_HOT uint32_t tr_goto(UnspCore *c, uint32_t to, uint16_t *sp, int left, uint32_t sr)
+{
+    c->r[U_PC] = to & 0xffff; c->r[U_SP] = (uint32_t)(sp - TR_BASE); c->r[U_SR] = (sr & 0xffc0) | to >> 16; c->left = left;
+    return 0;
+}
+UNSP_HOT uint32_t tr_reti(UnspCore *c, uint16_t *sp, int left)
+{
+    c->r[U_SP] = (uint32_t)(sp - TR_BASE);
+    if (c->ine) t_set_fr(c, (TrRegs *)c->r, t_pop(c, (TrRegs *)c->r, U_SP));
+    { const uint32_t sr = t_pop(c, (TrRegs *)c->r, U_SP), pc = t_pop(c, (TrRegs *)c->r, U_SP); c->r[U_SR] = sr; c->r[U_PC] = pc; }
+    if (c->fiq) c->fiq = 0; else if (c->irq) c->irq = 0;
+    c->left = left;
+    return 0;
 }
 #endif
 uint64_t unsp_n_interp;
@@ -559,37 +629,59 @@ static uint32_t tr_rp; static int tr_rp_bad; static uint16_t (*tr_real_rd)(UnspC
 static uint16_t tr_replay_rd(UnspCore *c, uint32_t a)
 {
     a &= 0x3fffff; if (a >= 0x9000) return tr_real_rd(c, a);
-    if (tr_rp + 2 > tr_nlog || tr_log[tr_rp] != a) { if (!tr_rp_bad) { tr_rp_bad = 1; tr_rp_a = a; tr_rp_i = tr_rp; } return 0; }
-    uint16_t v = (uint16_t)tr_log[tr_rp + 1]; tr_rp += 2; return v;
+    if (tr_rp + 3 > tr_nlog || tr_log[tr_rp] != a) { if (!tr_rp_bad) { tr_rp_bad = 1; tr_rp_a = a; tr_rp_i = tr_rp; } return 0; }
+    uint16_t v = (uint16_t)tr_log[tr_rp + 1]; tr_rp += 3; return v;
 }
 static void tr_replay_wr(UnspCore *c, uint32_t a, uint16_t v)
 {
     a &= 0x3fffff; if (a >= 0x9000) { tr_real_wr(c, a, v); return; }
-    if (tr_rp + 2 > tr_nlog || tr_log[tr_rp] != (a | 0x80000000u) || (uint16_t)tr_log[tr_rp + 1] != v) { if (!tr_rp_bad) { tr_rp_bad = 2; tr_rp_a = a; tr_rp_i = tr_rp; } return; }
-    tr_rp += 2;
+    if (tr_rp + 3 > tr_nlog || tr_log[tr_rp] != (a | 0x80000000u) || ((tr_log[tr_rp + 1] ^ v) & tr_log[tr_rp + 2])) { if (!tr_rp_bad) { tr_rp_bad = 2; tr_rp_a = a; tr_rp_i = tr_rp; } return; }
+    tr_rp += 3;
 }
 static void tr_report(UnspCore *s0, UnspCore *e, const char *what, uint32_t a, uint32_t b)
 {
     unsp_tr_bad++;
     if (unsp_tr_bad <= 12) fprintf(stderr, "TR MISMATCH at entry %06x (%s %x vs %x) instr %llu\n", unsp_lpc(s0), what, a, b, (unsigned long long)(e->instr - s0->instr));
+    if (unsp_tr_bad <= 4 && getenv("TRV")) {
+        fprintf(stderr, "  before %05x %05x %05x %05x %05x %05x sr %04x pc %04x\n  after  %05x %05x %05x %05x %05x %05x sr %04x pc %04x  live %x\n  log:", s0->r[0], s0->r[1], s0->r[2], s0->r[3], s0->r[4], s0->r[5], s0->r[6], s0->r[7], e->r[0], e->r[1], e->r[2], e->r[3], e->r[4], e->r[5], e->r[6], e->r[7], tr_live);
+        for (uint32_t i = 0; i < tr_nlog && i < 3 * 60; i += 3) fprintf(stderr, " %s%04x=%04x", tr_log[i] >> 31 ? "W" : "", tr_log[i] & 0xffff, tr_log[i + 1]);
+        fprintf(stderr, "\n");
+    }
 }
-static UNSP_HOT void tr_call_verified(UnspCore *c, TrFn f, unsigned ei)
+#ifdef UNSP_FAST
+static int fast_on;
+#endif
+static uint32_t tr_run_verified(UnspCore *c, unsigned fi, unsigned ei, uint16_t *sp, int left)
 {
     static UnspCore s0, e, r;
-    s0 = *c; tr_nlog = 0; tr_log_over = 0; tr_logging = 1;
-    f(c, ei);
+    s0 = *c; tr_nlog = 0; tr_log_over = 0; tr_logging = 1; tr_live = 1023;
+    const uint32_t back = tr_fns[fi](c, ei, sp, left);
     tr_logging = 0; e = *c;
-    if (tr_log_over) { unsp_tr_skipped++; return; }
-    uint64_t ni = e.instr - s0.instr;
+    if (!back && c->left == left) { if (e.instr != s0.instr || tr_nlog || memcmp(e.r, s0.r, sizeof e.r)) tr_report(&s0, &e, "did something and gave up", 0, 0); return 0; }
+    if (tr_log_over) { unsp_tr_skipped++; return back; }
+    e.cycles = e.tr_end - (int64_t)e.left; if (back) e.r[U_PC] = back & 0xffff;
+    const uint64_t ni = e.instr - s0.instr; const uint32_t live = tr_live;
     *c = s0; tr_real_rd = c->rd; tr_real_wr = c->wr; c->rd = tr_replay_rd; c->wr = tr_replay_wr; c->hook = 0; c->sirq = 0; tr_rp = 0; tr_rp_bad = 0; tr_on = 0;
-    unsp_run_lim(c, (uint32_t)ni, ~0ull);
-    tr_on = 1; r = *c; *c = e;
+#ifdef UNSP_FAST
+    const int fast_was = fast_on; fast_on = 0;
+#endif
+    { const uint64_t lim = c->limit; unsp_run_lim(c, (uint32_t)ni, ~0ull); c->limit = lim; }
+#ifdef UNSP_FAST
+    fast_on = fast_was;
+#endif
+    tr_on = 1; r = *c; *c = e; c->cycles = s0.cycles;
     unsp_tr_verified++;
-    if (tr_rp_bad) { tr_report(&s0, &e, tr_rp_bad == 1 ? "read addr" : "write", tr_rp_a, tr_rp_i); return; }
-    if (tr_rp != tr_nlog) { tr_report(&s0, &e, "memory events left", tr_rp, tr_nlog); return; }
-    for (int i = 0; i < 16; i++) if (r.r[i] != e.r[i]) { tr_report(&s0, &e, "reg", i, ((r.r[i] & 0xffff) << 16) | (e.r[i] & 0xffff)); return; }
-    if (r.cycles != e.cycles) { tr_report(&s0, &e, "cycles", (uint32_t)r.cycles, (uint32_t)e.cycles); return; }
-    if (r.sb != e.sb || r.aq != e.aq || r.fra != e.fra || r.bnk != e.bnk || r.ine != e.ine || r.pri != e.pri || r.fir_move != e.fir_move || r.enable_irq != e.enable_irq || r.enable_fiq != e.enable_fiq || r.irq != e.irq || r.fiq != e.fiq || memcmp(r.secbank, e.secbank, sizeof r.secbank) || r.divq_bit != e.divq_bit || r.divq_a != e.divq_a || r.unknown_n != e.unknown_n || r.divq_dividend != e.divq_dividend) { tr_report(&s0, &e, "state", 0, 0); return; }
+    if (tr_rp_bad) { tr_report(&s0, &e, tr_rp_bad == 1 ? "read addr" : "write", tr_rp_a, tr_rp_i / 3); return back; }
+    if (tr_rp != tr_nlog) { tr_report(&s0, &e, "memory events left", tr_rp / 3, tr_nlog / 3); return back; }
+    for (int i = 0; i < 8; i++) {
+        if (i == U_SR) { const uint32_t m = 0x3f | (live & 1 ? U_N : 0) | (live & 2 ? U_Z : 0) | (live & 4 ? U_S : 0) | (live & 8 ? U_C : 0) | (live & 256 ? 0xfc00 : 0); if ((r.r[i] ^ e.r[i]) & m) { tr_report(&s0, &e, "sr", r.r[i] & 0xffff, e.r[i] & 0xffff); return back; } continue; }
+        if (i >= 1 && i <= 4 && !(live >> (i + 3) & 1)) continue;
+        if ((r.r[i] ^ e.r[i]) & 0xffff) { tr_report(&s0, &e, "reg", i, ((r.r[i] & 0xffff) << 16) | (e.r[i] & 0xffff)); return back; }
+        if (e.r[i] >> 16) { tr_report(&s0, &e, "a register with more than 16 bits", i, e.r[i]); return back; }
+    }
+    const int64_t off = (int64_t)(r.cycles - e.cycles); if (off > (int64_t)ni || -off > (int64_t)ni) { tr_report(&s0, &e, "cycles", (uint32_t)(r.cycles - s0.cycles), (uint32_t)(e.cycles - s0.cycles)); return back; }
+    if (((live & 512) && r.sb != e.sb) || r.aq != e.aq || r.fra != e.fra || r.bnk != e.bnk || r.ine != e.ine || r.pri != e.pri || r.fir_move != e.fir_move || r.enable_irq != e.enable_irq || r.enable_fiq != e.enable_fiq || r.irq != e.irq || r.fiq != e.fiq || memcmp(r.secbank, e.secbank, sizeof r.secbank) || r.divq_bit != e.divq_bit || r.divq_a != e.divq_a || r.unknown_n != e.unknown_n || r.divq_dividend != e.divq_dividend) { tr_report(&s0, &e, "state", 0, 0); return back; }
+    return back;
 }
 #endif
 /* the "remaining" group (ALU ops, push, pop) through the specialised handlers of unsp_tr.h (same code the translated functions use): decode once, fold by (op0, op1) */
@@ -660,19 +752,10 @@ UNSP_IRAM uint64_t unsp_run_lim(UnspCore *c, uint32_t count, uint64_t limit)
         if (__builtin_expect(c->hookmask[lpc & 0xff] != 0, 0) && c->hookhi[((lpc >> 8) ^ (lpc >> 16)) & 0xff] && c->hook && c->hook(c, lpc)) { n++; if (c->stop) break; continue; }
 #ifdef UNSP_TR
         if (tr_on) {
-            TrFn f; unsigned ei;
-            if (tr_find(lpc, &f, &ei)) {
+            uint32_t fi, ei;
+            if (tr_find_idx(lpc, &fi, &ei)) {
                 unsp_tr_calls++;
-#ifdef UNSP_TRVERIFY
-                tr_call_verified(c, f, ei);
-#else
-#ifdef UNSP_PROF
-                { uint32_t p0 = SM_NOW(); f(c, ei); unsp_prof_tr += SM_NOW() - p0; }
-#else
-                f(c, ei);
-#endif
-#endif
-                if (LPC(c) != lpc) { if (c->sirq) check_irqs(c); continue; }      /* progress: go round (interrupts, the cycle limit, the next hook) */
+                if (tr_enter(c, fi, ei)) { if (c->sirq) check_irqs(c); continue; }      /* progress: go round (interrupts, the cycle limit, the next hook) */
             }
         }
 #endif

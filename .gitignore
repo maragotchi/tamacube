@@ -10,8 +10,12 @@ smart_tr_[0-9]*.c
 smart_tr_gen.h
 smart_tr_head.h
 smart_tr_chunks.txt
-# ... and so is the Smart app built with them.
+# A Smart app built with them is not to be published either, and looks the same from outside. So smart.bin goes in by hand (git add -f), after
+# tools/webapp_release.py has checked that it was built without them.
 /prebuilt/smart.bin
+/webapp/firmware/smart.bin
+/prebuilt/lcd154/smart.bin
+/webapp/firmware/lcd154/smart.bin
 
 # Pictures of Bandai's that the Pix tools were tried with.
 /tools/pix/camera_pictures/
@@ -36,5 +40,3 @@ __pycache__/
 # The web app's character pictures are Bandai's art: the page makes them in the browser from the game file it copies from your board
 # (webapp/js/character-art.js), so they are not hosted here. Older copies made on the PC (tools/make_art.mjs) stay out too.
 /webapp/img/
-# ... and so is the web app's copy of it (tools/webapp_release.py puts it there for your own copy of the page only).
-/webapp/firmware/smart.bin

@@ -64,8 +64,11 @@ PIX_API int pix_init(const PixHost *host, uint8_t *boot, int64_t seconds);
 PIX_API int pix_frame(void);
 PIX_API void pix_buttons(unsigned mask);            // PIX_BUTTON_* | PIX_SHUTTER, held until changed
 // What the camera sees: 320 x 240 pixels as the sensor sends them, Y Cb Y Cr (2 bytes a pixel, 153600 bytes). The
-// machine keeps the pointer. 0 = a camera that sends nothing.
+// machine keeps the pointer. 0 = a camera that sends nothing. While the camera sends a frame the old picture is read until
+// that frame has ended (at most one frame's time), so the old one must stay as it is that long.
 PIX_API void pix_set_camera(const uint8_t *yuyv);
+// The same for a flat picture: one line of it, `bytes` long, sent as every line.
+PIX_API void pix_set_camera_line(const uint8_t *yuyv, uint32_t bytes);
 PIX_API void pix_camera_from_rgb565(uint8_t *yuyv, const uint16_t *rgb, int w, int h);   // a helper (integer BT.601)
 PIX_API void pix_set_adc(int channel, int level);  // a 10-bit reading of the analogue converter (channel 0 = battery; default 0x3FF)
 
@@ -191,6 +194,19 @@ enum { PIX_ROM_UNKNOWN = 0, PIX_ROM_PARTY = 1, PIX_ROM_V3 = 2 };
 PIX_API uint32_t pix_rom_id(void);
 PIX_API int pix_rom(void);
 PIX_API uint32_t pix_idle_loop(void);
+// since 24 Dec 2026: what the toy would do with its shutter now, for a host that has to show how a photo is taken (README "When the
+// shutter works"). Read from the game's own memory between two frames; it changes nothing.
+enum {
+    PIX_PHOTO_UNKNOWN = -1,     // not the Pix Party: its scenes are not known here
+    PIX_PHOTO_NO,               // nothing
+    PIX_PHOTO_VIEW,             // a camera view waits for it: C goes back, A and B do nothing
+    PIX_PHOTO_BUSY,             // a camera view starts or saves a photo: it takes no button until it is PIX_PHOTO_VIEW again
+    PIX_PHOTO_FIRST,            // set-up waits for the owner's picture: A, B and C do nothing
+    PIX_PHOTO_KEYS,             // a camera view in which A and B do something too
+    PIX_PHOTO_ICON,             // a photo of the screen: the game shows its little camera at the bottom left (the room, EXPLORE, a party)
+};
+PIX_API int pix_photo(void);
+PIX_API int pix_scene_over(void);  // 1: the Pix Party goes from one scene to the next now (0: one runs, or it is another game)
 
 #ifdef __cplusplus
 }

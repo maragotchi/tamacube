@@ -8,7 +8,13 @@
 #if defined(ARDUINO) || defined(ESP_PLATFORM)
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
+#ifdef TAMA_BOARD_DEVKIT
+/* The test unit's one program holds the Epson core's 94 KB as well: this core goes to the end of internal instruction RAM (../../hot_devkit.ld), or
+ * the system's interrupt code lies further from its vectors than they can jump (128 KB) and the program does not link. */
+#define MEETS_IRAM _SECTION_ATTR_IMPL(".iram_hot", __COUNTER__)
+#else
 #define MEETS_IRAM IRAM_ATTR   /* in flash instead (2026-11-22 test): the same speed in a tight loop, half the speed in play */
+#endif
 #define MEETS_CALLOC(n) heap_caps_calloc(1, (n), MALLOC_CAP_SPIRAM)
 #pragma GCC optimize ("O2", "jump-tables", "tree-switch-conversion")   /* Arduino builds with -fno-jump-tables: every switch in the decoder became a compare chain */
 #endif
@@ -171,6 +177,7 @@ MEETS_IRAM static uint8_t *mm_page(MeetsCore *c, uint32_t a)
     uint8_t *p = (uint8_t *)MEETS_CALLOC(4096); if (!p) return NULL;
     c->mm[c->mm_n] = p; c->mm_key[c->mm_n] = key; return c->mm[c->mm_n++] ;
 }
+#define IR_PER_TICK(c) ((c)->ir_per_tick ? (c)->ir_per_tick : MEETS_IR_PER_TICK)
 static inline uint32_t mm_w(MeetsCore *c, uint32_t a) { uint8_t *p = mm_page(c, a); uint32_t v = 0; if (p) memcpy(&v, p + (a & 0xFFC), 4); return v; }
 static inline void mm_set(MeetsCore *c, uint32_t a, uint32_t v) { uint8_t *p = mm_page(c, a); if (p) memcpy(p + (a & 0xFFC), &v, 4); }
 
@@ -332,7 +339,12 @@ MEETS_IRAM static uint32_t mmio_read(MeetsCore *c, uint32_t a, int size)
         case 0xC0090010u: mm_set(c, w, 1); break;
         case 0xC008000Cu: mm_set(c, w, (mm_w(c, w) & ~7u) | (c->mod_rx ? 1u : 0u)); break;   /* the module's port: bits 0-2 = received bytes waiting */
         case 0xC0080010u: c->mod_rx = 0; break;                                              /* ... and reading the byte takes it */
-        case 0xC0060010u: mm_set(c, w, mm_w(c, w) | 0x10u); break;   /* the C0060000 port (DOWNLOAD in the connection list): bit 4 = nothing
+        case 0xC0060000u: { uint32_t b = 0; if (c->ir_rx_r != c->ir_rx_w) b = c->ir_rx[c->ir_rx_r++ % sizeof c->ir_rx]; mm_set(c, w, b); break; }   /* the infrared port: the next byte that arrived */
+        case 0xC0060004u: mm_set(c, w, 0); break;                    /* ... no receive errors */
+        case 0xC0060010u: mm_set(c, w, (c->ir_rx_r == c->ir_rx_w ? 0x10u : 0u)        /* ... status. Bit 4: nothing received (the DOWNLOAD entry empties the port in a loop that ends on it) */
+                                     | (c->ir_tx_room ? 0u : 0x20u)                    /* bit 5: no room to send */
+                                     | (c->ir_tx_busy || c->ir_tx_room < IR_PER_TICK(c) ? 0u : 0x80u)   /* bit 7: all sent, the line is idle */
+                                     | ((mm_w(c, 0xC0060008u) & 0x4000u) && c->ir_tx_room ? 0x4000u : 0u)); break;   /* bit 14: the send interrupt is due */   /* the C0060000 port (DOWNLOAD in the connection list): bit 4 = nothing
                                                                        * received. Nothing is wired to it here; the firmware empties it in a loop
                                                                        * that ends on this bit, and froze there without it (22 November) */
         default: break;
@@ -382,6 +394,12 @@ MEETS_IRAM static void mmio_write(MeetsCore *c, uint32_t a, uint32_t v, int size
     }
     if (a == 0xC0150000u) { int cs = (v >> 6) & 1; if (cs && !c->spi_cs) spi_begin(c); if (!cs && c->spi_cs) spi_end(c); c->spi_cs = (uint8_t)cs; }
     else if (a == 0xC0150008u) { uint8_t rx = spi_xfer(c, (uint8_t)v); mm_set(c, 0xC015000Cu, rx); }
+    else if ((a & ~3u) == 0xC0060000u) {                                  /* the infrared port: a byte out */
+        if (c->ir_tx_room) c->ir_tx_room--;
+        c->ir_tx_n++;
+        if (c->on_ir_tx) c->on_ir_tx(c, c->user, (uint8_t)v);
+        return;
+    }
     else if (a == 0xC0080008u) {                                          /* the Bluetooth module's port (SPI): a byte out, the byte that came back */
         const uint8_t rx = c->on_module ? c->on_module(c, c->user, (uint8_t)v) : 0;   /* nothing there: the line reads 0 */
         mm_set(c, 0xC0080010u, rx); c->mod_rx = 1;
@@ -1151,6 +1169,34 @@ MEETS_IRAM static uint32_t native_answer(MeetsCore *c, int kind, uint32_t *out, 
     } else r = kind == NATIVE_SAME_ID ? native_same_id(c, c->r[0]) : native_bit(c, c->r[0]);
     return r;
 }
+/* The infrared link's two buffer helpers (meets_fw.c find_loops), with r0 = the chain: its length, or (r1 = index) the byte there, -1 past
+ * the end. Returns the instructions the game's own code would have run (0: a chain that does not end, the game's code runs). On the device
+ * they are not charged: the handler that calls them twice a byte has to fit in a tick there, and the toy's own CPU has room to spare. */
+MEETS_IRAM static uint32_t native_ir(MeetsCore *c, int byte)
+{
+    uint32_t node = c->r[0], cost, r, n = 0;
+    if (!byte) {
+        r = 0;
+        while (node && n < 1024) { r = (r + RD16(node + 0x10u)) & 0xFFFFu; node = RD32(node); n++; }
+        if (node) return 0;
+        cost = 4 + 7 * n;
+    } else {
+        uint32_t idx = c->r[1];
+        r = 0xFFFFFFFFu; cost = 8;
+        if (node) for (cost = 4;;) {
+            const uint32_t len = RD16(node + 0x10u);
+            cost += 13;
+            if (len > idx) { r = RD8(RD32(node + 8u) + idx + RD16(node + 0xEu)); cost += 2; break; }
+            idx = (idx - len) & 0xFFFFu; node = RD32(node); cost += 7;
+            if (!node) { cost += 3; break; }
+            if (++n >= 1024) return 0;
+        }
+    }
+    const uint32_t lr = c->r[14];
+    c->r[0] = r;
+    if (lr & 1) { c->cpsr |= F_T; c->r[15] = lr & ~1u; } else { c->cpsr &= ~F_T; c->r[15] = lr & ~3u; }
+    return cost;
+}
 /* The hook bits of the native versions found (set_hooks clears the mask when the code search fills in more addresses) */
 static void native_marks(MeetsCore *c)
 {
@@ -1187,7 +1233,7 @@ static void set_hooks(MeetsCore *c)
     const MeetsFw *f = c->fw; const uint32_t sites[] = {f->fill_g, f->fill_pal, f->fill_b, f->gate_main, f->gate_wait, f->gate_tick, f->flash_write, f->countdown,
                                                         f->lp_lcd, f->lp_fill, f->lp_wait, f->lp_delay ? f->lp_delay + 0x1Cu : 0, f->lp_delay ? f->lp_delay + 0x40u : 0,
                                                         f->lp_save_ff, f->lp_save_copy, f->lp_save_hw, f->lp_cmp[0], f->lp_cmp[1], f->lp_blank,
-                                                        f->lp_settle[0], f->lp_settle[1], f->lp_settle[2], f->lp_settle[3]};
+                                                        f->lp_settle[0], f->lp_settle[1], f->lp_settle[2], f->lp_settle[3], f->ir_len, f->ir_byte, f->comp};
     memset(c->hookmask, 0, sizeof c->hookmask);
     for (unsigned i = 0; i < sizeof sites / sizeof sites[0]; i++) if (sites[i]) c->hookmask[MEETS_HOOK_IX(sites[i])] = 1;
     native_marks(c);
@@ -1590,7 +1636,11 @@ MEETS_IRAM uint64_t meets_run(MeetsCore *c, uint32_t count)
                 c->r[c->fw->countdown_reg] = 1;          /* the DOWNLOAD countdown (meets_fw.c): this pass is its last, so C works at once */
                 c->countdowns++;
             }
-            if (!c->loops_off) { const uint32_t cost = native_loop(c, pc, count - n); if (cost) { c->charged += cost; n += cost; continue; } }   /* a plain loop: its passes at the toy's pace */
+            if (!c->loops_off) { const uint32_t cost = native_loop(c, pc, count - n); if (cost) { c->charged += cost; n += cost; continue; } }
+            if (pc && (pc == c->fw->ir_len || pc == c->fw->ir_byte) && !(c->cpsr & F_T) && c->ir_nat != 1) {      /* the link's buffer helpers */
+                const int byte = pc == c->fw->ir_byte; const uint32_t cost = native_ir(c, byte);
+                if (cost) { c->ir_nat_calls[byte]++; if (c->ir_nat == 2) { c->charged += cost - 1; n += cost; } else n++; continue; }
+            }   /* a plain loop: its passes at the toy's pace */
             if (c->verify_ret && pc == c->verify_ret && c->r[13] == c->verify_sp) {     /* verify: the real code has just returned */
                 int ok = c->r[0] == c->verify_r0;
                 c->nat_cost[0] = (uint32_t)(c->instr + n - c->verify_t0);
@@ -1624,6 +1674,28 @@ MEETS_IRAM uint64_t meets_run(MeetsCore *c, uint32_t count)
             if (c->wait_found && c->native == 1 && c->idle_passes && (c->cpsr & F_T) && (c->cpsr & 0x1F) != 0x12)
                 for (int k = 0; k < 3; k++)
                     if (pc == c->wait_pc[k] && !(RD8(c->wait_flags) & NATIVE_WAIT_BITS[k])) { c->stop = 1; c->wait_stops++; }   /* the rest of this tick would only spin */
+            if (c->fw->comp && (c->cpsr & F_T)) {                              /* the compositor called for one pixel by other code than the three fills */
+                if (c->pt_ret && pc == c->pt_ret && c->r[13] == c->pt_sp) {     /* compare mode: the game's own code has returned */
+                    if (c->r[0] == c->pt_expect) c->pt_ok++; else { c->pt_bad++; c->pt_last[0] = c->r[0]; c->pt_last[1] = c->pt_expect; c->pt_last[2] = pc; }
+                    c->pt_ret = 0;
+                }
+                if (pc == c->fw->comp) {
+                    if (c->pt_nat == 2) {
+                        if (!c->pt_ret) {
+                            const uint64_t it0 = c->hle_iter;
+                            c->pt_expect = meets_hle_point(c, c->r[0], c->r[1]); c->hle_iter = it0; c->pt_last[3] = c->r[0] | c->r[1] << 16;
+                            c->pt_ret = c->r[14] & ~1u; c->pt_sp = c->r[13]; c->hookmask[MEETS_HOOK_IX(c->pt_ret)] = 1;
+                        }
+                    } else if (c->pt_nat == 3 || (c->pt_nat == 0 && c->hle && meets_ir_on(c))) {
+                        const uint32_t lr = c->r[14]; const uint64_t it0 = c->hle_iter;
+                        c->r[0] = meets_hle_point(c, c->r[0], c->r[1]);
+                        if (c->ipt) c->debt += MEETS_DRAW_PIXEL + MEETS_DRAW_PASS * (c->hle_iter - it0);      /* owed as the fills owe it */
+                        c->pt_calls++;
+                        if (lr & 1) { c->cpsr |= F_T; c->r[15] = lr & ~1u; } else { c->cpsr &= ~F_T; c->r[15] = lr & ~3u; }
+                        n++; continue;
+                    }
+                }
+            }
             if (c->hle && (pc == c->fw->fill_g || pc == c->fw->fill_pal)) {
                 uint32_t lr = c->r[14];
                 uint64_t px0 = c->hle_px[0] + c->hle_px[1], it0 = c->hle_iter;
@@ -1670,6 +1742,13 @@ MEETS_IRAM uint64_t meets_run(MeetsCore *c, uint32_t count)
     return n;
 }
 
+int meets_ir_room(const MeetsCore *c) { return (int)sizeof c->ir_rx - (uint16_t)(c->ir_rx_w - c->ir_rx_r); }
+void meets_ir_receive(MeetsCore *c, uint8_t b)
+{
+    if ((uint16_t)(c->ir_rx_w - c->ir_rx_r) >= sizeof c->ir_rx) return;
+    c->ir_rx[c->ir_rx_w++ % sizeof c->ir_rx] = b; c->ir_rx_n++;
+}
+int meets_ir_on(MeetsCore *c) { return (mm_w(c, 0xC0060008u) & 0x1000u) && !(mm_w(c, 0xC0000024u) & 0x8000u); }   /* the port is on and the infrared part is not shut down (pin 0x1F, C0000024 bit 15: low at the start of a link, high when it ends) */
 MEETS_IRAM void meets_tick(MeetsCore *c)
 {
     c->tick_n++;
@@ -1686,8 +1765,14 @@ MEETS_IRAM void meets_tick(MeetsCore *c)
     if (c->cpsr & F_I) { c->lost_ticks[c->in_busy]++; return; }            /* interrupts are masked: this tick is lost, as in the harness */
     if (c->ext_irq && c->pend_n < 15) { c->pending[c->pend_n++] = 3; c->ext_irq = 0; }      /* the clock chip's alarm while awake */
     if (c->rtc_irq && (c->rtc_pend & mm_w(c, 0xC0040058u)) && c->pend_n < 15) { c->pending[c->pend_n++] = 1; c->rtc_irq = 0; }   /* the clock's event, when its enable bit is set */
+    {   /* the infrared port's interrupt (source 14): bytes waiting while the receive interrupts are on, or the send interrupt on */
+        const uint32_t ctl = mm_w(c, 0xC0060008u);
+        c->ir_tx_busy = c->ir_tx_room < IR_PER_TICK(c); c->ir_tx_room = IR_PER_TICK(c);
+        if ((ctl & 0x1000u) && (((ctl & 0xA000u) && c->ir_rx_r != c->ir_rx_w) || (ctl & 0x4000u)) && c->pend_n < 15) c->pending[c->pend_n++] = 14;
+    }
     if (c->adc_due) adc_finish(c);                                          /* a conversion takes well under a tick */
     tmr_expire(c, 0);
+    if (++c->ir_clock_n >= (c->ir_clock_div ? c->ir_clock_div : 1)) { c->ir_clock_n = 0; tmr_expire(c, 5); }   /* timer 5: the infrared stack's own 1 kHz clock, started with a link and stopped after it. It was never expired here, so a waiting toy never answered a caller */
     if (--c->ch2_cnt <= 0) { tmr_expire(c, 2); c->ch2_cnt = c->ch2_div; }
     if (c->pend_n < 15) c->pending[c->pend_n++] = 8;
     c->irq_n++;

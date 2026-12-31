@@ -1,40 +1,51 @@
 #include "screen.h"
 
+#include <Preferences.h>
 #include <TamaBoard.h>
+#include <board_frame.h>
 #include <board_panel.h>
+#include <board_picture.h>
+#include <board_replay.h>
 #include <driver/spi_master.h>
 
 #include "../core/smart_if.h"
 #include "input.h"
+#include "motion.h"
 
-constexpr int PICTURE_SIZE = 128;
-constexpr int SCALE = 3;
-constexpr int LCD_PX = PICTURE_SIZE * SCALE;
-constexpr int LCD_X0 = (LCD_WIDTH - LCD_PX) / 2;
-constexpr int LCD_Y0 = (LCD_HEIGHT - LCD_PX) / 2;
-constexpr int BAND_SRC = 4;
-constexpr int BAND_DST = BAND_SRC * SCALE;
-constexpr int BANDS = PICTURE_SIZE / BAND_SRC;
-constexpr int BANDS_PER_INPUT_POLL = 8;
+extern Preferences prefs;  // smart.ino
+
+constexpr int PICTURE_SIZE = BOARD_PICTURE_SIDE;
+constexpr int LCD_PX = BOARD_FRAME_PICTURE;  // the picture on the panel, and where it starts
+constexpr int LCD_X0 = BOARD_FRAME_W, LCD_Y0 = BOARD_FRAME_W;
+static_assert(SCREEN_BAND_BYTES == BOARD_PICTURE_BAND_BYTES, "what is sent at a time");
 constexpr int32_t PANEL_BUS_HZ = 80000000;
 constexpr uint8_t BOOT_BRIGHTNESS = 160;
-constexpr int64_t INPUT_POLL_US = 10000;
+constexpr int64_t INPUT_POLL_US = 5000;
 constexpr uint32_t CAPTURE_TIMEOUT_MS = 300, ASLEEP_POLL_MS = 20;
+constexpr size_t INTERNAL_KEPT_FREE = 80 * 1024;  // what the rest of the start-up needs after the screen (the card, the sound, the tasks), and some to spare
 
+#ifdef TAMA_BOARD_LCD154
+BoardPanel *gfx = new BoardPanel();  // the 1.54's LCD: it halves what is drawn, and needs no device of its own for the bands
+#else
 // Shared: the bands go out through their own device on the same bus.
 static Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3, true);
-Arduino_CO5300 *gfx = new BoardPanel(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 0, 0, 0, 0);  // keeps the loading screen through a switch
+BoardPanel *gfx = new BoardPanel(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 0, 0, 0, 0);  // keeps the loading screen through a switch
+#endif
 
 static uint16_t *band;     // DMA band buffer (internal RAM)
-static uint16_t *picture;  // the 128 x 128 picture (PSRAM)
+static uint16_t *picture;  // the 128 x 128 picture
 static uint16_t *volatile captureOut = NULL;
 static volatile bool menuOpen = false, skipUnchanged = true, asleep = false, asleepDone = false;
-static volatile int64_t frameUs = 50000;  // making a picture competes with the emulation for PSRAM: more often than this costs speed
-static volatile uint32_t renderUs = 0, pictureUs = 0, frames = 0, drawn = 0;
-constexpr int64_t SNAP_WAIT_US = 40000;  // longer than a frame interrupt's 29 ms: past it, draw the live picture ...
+static volatile bool parked = false;  // the renderer is off the panel, for the menu; it says so and looks at menuOpen in one go (panelLock)
+static portMUX_TYPE panelLock = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool stretched = false;
+constexpr const char *STRETCH_KEY = "stretch";
+static volatile int64_t frameUs = 0;  // the least time between pictures; 0: one for every step of the game (makePicture waits for it)
+static volatile uint32_t renderUs = 0, pictureUs = 0, frames = 0, drawn = 0, behindUs = 0, behindMostUs = 0;
+constexpr int64_t SNAP_WAIT_US = 40000;  // longer than a step's 29 ms: past it, draw the live picture ...
 constexpr int64_t SNAP_SLOW_WAIT_US = 1000000;  // ... unless the game is running, only slowly (a card download): then wait this long at most
 constexpr uint32_t CARD_READ_SHOWN_MS = 700;  // "Reading the card" stays this long after the game's last read
-static volatile bool frameSnapshot = true;  // draw from the copy taken at a frame interrupt (makePicture)
+static volatile bool frameSnapshot = true;  // draw from the copy taken when the game has done a step (makePicture)
 static volatile uint32_t snapWaitUs = 0, snapMisses = 0;
 static TaskHandle_t task = NULL;
 static spi_device_handle_t bandDevice = NULL;
@@ -55,11 +66,12 @@ bool screenBegin() {
   if (!gfx->begin(PANEL_BUS_HZ))
     Serial.println("[smart] gfx begin failed");
   boardPanelReleasePins();
-  bus->writeC8D8(0x36, boardMadctl());  // the screen direction chosen at first-run setup
+  screenApplyDirection();
   if (!keep) {
     gfx->setBrightness(BOOT_BRIGHTNESS);
     gfx->fillScreen(RGB565_BLACK);
   }
+#ifndef TAMA_BOARD_LCD154
   spi_device_interface_config_t device = {};
   device.command_bits = 8;
   device.address_bits = 24;
@@ -69,9 +81,21 @@ bool screenBegin() {
   device.queue_size = 1;
   if (spi_bus_add_device(ESP32QSPI_SPI_HOST, &device, &bandDevice) != ESP_OK)
     Serial.println("[smart] no SPI device for the picture");
-  band = (uint16_t *)heap_caps_malloc(LCD_PX * BAND_DST * 2, MALLOC_CAP_DMA);
-  picture = (uint16_t *)heap_caps_malloc(PICTURE_SIZE * PICTURE_SIZE * 2, MALLOC_CAP_SPIRAM);
+#endif
+  band = (uint16_t *)heap_caps_malloc(SCREEN_BAND_BYTES, MALLOC_CAP_DMA);
+  // In internal RAM where there is room (32 KB): in PSRAM every picture pushes the game's data out of the cache the two cores share.
+  constexpr size_t PICTURE_BYTES = PICTURE_SIZE * PICTURE_SIZE * 2;
+  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > PICTURE_BYTES + INTERNAL_KEPT_FREE)
+    picture = (uint16_t *)heap_caps_malloc(PICTURE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!picture)
+    picture = (uint16_t *)heap_caps_malloc(PICTURE_BYTES, MALLOC_CAP_SPIRAM);
+  if (picture)
+    memset(picture, 0, PICTURE_BYTES);
   return band && picture;
+}
+
+void screenApplyDirection() {
+  gfx->applyDirection();
 }
 
 void screenMessage(const char *text) {
@@ -82,24 +106,46 @@ void screenMessage(const char *text) {
 
 // The picture on the panel, not a new one: the renderer owns the picture generator's buffers, so a second caller would corrupt both.
 void screenCapturePicture(uint16_t *out) {
-  captureOut = out;
-  const uint32_t t0 = millis();
-  while (captureOut && millis() - t0 < CAPTURE_TIMEOUT_MS)
-    delay(1);
-  if (captureOut) {  // the renderer is off the panel (a menu is open): the last picture will do
+  if (task && !parked) {
+    captureOut = out;
+    const uint32_t t0 = millis();
+    while (captureOut && millis() - t0 < CAPTURE_TIMEOUT_MS)
+      delay(1);
+    if (!captureOut)
+      return;
     captureOut = NULL;
-    memcpy(out, picture, PICTURE_SIZE * PICTURE_SIZE * 2);
   }
+  memcpy(out, picture, PICTURE_SIZE * PICTURE_SIZE * 2);  // a menu has the panel, or the game sleeps: the last one
 }
 void screenSetPace(uint32_t frameMs, bool skipIfUnchanged) {
   frameUs = (int64_t)frameMs * 1000;
   skipUnchanged = skipIfUnchanged;
 }
-bool screenInPicture(int x, int y) {
-  return x >= LCD_X0 && x < LCD_X0 + LCD_PX && y >= LCD_Y0 && y < LCD_Y0 + LCD_PX;
+bool screenStretched() {
+  return stretched;
 }
+void screenSetStretched(bool on) {
+  stretched = on;
+  prefs.putBool(STRETCH_KEY, on);
+}
+bool screenInPicture(int x, int y) {
+  return stretched || (x >= LCD_X0 && x < LCD_X0 + LCD_PX && y >= LCD_Y0 && y < LCD_Y0 + LCD_PX);
+}
+
 void screenSetMenuOpen(bool open) {
+  portENTER_CRITICAL(&panelLock);
   menuOpen = open;
+  portEXIT_CRITICAL(&panelLock);
+  while (open && task && !parked && !asleepDone)
+    vTaskDelay(1);
+}
+// The renderer, between two pictures: is the panel the menu's now?
+static bool parkForMenu() {
+  portENTER_CRITICAL(&panelLock);
+  parked = menuOpen;
+  const bool park = parked;
+  portEXIT_CRITICAL(&panelLock);
+  return park;
 }
 bool screenMenuOpen() {
   return menuOpen;
@@ -113,7 +159,7 @@ bool screenAsleepDone() {
   return asleepDone;
 }
 ScreenStats screenStats() {
-  return {frames, drawn, renderUs, pictureUs, snapWaitUs, snapMisses};
+  return {frames, drawn, renderUs, pictureUs, snapWaitUs, snapMisses, behindUs, behindMostUs};
 }
 void screenSetFrameSnapshot(bool on) {
   frameSnapshot = on;
@@ -124,6 +170,12 @@ bool screenFrameSnapshot() {
 uint16_t *screenBand() {
   return band;
 }
+spi_device_handle_t screenBandDevice() {
+  return bandDevice;
+}
+void screenPush(const uint16_t *pixels, int stride, int x0, int y0, int w, int h) {
+  boardPushCanvas(gfx, bandDevice, band, SCREEN_BAND_BYTES, pixels, stride, x0, y0, w, h);
+}
 const uint16_t *screenPicture() {
   return picture;
 }
@@ -131,77 +183,52 @@ TaskHandle_t screenTask() {
   return task;
 }
 
-// One DMA transfer per band. The library's writePixels() cuts a frame into 150 pieces and byte-swaps each by hand: 41 ms a frame, of which the bus needs 8.
-static void sendBand(int y) {
-  gfx->startWrite();
-  gfx->writeAddrWindow(LCD_X0, y, LCD_PX, BAND_DST);
-  gfx->endWrite();
-  spi_transaction_t t = {};
-  t.flags = SPI_TRANS_MODE_QIO;
-  t.cmd = 0x32;       // quad pixel write
-  t.addr = 0x003c00;  // to the panel's RAM (its command 0x2c)
-  t.tx_buffer = band;
-  t.length = LCD_PX * BAND_DST * 16;
-  spi_device_acquire_bus(bandDevice, portMAX_DELAY);
-  digitalWrite(LCD_CS, LOW);
-  spi_device_polling_transmit(bandDevice, &t);
-  digitalWrite(LCD_CS, HIGH);
-  spi_device_release_bus(bandDevice);
+// The keys and the touch screen: read every few milliseconds, whatever else this task is doing.
+static void pollInputWhenDue() {
+  static int64_t polledAt = 0;
+  const int64_t now = esp_timer_get_time();
+  if (now - polledAt < INPUT_POLL_US)
+    return;
+  polledAt = now;
+  inputPoll();
 }
 
-static uint32_t bandHashes[BANDS];  // what the panel shows
+constexpr auto toPanel = [](int x0, int y0, int w, int h, auto fill, int step = 1) { screenFill(x0, y0, w, h, fill, step); };
 
-// Only the bands that changed go to the panel: the bus is the slowest part of a frame, and a menu's picture mostly stands still.
-static bool hashBands(uint32_t *hashes, bool *black) {
-  uint32_t any = 0;
-  bool changed = false;
-  const uint16_t *p = picture;
-  for (int g = 0; g < BANDS; g++) {
-    uint32_t hash = 2166136261u;
-    for (int i = 0; i < PICTURE_SIZE * BAND_SRC; i++) {
-      any |= *p;
-      hash = (hash ^ *p++) * 16777619u;
-    }
-    hashes[g] = hash;
-    changed |= hash != bandHashes[g];
-  }
-  *black = !any;
-  return changed;
+static void drawFrame(int white) {
+  boardFramePushAll(toPanel, 0, white);
+}
+static void drawMeter() {
+  boardFramePush(toPanel, BOARD_METER_X, BOARD_METER_Y, BOARD_METER_W, BOARD_METER_H);
 }
 
-static void drawBands(const uint32_t *hashes, bool all) {
-  for (int g = 0; g < BANDS; g++) {
-    if (!all && hashes[g] == bandHashes[g])
-      continue;
-    bandHashes[g] = hashes[g];
-    for (int r = 0; r < BAND_SRC; r++) {
-      uint16_t *dst = band + (size_t)r * SCALE * LCD_PX;
-      const uint16_t *src = picture + (size_t)(g * BAND_SRC + r) * PICTURE_SIZE;
-      for (int x = 0; x < PICTURE_SIZE; x++)
-        dst[3 * x] = dst[3 * x + 1] = dst[3 * x + 2] = (uint16_t)(src[x] << 8 | src[x] >> 8);  // the panel wants the high byte first
-      memcpy(dst + LCD_PX, dst, LCD_PX * 2);
-      memcpy(dst + 2 * LCD_PX, dst, LCD_PX * 2);
-    }
-    sendBand(LCD_Y0 + g * BAND_DST);
-    if (g % BANDS_PER_INPUT_POLL == BANDS_PER_INPUT_POLL - 1)
-      inputPoll();
-  }
+// Only what changed goes to the panel: a menu's picture mostly stands still.
+static BoardPictureBands shown;  // the picture on the panel
+static void sendPicture(uint32_t bands) {
+  behindUs = boardPictureColumns<PICTURE_SIZE>(
+      gfx, bandDevice, band, SCREEN_BAND_BYTES, {picture, 1, PICTURE_SIZE}, bands, stretched,
+      [](uint16_t *column, int x, int) { return stretched && boardMeterOverColumn(column, x); },  // stretched, the battery icon lies on the picture
+      pollInputWhenDue, boardHighFirst, BOARD_METER_Y + BOARD_METER_H);
+  if (behindUs > behindMostUs)
+    behindMostUs = behindUs;
 }
 
-// The picture as the game had it at its last frame interrupt. Drawn from live memory, it could catch the game half-way through its frame
+// The picture as the game has it when it has done a step. Drawn from live memory, it could catch the game half-way through its frame
 // update (a sprite written, its palette not yet): black lines that stayed until that part of the picture changed. The copy is taken on the
-// game's core when it next raises the frame interrupt (every 29 ms); input is read while waiting. With no frame interrupt in time (the
-// game stopped or restarting) or no memory for the copy, the live picture is drawn as before.
-static void makePicture() {
+// game's core as soon as the game waits for its next frame (every 29 ms); input is read while waiting for it. With none in time (the game
+// stopped or restarting) or no memory for the copy, the live picture is drawn as before. False: a menu wants the panel, no new picture.
+static bool makePicture() {
   snapWaitUs = 0;
   if (frameSnapshot && sm_frame_snap_request()) {
     const int64_t t0 = esp_timer_get_time();
     int64_t deadline = t0 + SNAP_WAIT_US;
     uint64_t cyclesSeen = sm_cycles();
     while (!sm_frame_snap_ready()) {
+      if (menuOpen)
+        return false;
       const int64_t now = esp_timer_get_time();
       if (now >= deadline) {
-        // No frame interrupt in time. While the game's clock still moves it is only slow (a card download runs at a fraction of real
+        // No step in time. While the game's clock still moves it is only slow (a card download runs at a fraction of real
         // time): the live picture would be one caught mid-update, often black. Keep the one on the panel and wait on.
         const uint64_t cycles = sm_cycles();
         if (cycles == cyclesSeen || now - t0 >= SNAP_SLOW_WAIT_US)
@@ -210,16 +237,17 @@ static void makePicture() {
         deadline = now + SNAP_WAIT_US;
       }
       vTaskDelay(1);
-      inputPoll();
+      pollInputWhenDue();
     }
     snapWaitUs = (uint32_t)(esp_timer_get_time() - t0);
     if (sm_frame_snap_ready()) {
       sm_picture565_snap(picture);
-      return;
+      return true;
     }
     snapMisses++;
   }
   sm_picture565(picture);
+  return true;
 }
 
 // The game reads a whole TamaSma Card with its picture black before it asks "MAX 3 USES" (a few seconds here). So that the board does not
@@ -237,14 +265,17 @@ static bool cardReadGoingOn(bool black) {
 }
 
 static void rendererTask(void *) {
-  bool panelCurrent = false;  // the panel shows the picture in bandHashes
+  bool current = false;       // the panel shows the last picture and the frame round it
+  uint32_t again = 0;         // the picture's bands that have to be sent whether they changed or not
   bool captionShown = false;  // "Reading the card" is on the panel, over the black picture
-  static uint32_t hashes[BANDS];
+  uint32_t meterShown = 0;    // what the battery icon on the panel looks like (boardMeterLooks)
+  int whiteShown = -1;        // how white the frame on the panel is (boardFlashWhite)
   for (;;) {
     if (asleep) {  // the panel goes dark and this task keeps off the buses, so the chip can nap at any moment
       if (!asleepDone) {
+        boardMeterStep(false);
         gfx->displayOff();
-        panelCurrent = false;
+        current = false;
         asleepDone = true;
       }
       vTaskDelay(pdMS_TO_TICKS(ASLEEP_POLL_MS));
@@ -252,49 +283,69 @@ static void rendererTask(void *) {
         continue;
       gfx->displayOn();
     }
-    const int64_t t0 = esp_timer_get_time();
-    inputPoll();
-    if (menuOpen) {
-      panelCurrent = false;  // the menu drew over everything
-      captionShown = false;
-    } else {
-      makePicture();
-      const int64_t t1 = esp_timer_get_time();
-      pictureUs = (uint32_t)(t1 - t0) - snapWaitUs;
-      frames++;
-      bool black;
-      const bool changed = hashBands(hashes, &black);
-      if (!panelCurrent || changed || !skipUnchanged) {
-        drawBands(hashes, !panelCurrent || !skipUnchanged);
-        panelCurrent = true;
-        renderUs = (uint32_t)(esp_timer_get_time() - t0);
-        drawn++;
-      }
-      const bool caption = cardReadGoingOn(black);
-      if (caption && !captionShown) {
-        gfx->setTextSize(3);
-        gfx->setTextColor(0xFFFF);
-        gfx->setCursor(LCD_X0 + 21, LCD_Y0 + LCD_PX / 2 - 12);
-        gfx->print("Reading the card...");
-      } else if (!caption && captionShown) {
-        gfx->fillRect(LCD_X0, LCD_Y0 + LCD_PX / 2 - 16, LCD_PX, 36, RGB565_BLACK);
-        panelCurrent = false;  // the next picture is drawn whole
-      }
-      captionShown = caption;
-      if (captureOut) {
-        memcpy(captureOut, picture, PICTURE_SIZE * PICTURE_SIZE * 2);
-        captureOut = NULL;
-      }
+    if (parkForMenu()) {
+      current = captionShown = false;  // the menu draws over everything
+      vTaskDelay(1);
+      continue;
     }
-    int64_t left = frameUs - (esp_timer_get_time() - t0);
-    do {  // input is read through the wait too: a frame is not drawn when nothing changed
-      vTaskDelay(left >= INPUT_POLL_US ? pdMS_TO_TICKS(INPUT_POLL_US / 1000) : 1);
-      inputPoll();
-      left = frameUs - (esp_timer_get_time() - t0);
-    } while (left > 0);
+    const int64_t t0 = esp_timer_get_time();
+    pollInputWhenDue();
+    boardMeterStep(true);
+    if (!current)  // back from the menu, or awake: the last picture at once, the game's next one is up to a step away
+      sendPicture(BOARD_PICTURE_ALL);
+    const uint32_t meter = boardMeterLooks();
+    const int white = boardFlashWhite();
+    if (stretched) {
+      if (meter != meterShown)
+        again |= BOARD_PICTURE_METER_BANDS;  // drawn again, the icon goes over them
+    } else if (!current || white != whiteShown) {
+      drawFrame(max(white, 0));
+    } else if (meter != meterShown) {
+      drawMeter();
+    }
+    meterShown = meter;
+    whiteShown = white;
+    current = true;
+    if (!makePicture())
+      continue;
+    const int64_t t1 = esp_timer_get_time();
+    pictureUs = (uint32_t)(t1 - t0) - snapWaitUs;
+    frames++;
+    const uint32_t changed = shown.changed(picture), bands = changed | again;
+    static bool unseen = true;  // (by the Replay mod)
+    unseen |= changed != 0;
+    boardReplayStep(replayWanted());
+    boardReplayPicture(picture, PICTURE_SIZE, false, unseen ? REPLAY_ALL_BANDS : 0);
+    unseen = false;
+    again = 0;
+    if (bands || !skipUnchanged) {
+      sendPicture(skipUnchanged ? bands : BOARD_PICTURE_ALL);
+      renderUs = (uint32_t)(esp_timer_get_time() - t0);
+      drawn++;
+    }
+    const bool caption = cardReadGoingOn(shown.black) && !menuOpen;
+    if (caption && !captionShown) {
+      gfx->setTextSize(3);
+      gfx->setTextColor(0xFFFF);
+      gfx->setCursor(LCD_X0 + 21, LCD_Y0 + LCD_PX / 2 - 12);
+      gfx->print("Reading the card...");
+    } else if (!caption && captionShown) {
+      gfx->fillRect(LCD_X0, LCD_Y0 + LCD_PX / 2 - 16, LCD_PX, 36, RGB565_BLACK);
+      current = false;  // the picture is drawn whole
+    }
+    captionShown = caption;
+    if (captureOut) {
+      memcpy(captureOut, picture, PICTURE_SIZE * PICTURE_SIZE * 2);
+      captureOut = NULL;
+    }
+    do {
+      vTaskDelay(1);
+      pollInputWhenDue();
+    } while (!menuOpen && esp_timer_get_time() - t0 < frameUs);
   }
 }
 
 void screenStartTask() {
+  stretched = prefs.getBool(STRETCH_KEY, false);
   xTaskCreatePinnedToCore(rendererTask, "gfx", 6144, NULL, 1, &task, 0);
 }

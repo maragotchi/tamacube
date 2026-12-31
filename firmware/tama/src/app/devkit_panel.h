@@ -14,6 +14,7 @@ class DevkitPanel : public Print {
   void displayOn();
   void displayOff();
   void setBrightness(uint8_t) {}  // the backlight is wired to 3V3
+  int16_t width() const { return 480; }  // as the rest of the app sees it
   void fillScreen(uint16_t colour);
   void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t colour);
   void draw16bitRGBBitmap(int16_t x, int16_t y, const uint16_t *bitmap, int16_t w, int16_t h);

@@ -496,6 +496,10 @@ void pmuBatteryScreenLit(bool) {}
 
 void pmuSoftOff() {}  // nothing to cut: the caller goes on to deep sleep (A or C wakes it)
 
+int boardAudioSetVolume(uint8_t) {  // a piezo is on or off
+  return -1;
+}
+
 void boardBegin() {
   pinMode(PIN_BTN_A, INPUT_PULLUP);
   pinMode(PIN_BTN_B, INPUT_PULLUP);
@@ -590,6 +594,8 @@ bool boardRotationFlipped() {
   return readByte("rotflip", 0) != 0;
 }
 void boardSaveRotation(bool flipped) {
+  if (flipped != boardRotationFlipped())
+    touchTurn();
   writeByte("rotflip", flipped ? 1 : 0);
 }
 uint8_t boardMadctl() {

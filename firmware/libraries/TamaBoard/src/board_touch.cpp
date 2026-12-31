@@ -4,7 +4,7 @@
 #include <TouchDrvCSTXXX.hpp>
 #include <Wire.h>
 
-#include "board_pins.h"
+#include "TamaBoard.h"
 
 #ifdef TAMA_BOARD_DEVKIT  // no touch chip: placeholders so the driver still compiles (touchBegin never starts it)
 #define TP_RST -1
@@ -79,6 +79,7 @@ static TouchDrvCST92xx chip;
 #endif
 static bool online = false;
 static float affine[6];
+static bool calibrated = false;  // it is the stored one, not the factory's
 
 // Raw chip coordinates -> screen coordinates for the default screen direction: both axes run backwards. Read from a calibrated board
 // (serial K); the four-cross calibration refines it for each board.
@@ -125,8 +126,22 @@ bool touchBegin() {
   nvs.end();
   if (!haveCalibration)
     memcpy(affine, FACTORY_AFFINE, sizeof affine);
+  calibrated = haveCalibration;
   online = true;
+  if (!haveCalibration && boardRotationFlipped())
+    touchTurn();
   return true;
+}
+
+void touchTurn() {
+  if (!online)
+    return;
+  for (float &v : affine)
+    v = -v;
+  affine[2] += LCD_WIDTH - 1;
+  affine[5] += LCD_HEIGHT - 1;
+  if (calibrated)
+    touchSaveCalibration(affine);
 }
 
 bool touchAvailable() {
@@ -218,6 +233,7 @@ void touchUseCalibration(const float a[6]) {
 
 void touchSaveCalibration(const float a[6]) {
   touchUseCalibration(a);
+  calibrated = true;
   Preferences nvs;
   if (nvs.begin(NVS_NAMESPACE, false))
     nvs.putBytes(NVS_KEY, affine, sizeof affine);
@@ -230,6 +246,48 @@ void touchForgetCalibration() {
     nvs.remove(NVS_KEY);
   nvs.end();
   memcpy(affine, FACTORY_AFFINE, sizeof affine);
+  calibrated = false;
+  if (boardRotationFlipped())
+    touchTurn();
+}
+
+// Least squares fit of v = a*rx + b*ry + c over the four points (solved by Cramer's rule). False when the points are degenerate.
+static bool fitPlane(const int raw[4][2], const int screen[4][2], int axis, float *out) {
+  double S[3][3] = {}, B[3] = {};
+  for (int i = 0; i < 4; i++) {
+    const double r[3] = {(double)raw[i][0], (double)raw[i][1], 1};
+    for (int a = 0; a < 3; a++) {
+      B[a] += r[a] * screen[i][axis];
+      for (int b = 0; b < 3; b++)
+        S[a][b] += r[a] * r[b];
+    }
+  }
+  auto det3 = [](double m[3][3]) {
+    return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+           m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  };
+  const double D = det3(S);
+  if (fabs(D) < 1e-9)
+    return false;
+  for (int k = 0; k < 3; k++) {
+    double M[3][3];
+    memcpy(M, S, sizeof M);
+    for (int a = 0; a < 3; a++)
+      M[a][k] = B[a];
+    out[k] = det3(M) / D;
+  }
+  return true;
+}
+
+bool touchFitCalibration(const int raw[4][2], const int screen[4][2], float a[6], float *worst) {
+  if (!fitPlane(raw, screen, 0, a) || !fitPlane(raw, screen, 1, a + 3))
+    return false;
+  *worst = 0;
+  for (int i = 0; i < 4; i++) {
+    const float x = raw[i][0], y = raw[i][1], ex = a[0] * x + a[1] * y + a[2] - screen[i][0], ey = a[3] * x + a[4] * y + a[5] - screen[i][1];
+    *worst = max(*worst, sqrtf(ex * ex + ey * ey));
+  }
+  return true;
 }
 
 void touchPrintCalibration() {

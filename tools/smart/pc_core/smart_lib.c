@@ -526,7 +526,7 @@ EXPORT const uint8_t *sm_picture(void)             /* 128x128 RGB (the LCD's win
 {
     static uint8_t *full, *crop; if (!full) { full = (uint8_t *)SM_ALLOC(320 * 240 * 3); crop = (uint8_t *)SM_ALLOC(128 * 128 * 3); }
     ppu_render(full, 320, 240);
-    for (int y = 0; y < 128; y++) memcpy(crop + y * 128 * 3, full + (y * 320 + 96) * 3, 128 * 3);
+    for (int y = 0; y < 128; y++) memcpy(crop + y * 128 * 3, full + ((y + 1) * 320 + 96) * 3, 128 * 3);
     return crop;
 }
 EXPORT int sm_save(const char *path)
@@ -543,7 +543,7 @@ EXPORT uint64_t sm_instr(void) { return LC.instr; }
 EXPORT void sm_picture565(uint16_t *out)           /* 128x128 RGB565 of the LCD window (rendered directly: no 320x240 buffer) */
 {
     if (render_lock) render_lock(1);
-    ppu_render_win(out, 96, 0, 128, 128);
+    ppu_render_win(out, 96, 1, 128, 128);
     if (render_lock) render_lock(0);
 }
 EXPORT void sm_set_render_lock(void (*lock)(int take)) { render_lock = lock; }   /* see render_lock */
@@ -560,7 +560,7 @@ EXPORT void sm_picture565_snap(uint16_t *out)      /* as sm_picture565, from the
 {
     if (render_lock) render_lock(1);
     ppu_regs = snap_buf; ppu_pal = snap_buf + PPU_SNAP_REGS; ppu_spr = snap_buf + PPU_SNAP_REGS + 1024;
-    ppu_render_win(out, 96, 0, 128, 128);
+    ppu_render_win(out, 96, 1, 128, 128);
     ppu_regs = NULL; ppu_pal = palram; ppu_spr = spram;
     if (render_lock) render_lock(0);
 }

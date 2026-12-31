@@ -1181,7 +1181,7 @@ void arm_stop(void) { stop(ARM_STOP_HOST, 0); }
 // is the same, cycle for cycle, with natives or without. ARM_NATIVE_VERIFY builds run the program's code instead and
 // compare it with what the native would have left, call by call (arm_native_stats).
 enum { NAT_LOOP16, NAT_WORDCOPY, NAT_ULDIVMOD, NAT_SCALER_WAIT, NAT_MASKCOPY, NAT_FILL8, NAT_TASKSWITCH, NAT_TICK, NAT_DDIV,
-       NAT_CAMLINE, NAT_CRC16, NAT_FILL16, NAT_CLR32, NAT_CPY32, NAT_CPY8U, NAT_LZ4, NAT_DELAY, NAT_SORT, NAT_TSEARCH, NAT_FLAGS4, NAT_ZSKIP, NAT_DATE, NAT_S2D, NAT_PET5, NAT_CHAIN, NAT_CHAIN2, NAT_CHAIN3, NAT_EV3, NAT_SCAN, NAT_NODE7, NAT_PCACHE, NAT_RAMP, NAT_D616, NAT_COLOUR, NAT_WAITB, NAT_SQRT, NAT_DESC, NAT_BUILD, NAT_PXW, NAT_RDBACK, NAT_PREAD, NAT_UNPACK6,
+       NAT_CAMLINE, NAT_CRC16, NAT_FILL16, NAT_CLR32, NAT_CPY32, NAT_CPY8U, NAT_LZ4, NAT_DELAY, NAT_SORT, NAT_TSEARCH, NAT_FLAGS4, NAT_ZSKIP, NAT_DATE, NAT_S2D, NAT_PET5, NAT_CHAIN, NAT_CHAIN2, NAT_CHAIN3, NAT_EV3, NAT_SCAN, NAT_NODE7, NAT_PCACHE, NAT_RAMP, NAT_D616, NAT_COLOUR, NAT_WAITB, NAT_SQRT, NAT_DESC, NAT_BUILD, NAT_PXW, NAT_RDBACK, NAT_PREAD, NAT_UNPACK6, NAT_FILTER, NAT_WCMP, NAT_PAL, NAT_CP16,
        // the same routines in the earlier Pix (v3), with that firmware's addresses (NatRom NR_V3; README "A second ROM")
        NAT_SCALER_WAIT3, NAT_DDIV3, NAT_TASKSWITCH3, NAT_TICK3, NAT_CRC16_3, NAT_DELAY3, NAT_TSEARCH3, NAT_DATE3, NAT_S2D3,
        NAT_EV3_3, NAT_NODE7_3, NAT_RAMP3, NAT_UNPACK6_3, NAT_LZ4_3, NAT_WAITB3, NAT_PCACHE3, NAT_DESC3, NAT_BUILD3, NAT_PXW3,
@@ -3130,6 +3130,54 @@ static inline __attribute__((always_inline)) uint32_t nat_pcache_r(const NatRom 
 __attribute__((noinline)) static uint32_t nat_pcache(NatOut *o, uint32_t budget) { return nat_pcache_r(&NR_PARTY, o, budget); }
 __attribute__((noinline)) static uint32_t nat_pcache3(NatOut *o, uint32_t budget) { return nat_pcache_r(&NR_V3, o, budget); }
 
+// memcmp's two loops (0x7838). src 0, both pointers aligned, the head 0x7842 (reached by the beq at 0x784E): cmp r2, #4; blo;
+// ldm r0!, {r4}; ldm r1!, {r3}; subs r2, r2, #4; cmp r4, r3; beq 0x7842, 7 instructions a word. src 1, else, the head 0x7870
+// (reached by the bne at 0x788A): twice ldrb r3, [r0], #1; ldrb r4, [r1], #1; subs r3, r3, r4; bne out, then subs r2, r2,
+// #2; bne 0x7870, 10 instructions for two bytes. A third of the party's work: its friends' 128 and 512 byte palettes lie at
+// any address and are compared with every entry of the second block cache of 0x17EA (the first cache's small blocks are
+// nat_pcache's). The rounds whose data are equal, as many as fit, stopping at the head; the round that finds a difference,
+// or is the last, is the code's. No stores. Declines: an IT block, src 0 with a pointer not aligned, no such round; data
+// that are not plain memory are left to the code. The verify build does one round.
+static uint32_t nat_wcmp(const Native *f, NatOut *o, uint32_t budget) {
+    (void)o;
+#ifdef ARM_PAGED_MEM
+    const uint32_t by = f->src, len = cpu.r[2], u = by ? 2 : 4, cost = by ? 10 : 7;
+    uint32_t a = cpu.r[0], b = cpu.r[1], n = by ? len / 2 - 1 : len / 4, fit = budget / cost, done = 0, last = 0;
+    if (cpu.itstate || (by ? len < 2 || (len & 1) : (a | b) & 3)) return 0;
+    if (n > fit) n = fit;
+#ifdef ARM_NATIVE_VERIFY
+    if (n > 1) n = 1;
+#endif
+    while (done < n) {
+        if (((a & 0xfff) > 4096 - u) || ((b & 0xfff) > 4096 - u)) {      // (two bytes in two pages)
+            const uint8_t *p = nat_rp(a, 1), *q = nat_rp(b, 1), *p1 = nat_rp(a + 1, 1), *q1 = nat_rp(b + 1, 1);
+            if (!p || !q || !p1 || !q1 || *p != *q || *p1 != *q1) break;
+            last = *q1; a += 2; b += 2; done++;
+            continue;
+        }
+        const uint8_t *p = nat_rp(a, u), *q = nat_rp(b, u);
+        if (!p || !q) break;
+        uint32_t m = (0x1000 - (a & 0xfff)) / u, mb = (0x1000 - (b & 0xfff)) / u, i = 0;        // the rounds left in both pages
+        if (m > mb) m = mb;
+        if (m > n - done) m = n - done;
+        if (by) { while (i < m && p[2 * i] == q[2 * i] && p[2 * i + 1] == q[2 * i + 1]) i++; if (i) last = q[2 * i - 1]; }
+        else { while (i < m && LD32(p + 4 * i) == LD32(q + 4 * i)) i++; if (i) last = LD32(q + 4 * (i - 1)); }
+        a += u * i; b += u * i; done += i;
+        if (i < m) break;
+    }
+    if (!done) return 0;
+    NL_R(0, a); NL_R(1, b); NL_R(2, len - u * done); NL_R(3, by ? 0 : last); NL_R(4, last); NL_R(15, f->pc);
+    NL_NZ(by ? 1 : 0); NL_CV(1, 0);                     // cmp r4, r3 with both the same; subs r2 with something left
+#ifdef ARM_NATIVE_VERIFY
+    o->k = cost * done;
+#endif
+    return cost * done;
+#else
+    (void)f; (void)budget;
+    return 0;
+#endif
+}
+
 // 0x1006AF84: fills two of the picture unit's line tables with a ramp (the egg screen's background, every frame: 128 rounds,
 // 12% of that screen). r0 picks a pair of pointers from the table at 0x10081980 (A = [+8 r0], B = [+8 r0 + 4]), r1 the
 // value, r2 the step's kind (0: + r3 / 4, 1: + r3 / 2, 3: + r3, 4: + r3 * 2, else none), r3 the step, the stacked word
@@ -4821,6 +4869,147 @@ static inline __attribute__((always_inline)) uint32_t nat_unpack6_r(const NatRom
     return 0;
 #endif
 }
+// The photo editor's filters (0x1003AC68, r0 = 1 grey, 2 negative, 3 vivid; ALBUM > EDIT > FILTERS), over the photo's 128 x
+// 128 pixels: 1.8 million instructions for grey and vivid, 0.3 million for the negative, all in one step of the game, which
+// on the board held the picture for most of a second at each press of A. Grey and vivid take each pixel through the scene
+// object's halfwords (object at [0x300004F8]: +0xD8 the pixel, +0xDA hue, +0xDC saturation, +0xDE value, +0xE4 the photo,
+// +0xE8 the result): 0x1003AABE makes hue 0..359, saturation and value of it, grey clears the saturation, vivid doubles
+// saturation and value (at most 255), 0x1003AB90 makes a pixel of them again. Here f->src is the filter and the entry the
+// head of its inner loop (reached by the blo at its end): 0x1003ACF0, 0x1003AD34, 0x1003AC84. The rounds that go round
+// again (into the next row too: 5 more), as many as fit, stopping at the head; the round that leaves the loops is the
+// code's. Stores: each pixel in its place (plain RAM the core writes directly); the object's four halfwords and the second
+// call's push (5 words below sp) as the last round leaves them; registers and flags as at the head. Declines: an IT block,
+// the budget, the object, the stack words or the pointer word not plain or meeting each other or either picture, the
+// pictures meeting, x or y outside the picture; a round whose pixels are not plain memory is left to the code. The verify
+// build does one round.
+#ifdef ARM_PAGED_MEM
+// 0x1003AABE: the hue, saturation and value of an RGB565 pixel; returns its instruction count
+static inline __attribute__((always_inline)) uint32_t fl_hsv(uint32_t px, int32_t *h, int32_t *s, int32_t *v) {
+    int32_t r = (px >> 8) & 0xf8, g = (px >> 3) & 0xfc, b = (px & 0x1f) << 3, lo, hi, q = 0;
+    uint32_t k = 12;
+    if (r < g) { lo = b < r ? b : r; k += 4; } else if (b < g) { lo = b; k += 4; } else { lo = g; k += 3; }
+    k += 4;
+    if (r > g) { hi = b > r ? b : r; k += 2; } else if (b > g) { hi = b; k += 2; } else { hi = g; k += 1; }
+    k += 3;
+    if (r == g) k += 2;
+    if (r != g || g != b) {
+        k += 2;
+        int a = 0;
+        if (r >= g) { k += 2; a = r >= b; }
+        if (a) { q = (g - b) * 60 / (hi - lo); k += 7; }
+        else {
+            k += 2; a = 0;
+            if (g >= b) { k += 2; a = g >= r; }
+            if (a) { q = (b - r) * 60 / (hi - lo) + 120; k += 8; }
+            else { q = (r - g) * 60 / (hi - lo) + 240; k += 7; }
+        }
+    }
+    k += 2;
+    if (q < 0) { q += 360; k += 2; } else { q %= 360; k += 3; }
+    k += 2;
+    *h = q; *v = hi;
+    if (hi) { *s = (hi - lo) * 255 / hi; k += 3; } else { *s = 0; k += 2; }
+    return k + 4;
+}
+// 0x1003AB90: the pixel of a hue, saturation and value; also r2 and r3 as it leaves them; returns its instruction count
+static inline __attribute__((always_inline)) uint32_t fl_rgb(int32_t h, int32_t s, int32_t v, uint32_t *px, uint32_t *r2, uint32_t *r3) {
+    int32_t lo = v - v * s / 255, d = v - lo, r, g, b;
+    uint32_t k;
+    if (h < 60) { r = v; g = lo + d * h / 60; b = lo; k = 23; }
+    else if (h < 120) { r = lo + d * (120 - h) / 60; g = v; b = lo; k = 27; }
+    else if (h < 180) { r = lo; g = v; b = lo + d * (h - 120) / 60; k = 30; }
+    else if (h < 240) { r = lo; g = lo + d * (240 - h) / 60; b = v; k = 34; }
+    else if (h < 300) { r = lo + d * (h - 240) / 60; g = lo; b = v; k = 36; }
+    else { r = v; g = lo; b = lo + d * (360 - h) / 60; k = 36; }
+    *r3 = (uint32_t)r; *r2 = (uint32_t)g & 0xfc;
+    *px = ((uint32_t)(r & 0xf8) << 8) | ((uint32_t)(g & 0xfc) << 3) | (((uint32_t)b >> 3) & 31);
+    return k + 8;
+}
+#endif
+ARM_COLD __attribute__((noinline)) static uint32_t nat_filter(const Native *f, NatOut *o, uint32_t budget) {
+    (void)o;
+#ifdef ARM_PAGED_MEM
+    const uint32_t VP = 0x300004f8u;                    // the word that points to the scene object
+    const int neg = f->src == 2;
+    uint32_t S = cpu.r[13], ob, x = neg ? cpu.r[0] : cpu.r[4], y = neg ? cpu.r[2] : cpu.r[5];
+    if (budget < 17 || cpu.itstate || x >= 0x80 || y >= 0x80) return 0;
+    uint8_t *st = 0, *op = 0; const uint8_t *or_;
+    if (neg) {
+        ob = cpu.r[3];
+        if ((ob & 3) || (ob & 0xfff) > 0xf14) return 0;
+        or_ = nat_rp(ob + 0xd8, 0x14);
+    } else {
+        const uint8_t *vp = nat_rp(VP, 4);
+        if (!vp || cpu.r[6] != VP || (S & 3) || ((S - 20) >> 12) != ((S - 1) >> 12)) return 0;
+        if (f->src == 1 && cpu.r[8]) return 0;          // (the zero grey stores)
+        ob = LD32(vp);
+        if ((ob & 3) || (ob & 0xfff) > 0xf14) return 0;
+        st = nat_wp(S - 20, 20);
+        op = nat_wp(ob + 0xd8, 0x14);
+        or_ = op;
+        if (!st || nat_ovl(ob + 0xd8, 0x14, S - 20, 20) || nat_ovl(ob + 0xd8, 0x14, VP, 4) || nat_ovl(S - 20, 20, VP, 4)) return 0;
+    }
+    if (!or_) return 0;
+    uint32_t src = LD32(or_ + 0xc), dst = LD32(or_ + 0x10);
+    if ((src & 1) || (dst & 1) || src > 0xffff0000u || dst > 0xffff0000u || nat_ovl(src, 0x8000, dst, 0x8000)) return 0;
+    if (nat_ovl(dst, 0x8000, ob + 0xd8, 0x14)) return 0;
+    if (!neg && (nat_ovl(src, 0x8000, ob + 0xd8, 0x14) || nat_ovl(src, 0x8000, S - 20, 20) || nat_ovl(dst, 0x8000, S - 20, 20) || nat_ovl(dst, 0x8000, VP, 4))) return 0;
+    uint32_t sp_ = 0xffffffffu, dp_ = 0xffffffffu; const uint8_t *s = 0; uint8_t *d = 0;     // the pages in hand
+    uint32_t k = 0, nr = 0, lx = 0, ly = 0, out = 0, r2 = 0, r3 = 0, px = 0;
+    int32_t h = 0, sa = 0, va = 0;
+#ifdef ARM_NATIVE_VERIFY
+    uint32_t nmax = 1;
+#else
+    uint32_t nmax = 0xffffffffu;
+#endif
+    while (nr < nmax) {
+        uint32_t i = x + (y << 7), sad = src + 2 * i, dad = dst + 2 * i, kr, p, q, n2 = 0, n3 = 0, endrow = x == 0x7f;
+        if (endrow && y == 0x7f) break;                 // the round that leaves the loops: the code's
+        if ((sad & ~0xfffu) != sp_) { s = nat_rp(sad & ~0xfffu, 4096); if (!s) break; sp_ = sad & ~0xfffu; }
+        if ((dad & ~0xfffu) != dp_) { d = nat_wp(dad & ~0xfffu, 4096); if (!d) break; dp_ = dad & ~0xfffu; }
+        p = LD16(s + (sad & 0xfff));
+        int32_t th = 0, ts = 0, tv = 0;
+        if (neg) {
+            q = (0xf800 - (p & 0xf800)) | (0x7c0 - (p & 0x7c0)) | (0x3f - (p & 0x3f)); kr = 17;
+        } else {
+            kr = 7 + fl_hsv(p, &th, &ts, &tv);
+            if (f->src == 1) { ts = 0; kr += 3; }
+            else { ts <<= 1; if (ts > 255) ts = 255; tv <<= 1; if (tv > 255) tv = 255; kr += 12; }
+            kr += fl_rgb(th, ts, tv, &q, &n2, &n3) + 8;
+        }
+        if (endrow) kr += 5;
+        if (kr > budget - k) break;
+#ifdef ARM_NATIVE_VERIFY
+        nat_log_w(dad, q, 2);
+#else
+        ST16(d + (dad & 0xfff), q);
+#endif
+        px = p; out = q; r2 = n2; r3 = n3; h = th; sa = ts; va = tv; lx = x; ly = y;
+        if (endrow) { x = 0; y++; } else x++;
+        k += kr; nr++;
+    }
+    (void)d;
+    if (!nr) return 0;
+    if (neg) {
+        NL_R(0, x); NL_R(1, dst); NL_R(2, y); NL_R(4, lx + (ly << 7)); NL_R(5, out); NL_R(6, 0x7c0 - (px & 0x7c0));
+    } else {
+        uint32_t w[5] = {lx, ly, VP, lx + (ly << 7), f->exit};              // 0x1003AB90's push of the last round
+        for (int i = 0; i < 5; i++) NL_ST32(st + 4 * i, S - 20 + 4 * i, w[i]);
+        NL_ST32(op, ob + 0xd8, out | (uint32_t)h << 16); NL_ST32(op + 4, ob + 0xdc, (uint32_t)sa | (uint32_t)va << 16);
+        NL_R(0, dst); NL_R(1, out); NL_R(2, r2); NL_R(3, r3); NL_R(4, x); NL_R(5, y); NL_R(7, lx + (ly << 7)); NL_R(14, f->exit);
+    }
+    NL_R(15, f->pc);
+    if (x) NL_NZ(x - 0x80); else NL_NZ(0);              // cmp x, #0x80; at a row's end cmp y, #0x80, then movs x, #0
+    NL_CV(0, 0);
+#ifdef ARM_NATIVE_VERIFY
+    o->k = k;
+#endif
+    return k;
+#else
+    (void)f; (void)budget;
+    return 0;
+#endif
+}
 // The earlier Pix (v3) only: 0x1D44, an image of 4 bits a pixel copied with the two pixels of each byte swapped (v3's
 // loader 0x2508; v3 keeps 4-bit pixels the other way round in a byte, README "A second ROM"; 31,000 instructions a call,
 // a fifth of the wake-up's catch-up frames, and in screen loads): rows of r2 pixels (r4 counts them by 2, uxth), r3 rows
@@ -5136,6 +5325,90 @@ __attribute__((noinline)) static uint32_t nat_block(const Native *f, NatOut *o, 
     return k;
 #else
     (void)f; (void)budget;
+    return 0;
+#endif
+}
+
+// Two loops over colours, a halfword each, as many rounds as fit from the loop's head (the verify build one round):
+//   NAT_PAL: the colour blocks into the picture unit's table (0x18010C2C, 256 colours a bank), every block in use after each
+//     change (0x104A), each colour through a call of 0x1004EFFA by way of the stub 0x96A0. src 0, the head 0x109E: a block of
+//     256 (its colours at r6 + 0xC, number r4, bank r8), 16 instructions a colour; src 1, the head 0x1064: a block of 16
+//     (number r5, bank 0), 17 instructions.
+//   NAT_CP16 0x11CC: ldrh r5, [r4], #2; strh r5, [r3], #2; subs r2, r2, #1; sxth r2, r2; bhs 0x11CC: a block's colours from
+//     where the game has them into the request (0x1176, the way without a fade), r2 + 1 of them.
+// A party with friends has six to eight blocks of 256: 10,000 instructions a change. The stores are the interpreter's own
+// (into plain RAM directly). Stops before a colour on a page that is not memory; declines: an IT block, an odd address, the
+// colours read and written meeting, counts and numbers the code never has here.
+#ifdef ARM_PAGED_MEM
+static uint32_t nat_put16(uint32_t s, uint32_t d, uint32_t n, uint32_t *last) {         // n halfwords from s to d: how many
+    uint32_t done = 0;                                                                  // went, *last the last of them
+    while (done < n) {
+        uint32_t a = s + 2 * done, b = d + 2 * done, m = (0x1000 - (a & 0xfff)) / 2, mb = (0x1000 - (b & 0xfff)) / 2;
+        if (m > mb) m = mb;
+        if (m > n - done) m = n - done;
+        uint8_t *q = 0;
+        const uint8_t *p = nat_rp(a, 2 * m);
+        int mode = p ? nat_dmode(b & ~0xfffu, &q) : 0;
+        if (!mode) break;
+#ifdef ARM_NATIVE_VERIFY
+        m = 1; nat_log_w(b, LD16(p), 2);
+#else
+        if (mode == 2) memcpy(q + (b & 0xfff), p, 2 * m);
+        else { m = 1; wr16(b, LD16(p)); }               // (the page may exist or be plain now: look again)
+#endif
+        *last = LD16(p + 2 * (m - 1)); done += m;
+    }
+    return done;
+}
+#endif
+static uint32_t nat_pal(const Native *f, NatOut *o, uint32_t budget) {
+    (void)o;
+#ifdef ARM_PAGED_MEM
+    const uint32_t T = 0x18010c2cu, sm = f->src, cost = sm ? 17 : 16, lim = sm ? 16 : 256;
+    uint32_t r4 = cpu.r[4], n = budget / cost, v = 0, i = sm ? 16 * cpu.r[5] + r4 : r4, bank = sm ? 0 : (cpu.r[8] & 0xff) << 9;
+    uint32_t s = cpu.r[6] + 0xc + 2 * r4, d = T + 2 * i + bank;
+    if (cpu.itstate || r4 >= lim || (sm && cpu.r[5] > 15) || (s & 1)) return 0;
+    if (n > lim - r4) n = lim - r4;
+#ifdef ARM_NATIVE_VERIFY
+    if (n > 1) n = 1;
+#endif
+    if (!n || nat_ovl(s, 2 * n, d, 2 * n)) return 0;
+    if (!(n = nat_put16(s, d, n, &v))) return 0;
+    uint32_t l = T + 2 * (i + n - 1), k = cost * n;
+    r4 += n;
+    NL_R(0, l + bank); NL_R(1, l); NL_R(2, v); NL_R(3, T); NL_R(4, r4); NL_R(12, 0x1004effbu); NL_R(14, sm ? 0x1077u : 0x10afu);
+    NL_NZ(sm ? r4 - 16 : r4 - 255); NL_CV(r4 >= (sm ? 16u : 255u), 0);
+    NL_R(15, r4 < lim ? f->pc : f->exit);
+#ifdef ARM_NATIVE_VERIFY
+    o->k = k;
+#endif
+    return k;
+#else
+    (void)f; (void)budget;
+    return 0;
+#endif
+}
+static uint32_t nat_cp16(NatOut *o, uint32_t budget) {
+    (void)o;
+#ifdef ARM_PAGED_MEM
+    uint32_t left_ = cpu.r[2], s = cpu.r[4], d = cpu.r[3], n = budget / 5, v = 0;
+    if (cpu.itstate || left_ > 0x7fff || ((s | d) & 1)) return 0;
+    if (n > left_ + 1) n = left_ + 1;
+#ifdef ARM_NATIVE_VERIFY
+    if (n > 1) n = 1;
+#endif
+    if (!n || nat_ovl(s, 2 * n, d, 2 * n)) return 0;
+    if (!(n = nat_put16(s, d, n, &v))) return 0;
+    left_ -= n;                                         // (0xFFFFFFFF, C clear, after the last)
+    NL_R(2, left_); NL_R(3, d + 2 * n); NL_R(4, s + 2 * n); NL_R(5, v);
+    NL_NZ(left_); NL_CV(left_ != 0xffffffffu, 0);
+    NL_R(15, left_ != 0xffffffffu ? 0x11ccu : 0x11dau);
+#ifdef ARM_NATIVE_VERIFY
+    o->k = 5 * n;
+#endif
+    return 5 * n;
+#else
+    (void)budget;
     return 0;
 #endif
 }
@@ -6177,6 +6450,10 @@ static int native_compute(const Native *f, NatOut *o, uint32_t budget) {
     case NAT_RDBACK: ok = nat_rdback(o, budget) != 0; break;
     case NAT_PREAD: ok = nat_pread(o, budget) != 0; break;
     case NAT_UNPACK6: ok = nat_unpack6(o, budget) != 0; break;
+    case NAT_FILTER: ok = nat_filter(f, o, budget) != 0; break;
+    case NAT_WCMP: ok = nat_wcmp(f, o, budget) != 0; break;
+    case NAT_PAL: ok = nat_pal(f, o, budget) != 0; break;
+    case NAT_CP16: ok = nat_cp16(o, budget) != 0; break;
     case NAT_TASKSWITCH3: ok = nat_taskswitch3(o, budget) != 0; break;
     case NAT_TICK3: ok = nat_tick3(o, budget) != 0; break;
     case NAT_CRC16_3: ok = nat_crc16_3(o, budget, f->src) != 0; break;
@@ -6349,6 +6626,10 @@ static uint32_t native_run(const Native *f, uint32_t budget, uint64_t now) {
     case NAT_RDBACK: k = nat_rdback(0, budget); break;
     case NAT_PREAD: k = nat_pread(0, budget); break;
     case NAT_UNPACK6: k = nat_unpack6(0, budget); break;
+    case NAT_FILTER: k = nat_filter(f, 0, budget); break;
+    case NAT_WCMP: k = nat_wcmp(f, 0, budget); break;
+    case NAT_PAL: k = nat_pal(f, 0, budget); break;
+    case NAT_CP16: k = nat_cp16(0, budget); break;
     case NAT_TICK3: k = nat_tick3(0, budget); break;
     case NAT_TASKSWITCH3: k = nat_taskswitch3(0, budget); break;
     case NAT_CRC16_3: k = nat_crc16_3(0, budget, f->src); break;
@@ -6490,10 +6771,19 @@ int arm_natives_pix_party(void) {
         {0x10047bd6, NAT_RDBACK, 0, 0, 0, 0, 0, 0},             // the shutter's read-back of the panel (0x10047B8C): pixels
         {0x100150b8, NAT_PREAD, 0, 0, 0, 0, 0, 0},              // the cooking scene reading a food photo (0x10014EF2): pixels
         {0x00001c74, NAT_UNPACK6, 0, 0, 0, 0, 0, 0},            // 6-bit pixels unpacked to bytes (0x1C68): rounds of four
+        {0x00007842, NAT_WCMP, 0, 0, 0, 0, 0, 0},               // memcmp (0x7838): words
+        {0x00007870, NAT_WCMP, 1, 0, 0, 0, 0, 0},               //   and bytes
+        {0x0000109e, NAT_PAL, 0, 0, 0, 0, 0, 0x10b4},           // the colour blocks into the picture unit (0x104A): of 256
+        {0x00001064, NAT_PAL, 1, 0, 0, 0, 0, 0x107c},           //   of 16
+        {0x000011cc, NAT_CP16, 0, 0, 0, 0, 0, 0},               // a block's colours into the request (0x1176)
+        {0x1003acf0, NAT_FILTER, 1, 0, 0, 0, 0, 0x1003ad0f},    // the photo editor's filters (0x1003AC68): grey
+        {0x1003ad34, NAT_FILTER, 2, 0, 0, 0, 0, 0},             //   negative
+        {0x1003ac84, NAT_FILTER, 3, 0, 0, 0, 0, 0x1003acb9},    //   vivid
         {0x10047d14, NAT_MWAIT, 0, 0, 0, 0, 0, 0},              // the clock switch (0x10047CF8): the jingle's end, the watchdog fed
         {0x10047d28, NAT_VBWAIT, 1, 0, 0, 0, 0, 0},             //   then the display's blanking bit: while it is set
         {0x10047d30, NAT_VBWAIT, 0, 0, 0, 0, 0, 0},             //   and while it is clear
     };
+    _Static_assert(sizeof tab / sizeof tab[0] + 2 <= NAT_MAX, "no room left for the QR hook's two entries: raise NAT_MAX");
     nnat = 0;
     for (unsigned i = 0; i < sizeof tab / sizeof tab[0] && nnat < NAT_MAX; i++) {
         natives[nnat++] = tab[i];
@@ -6564,6 +6854,7 @@ int arm_natives_pix_v3(void) {
         {0x00000d4a, NAT_VBWAIT3, 1, 0, 0, 0, 0, 0},            //   the blanking bit while set (0x10047D28)
         {0x00000d52, NAT_VBWAIT3, 0, 0, 0, 0, 0, 0},            //   and while clear (0x10047D30)
     };
+    _Static_assert(sizeof tab / sizeof tab[0] + 2 <= NAT_MAX, "no room left for the QR hook's two entries: raise NAT_MAX");
     nnat = 0;
     for (unsigned i = 0; i < sizeof tab / sizeof tab[0] && nnat < NAT_MAX; i++) natives[nnat++] = tab[i];
     spec_rebuild();

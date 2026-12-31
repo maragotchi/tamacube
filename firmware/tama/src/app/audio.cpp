@@ -1,6 +1,7 @@
 #include "audio.h"
 
 #include <ESP_I2S.h>
+#include <esp_heap_caps.h>
 #include <TamaBoard.h>
 
 #include "app.h"
@@ -122,10 +123,12 @@ struct LogEntry {
   uint8_t keys;
 };
 constexpr int LOG_SIZE = 160;
-static LogEntry eventLog[LOG_SIZE];
+static LogEntry *eventLog = nullptr;  // LOG_SIZE of them, in PSRAM (audioBegin): 3 KB the radio of the board link needs inside the chip
 static volatile uint32_t eventCount = 0;
 
 static void logAdd(uint8_t kind, uint8_t on, uint8_t skipped, float hz, float duty, uint8_t keys) {
+  if (!eventLog)
+    return;
   LogEntry &l = eventLog[eventCount % LOG_SIZE];
   l = {millis(), kind, on, skipped, hz, duty, keys};
   eventCount = eventCount + 1;
@@ -361,6 +364,7 @@ static void audioTask(void *) {
 }
 
 bool audioBegin() {
+  eventLog = (LogEntry *)heap_caps_calloc(LOG_SIZE, sizeof(LogEntry), MALLOC_CAP_SPIRAM);
   volumeLevel = prefs.getUChar(VOLUME_KEY, VOLUME_DEFAULT);
   if (volumeLevel >= VOLUME_LEVELS)
     volumeLevel = VOLUME_DEFAULT;

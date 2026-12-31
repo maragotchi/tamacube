@@ -47,7 +47,7 @@ that A is the owner's left key and C the right one.
 The same ESP32-S3R8 and 16 MB flash, a 240x240 ST7789 LCD with a backlight, CST816 capacitive touch, QMI8658 motion sensor, ES8311 audio
 codec + speaker amplifier, ES7210 microphone ADC, microSD slot, USB-C. It has no power chip: the battery voltage is read on an ADC pin and a
 GPIO keeps the power on. The board build settings are the same, with `-DTAMA_BOARD_LCD154` added (`python tools/build.py --board lcd154`).
-It runs the Tamagotchi and Meets / On apps; the Smart and Pix apps are not made for it.
+It runs the same four apps.
 
 | Function | Pins |
 |---|---|

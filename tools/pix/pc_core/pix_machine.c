@@ -331,6 +331,7 @@ int pix_init(const PixHost *host, uint8_t *boot, int64_t seconds) {
     pix_state_mem = (PixState *)host->state;
 #endif
     memset(&M, 0, sizeof M);
+    hw_camera_set(0, 0);
     H = *host;
     started = 1;
     M.boot = boot;
@@ -370,6 +371,43 @@ uint32_t pix_rom_id(void) { return M.rom_id; }
 int pix_rom(void) { return M.rom_id == PIX_ROM_ID_PARTY ? PIX_ROM_PARTY : M.rom_id == PIX_ROM_ID_V3 ? PIX_ROM_V3 : PIX_ROM_UNKNOWN; }
 uint32_t pix_idle_loop(void) { return rom_info() ? rom_info()->idle_loop : IDLE_LOOP; }
 
+// Where the Pix Party looks at its shutter (README "When the shutter works"). A scene keeps the address of its object at a fixed place:
+// the object's +2 is the part of the scene that runs, its +6 that part's step. Each camera view has one step in which it waits for the
+// shutter and for C; from the first to the last step given here it is that view, starting or saving, and takes no button.
+static const struct { uint32_t scene; uint16_t part, first, step, last; int8_t kind; } views[] = {
+    {0x300004fcu, 2000, 0, 3, 6, PIX_PHOTO_VIEW},           // CAMERA > TAKE PHOTO > OUTSIDE
+    {0x30000504u, 2000, 0, 1, 2, PIX_PHOTO_VIEW},           // CAMERA > TAKE PHOTO > INSIDE
+    {0x300003acu, 2000, 0, 1, 2, PIX_PHOTO_VIEW},           // a party's PHOTO > INSIDE
+    {0x300003a0u, 2000, 0, 12, 14, PIX_PHOTO_VIEW},         // a party's COOK
+    {0x300000bcu, 2000, 100, 101, 105, PIX_PHOTO_VIEW},     // FEED > COOK
+    {0x30000350u, 3000, 0, 5, 5, PIX_PHOTO_VIEW},           // (read in the code, not met in play)
+    {0x300004dcu, 1000, 6, 6, 6, PIX_PHOTO_FIRST},          // set-up: the picture of the owner
+    {0x300000d8u, 5000, 3, 3, 3, PIX_PHOTO_KEYS},           // (read in the code, not met in play: A, B and slides do something there)
+};
+#define PARTY_MANAGER 0x300013f0u       // the scene manager: +8 its step (1 = a scene runs), +0x30 the scene allows a photo of the screen
+#define PARTY_PHOTOS 0x300020d0u        // photos in the album; 100 fill it
+
+static uint32_t ram_word(uint32_t a, uint32_t n) {
+    uint8_t b[4] = {0};
+    return mem_read(a, b, n) ? 0 : b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+int pix_photo(void) {
+    if (M.rom_id != PIX_ROM_ID_PARTY) return PIX_PHOTO_UNKNOWN;
+    if (!M.power_on) return PIX_PHOTO_NO;
+    for (unsigned i = 0; i < sizeof views / sizeof views[0]; i++) {
+        uint32_t scene = ram_word(views[i].scene, 4);
+        if (scene < 0x30000000u || scene >= 0x30800000u) continue;
+        uint32_t part = ram_word(scene + 2, 2), step = ram_word(scene + 6, 2);
+        if (!i && (part == 0 || part == 3000)) return PIX_PHOTO_BUSY;      // OUTSIDE saves its photo in a part of its own
+        if (part != views[i].part || step < views[i].first || step > views[i].last) continue;
+        return step == views[i].step ? views[i].kind : PIX_PHOTO_BUSY;
+    }
+    return ram_word(PARTY_MANAGER + 8, 2) == 1 && ram_word(PARTY_MANAGER + 0x30, 2) && ram_word(PARTY_PHOTOS, 4) < 100 ? PIX_PHOTO_ICON : PIX_PHOTO_NO;
+}
+
+int pix_scene_over(void) { return M.rom_id == PIX_ROM_ID_PARTY && M.power_on && ram_word(PARTY_MANAGER + 8, 2) != 1; }
+
 void pix_drop_cache_ram(int drop) { M.drop_cache_ram = drop != 0; }
 void pix_camera_fps(int fps) { hw_camera_fps(fps); }
 void pix_qr_host(int on) { qr_host = on != 0; idle_apply(); }
@@ -377,7 +415,8 @@ int pix_qr_give(const uint8_t *payload, uint32_t n) { return arm_qr_give(payload
 int pix_qr_waiting(void) { return arm_qr_waiting(); }
 
 void pix_buttons(unsigned mask) { M.down = mask & 7; M.shutter = (mask & PIX_SHUTTER) != 0; }
-void pix_set_camera(const uint8_t *yuyv) { M.camera = yuyv; }
+void pix_set_camera(const uint8_t *yuyv) { hw_camera_set(yuyv, 0); }
+void pix_set_camera_line(const uint8_t *yuyv, uint32_t bytes) { hw_camera_set(yuyv, bytes); }
 void pix_set_adc(int channel, int level) { if (channel >= 0 && channel < 8) M.adc_level[channel] = (uint16_t)(level & 0x3ff); }
 int pix_power(void) { return M.power_on; }
 int64_t pix_clock(void) { return M.clock; }

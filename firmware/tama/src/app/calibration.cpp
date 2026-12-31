@@ -14,34 +14,6 @@ constexpr uint16_t COLOUR_INK = MENU_ON_ACCENT;  // the menus' colours (board_me
 #define COLOUR_TARGET MENU_ACCENT  // (the Menu colour setting: read when it is drawn)
 #define COLOUR_SAVE MENU_ACCENT
 
-// Least squares fit of v = a*rx + b*ry + c over n points (solved by Cramer's rule). False when the points are degenerate.
-static bool fitPlane(const float *rx, const float *ry, const float *v, int n, float *out) {
-  double S[3][3] = {}, B[3] = {};
-  for (int i = 0; i < n; i++) {
-    const double r[3] = {rx[i], ry[i], 1};
-    for (int a = 0; a < 3; a++) {
-      B[a] += r[a] * v[i];
-      for (int b = 0; b < 3; b++)
-        S[a][b] += r[a] * r[b];
-    }
-  }
-  auto det3 = [](double m[3][3]) {
-    return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
-           m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-  };
-  const double D = det3(S);
-  if (fabs(D) < 1e-9)
-    return false;
-  for (int k = 0; k < 3; k++) {
-    double M[3][3];
-    memcpy(M, S, sizeof M);
-    for (int a = 0; a < 3; a++)
-      M[a][k] = B[a];
-    out[k] = det3(M) / D;
-  }
-  return true;
-}
-
 static bool cancelled() {
   if (buttonsNow() & KEY_C)
     return true;
@@ -158,29 +130,18 @@ bool calibrationRun(uint16_t *given, bool firstRun) {
   touchGetCalibration(original);
   bool saved = false;
   for (bool done = false; !done;) {
-    float rx[4], ry[4], gx[4], gy[4];
+    int raw[4][2] = {};
     bool ok = true;
     for (int i = 0; i < 4 && ok; i++) {
       showTarget(canvas, POINTS[i][0], POINTS[i][1], i + 1);
-      int x, y;
-      ok = tapRaw(&x, &y);
-      rx[i] = x;
-      ry[i] = y;
-      gx[i] = POINTS[i][0];
-      gy[i] = POINTS[i][1];
-      Serial.printf("[touch] cal %d: raw %d,%d -> %d,%d\n", i + 1, x, y, POINTS[i][0], POINTS[i][1]);
+      ok = tapRaw(&raw[i][0], &raw[i][1]);
+      Serial.printf("[touch] cal %d: raw %d,%d -> %d,%d\n", i + 1, raw[i][0], raw[i][1], POINTS[i][0], POINTS[i][1]);
     }
     if (!ok)
       break;  // cancelled: keep whatever was there
-    float fit[6];
-    if (!fitPlane(rx, ry, gx, 4, fit) || !fitPlane(rx, ry, gy, 4, fit + 3))
+    float fit[6], worst;
+    if (!touchFitCalibration(raw, POINTS, fit, &worst))
       continue;
-    float worst = 0;
-    for (int i = 0; i < 4; i++) {
-      const float ex = fit[0] * rx[i] + fit[1] * ry[i] + fit[2] - gx[i],
-                  ey = fit[3] * rx[i] + fit[4] * ry[i] + fit[5] - gy[i];
-      worst = max(worst, sqrtf(ex * ex + ey * ey));
-    }
     Serial.printf("[touch] fit error %.1f px\n", worst);
     if (worst > MAX_FIT_ERROR_PX)
       continue;

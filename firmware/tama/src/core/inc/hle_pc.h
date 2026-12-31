@@ -312,6 +312,16 @@ static inline int hlepc_job_here(const Emu *e)
            hlepc_job.x0 == (e->r[8] & 0xFF) && hlepc_job.x1 == (e->r[9] & 0xFF);
 }
 
+/* The game is part-way through a FLUSH of its own: its picture buffer must be left alone. */
+int hlepc_drawing(const Emu *e) { return hlepc_job_here(e); }
+
+/* Finds where this game keeps its picture list without waiting for its next drawing (hlepc_get_cfg has it then). 0: not one of the games. */
+int hlepc_find(Emu *e)
+{
+    return hlepc_is_hexa(e) ? hlepc_code_ok(e->a0ram, HLEPC_BASE_HEXA)
+                            : hlepc_code_ok(e->a0ram, HLEPC_BASE_NEW) || hlepc_code_ok(e->a0ram, HLEPC_BASE_OLD);
+}
+
 /* The real routine takes up to a third of a second for a scene, and the handheld's interrupts (its sound) run all through it.
  * Done in one go here, the whole of that work held the emulator's clock still for as long as the board needed for it (a note
  * that was playing was held: the last note of the confirm jingle, 23 ms long, came out 56 to 70 ms long on 2026-11-19). So,

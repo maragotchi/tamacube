@@ -3,15 +3,18 @@
     python tools/build.py            build every app
     python tools/build.py tama       only the Tamagotchi app
     python tools/build.py smart      only the Tamagotchi Smart app
+    python tools/build.py smart --speed-files
+                                     the Smart app with the code generated from your own dump (tools/smart/README.md): it stays in
+                                     build/smart_speed and is not copied to prebuilt/, as it is not to be published
     python tools/build.py pix        only the Tamagotchi Pix app (copies its core from tools/pix/pc_core first)
     python tools/build.py --setup    also install the ESP32 core and the display library if they are missing
     python tools/build.py tama --board devkit
                                      the breadboard test unit (ESP32-S3 dev board + 1.8" ST7735, see board_pins.h); its files go to
                                      prebuilt/devkit/ and the release in prebuilt/ and web/ is left alone
     python tools/build.py --board lcd154
-                                     the Touch-LCD-1.54: its Tamagotchi and Meets / On apps (or one of them: tama, meets). The builds are
-                                     in build/tama_lcd154 and build/meets_lcd154 (tools/webapp_release.py reads them there), the files
-                                     for install.py in prebuilt/lcd154/; the 2.16's are left alone
+                                     every app for the Touch-LCD-1.54 (or one of them). The builds are in build/<app>_lcd154
+                                     (tools/webapp_release.py reads them there), the files for install.py in prebuilt/lcd154/; the
+                                     2.16's are left alone
 
 Each image is checked against the size of its slot in the partition table (arduino-cli does not know the slots of a custom table).
 
@@ -44,7 +47,6 @@ APP_SKETCH = {"meets": "tama"}  # app -> the sketch folder it is built from, whe
 APP_FLAGS = {"meets": " -DTAMA_APP_MEETS"}
 BOARD_FLAGS = {"devkit": " -DTAMA_BOARD_DEVKIT", "lcd154": " -DTAMA_BOARD_LCD154"}  # (the 2.16 needs none)
 BOARD_BUILDS = {"waveshare": "%s", "devkit": "%s-devkit", "lcd154": "%s_lcd154"}  # an app's folder in build/
-LCD154_APPS = ["tama", "meets"]  # the Smart and Pix apps are the 2.16's only
 
 
 def read_partitions(path):
@@ -134,13 +136,28 @@ def sync_pix_core():
         len(sources), ", ".join(f for f in sources if f.endswith(".c") and f not in PIX_CORE_INCLUDED_ONLY)))
 
 
-def build(app, board="waveshare"):
+def version():
+    return open(os.path.join(FIRMWARE, "tama", "src", "app", "version.h")).read().split('"')[1]
+
+
+SMART_OWN, SMART_SPEED = b"code: own\0", b"code: with speed files"  # which kind a Smart build is (firmware/smart/src/core/smart_machine.c)
+
+
+def build(app, board="waveshare", speed_files=False):
     sketch = os.path.join(FIRMWARE, APP_SKETCH.get(app, app))
-    out = os.path.join(BUILD, BOARD_BUILDS[board] % app)
+    out = os.path.join(BUILD, BOARD_BUILDS[board] % app + ("_speed" if speed_files else ""))
     flags = FLAGS + APP_FLAGS.get(app, "") + BOARD_FLAGS.get(board, "")
+    if app in ("smart", "pix"):  # their Settings page says it too (board_app_menu.h)
+        flags += " -DTAMACUBE_VERSION=" + version()
+    if app == "smart" and not speed_files:
+        flags += " -DSMART_NO_TR"
+    home = os.path.expanduser("~")
+    if " " not in home:  # the names of source files in the app's error messages: without your user folder
+        flags += " -fmacro-prefix-map=%s=~" % home
     extra = []
-    if os.path.exists(os.path.join(sketch, "hot.ld")):  # code placed in internal instruction RAM (smart: the translated firmware; pix: the ARM interpreter)
-        extra = ["--build-property", "compiler.c.elf.extra_flags=-Wl,-T,%s" % os.path.join(sketch, "hot.ld").replace("\\", "/")]
+    for script in ("hot.ld", "hot_%s.ld" % board):  # code placed in internal instruction RAM (smart: the interpreter; pix: the ARM interpreter; test unit: the Meets core)
+        if os.path.exists(os.path.join(sketch, script)):
+            extra = ["--build-property", "compiler.c.elf.extra_flags=-Wl,-T,%s" % os.path.join(sketch, script).replace("\\", "/")]
     start = time.time()
     cli("compile", "--fqbn", FQBN, "--libraries", os.path.join(FIRMWARE, "libraries"), "--build-path", out,
         "--build-property", "build.extra_flags=" + flags, "--build-property", "compiler.optimization_flags=-Os", *extra, sketch)
@@ -160,6 +177,10 @@ def build_into(folder, apps, all_apps, board):
         image = os.path.join(out, "%s.ino.%s" % (APP_SKETCH.get(app, app), "bin"))
         size, slot = os.path.getsize(image), int(SLOTS[app], 0)
         print("%s: %d bytes of its %d-byte slot (%.0f%%, %d left)" % (app, size, slot, 100.0 * size / slot, slot - size))
+        if app == "smart":
+            data = open(image, "rb").read()
+            if SMART_SPEED in data or SMART_OWN not in data:
+                sys.exit("This Smart build has code generated from a dump in it: not copied.")
         if size > slot:  # not copied: the folder keeps the last image that fits
             sys.exit("%s.bin is %d bytes too big for its slot %s (%s bytes)." % (app, size - slot, APP_PARTITIONS[app], SLOTS[app]))
         shutil.copy(image, os.path.join(folder, "%s.bin" % app))
@@ -170,9 +191,8 @@ def build_into(folder, apps, all_apps, board):
         path = os.path.join(folder, name)
         if os.path.exists(path):
             files[name] = {"bytes": os.path.getsize(path), "md5": md5(path)}
-    version = open(os.path.join(FIRMWARE, "tama", "src", "app", "version.h")).read().split('"')[1]
     places = ["bootloader", "partitions", *all_apps]
-    manifest = {"version": version, "built": time.strftime("%Y-%m-%d %H:%M"), "offsets": {k: OFFSETS[k] for k in places},
+    manifest = {"version": version(), "built": time.strftime("%Y-%m-%d %H:%M"), "offsets": {k: OFFSETS[k] for k in places},
                 "slots": {k: SLOTS[k] for k in all_apps}, "files": files}
     with open(manifest_path, "w") as f:
         json.dump(manifest, f, indent=2)
@@ -181,12 +201,11 @@ def build_into(folder, apps, all_apps, board):
 
 
 def publish_web(manifest):
-    """Copies the release the web page offers into web/firmware/. The Smart app stays out: it contains code generated from a Smart dump."""
+    """Copies the release the web page offers into web/firmware/."""
     os.makedirs(WEB_FIRMWARE, exist_ok=True)
-    public = dict(manifest, files={k: v for k, v in manifest["files"].items() if k != "smart.bin"})
+    public = manifest
     for name in public["files"]:
         shutil.copy(os.path.join(PREBUILT, name), os.path.join(WEB_FIRMWARE, name))
-    public["offsets"] = {k: v for k, v in manifest["offsets"].items() if k != "smart"}
     with open(os.path.join(WEB_FIRMWARE, "manifest.json"), "w") as f:
         json.dump(public, f, indent=2)
     print("web/firmware/ holds release", public["version"])
@@ -197,6 +216,7 @@ def main():
     ap.add_argument("app", nargs="?", default="all", choices=["all", *APPS])
     ap.add_argument("--setup", action="store_true")
     ap.add_argument("--board", default="waveshare", choices=["waveshare", "devkit", "lcd154"])
+    ap.add_argument("--speed-files", action="store_true", help="the Smart app with your own generated files; stays in build/smart_speed")
     ap.add_argument("--sync-pix-core", action="store_true", help="only copy the Pix core into firmware/pix, build nothing")
     args = ap.parse_args()
     if args.board == "devkit":
@@ -209,8 +229,6 @@ def main():
             shutil.copy(os.path.join(out, src), os.path.join(dest, name))
         print("prebuilt/devkit/ holds the test unit's firmware (flash: bootloader 0x0, partitions 0x8000, tama 0x10000)")
         return
-    if args.board == "lcd154" and args.app not in ("all", *LCD154_APPS):
-        sys.exit("The %s app is not made for the Touch-LCD-1.54: python tools/build.py tama --board lcd154 (or meets)" % args.app)
 
     sketches = [a for a in APPS if a not in APP_SKETCH]
     first = open(os.path.join(FIRMWARE, sketches[0], "partitions.csv")).read()
@@ -220,14 +238,16 @@ def main():
     if args.setup:
         setup()
     if args.board == "lcd154":
-        build_into(os.path.join(PREBUILT, "lcd154"), LCD154_APPS if args.app == "all" else [args.app], LCD154_APPS, "lcd154")
+        if args.app in ("all", "pix"):
+            sync_pix_core()
+        build_into(os.path.join(PREBUILT, "lcd154"), list(APPS) if args.app == "all" else [args.app], APPS, "lcd154")
         return
     apps = list(APPS) if args.app == "all" else [args.app]
-    if "smart" in apps and not os.path.exists(os.path.join(FIRMWARE, "smart", "src", "core", "smart_tr_gen.h")):
-        if args.app == "smart":
-            sys.exit("The Smart app needs the code generated from the Smart firmware (see tools/smart/README.md).")
-        print("Skipping the Smart app: its generated code is missing (see tools/smart/README.md).")
-        apps.remove("smart")
+    if args.speed_files:
+        if args.app != "smart" or not os.path.exists(os.path.join(FIRMWARE, "smart", "src", "core", "smart_tr_gen.h")):
+            sys.exit("--speed-files builds only the Smart app, with the files made from your own dump (tools/smart/README.md).")
+        print("built, not to be published:", os.path.join(build("smart", speed_files=True), "smart.ino.bin"))
+        return
     if args.sync_pix_core:  # only the copy of the Pix core (for building by hand)
         sync_pix_core()
         return

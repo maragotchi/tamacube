@@ -21,6 +21,8 @@ bool snapshotLoad();
 void snapshotBegin();  // starts writing a new slot; does nothing when a write is already running
 void snapshotStep();   // does the next flash operation of a running write
 bool snapshotBusy();
+bool snapshotMayWait();  // the next step stops the game for a moment and may as well come later. Not while the state is packed (that is
+                         // quick), nor once the only slot this ROM has is being written (until that is done it has no saved state)
 void snapshotWipe();  // forgets this ROM's saved game
 
 // Begin + step until the write has finished or `timeoutMs` has passed (used before a restart or power-off).

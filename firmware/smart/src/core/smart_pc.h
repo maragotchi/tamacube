@@ -70,11 +70,47 @@ static __attribute__((noinline)) void adc_set(void)
     if (p && p < 1000) p = 1000;
     if (p != adc_period) { adc_period = p; adc_next = last_cycles + p; }
 }
-/* I2C master at 0x78c0..0x78c6 talking to the real-time clock chip (7-bit slave 0x30). The firmware: write session = [reg pointer][data...], read session = bytes from the pointer, auto-increment.
- * The time lives in regs 0x28..0x2d as six nibbles of a 24-bit seconds counter (reg 0x28 high nibble = bits 0-3, reg 0x29 low nibble = bits 4-7, 0x2a high = bits 8-11, 0x2b low = 12-15, 0x2c high = 16-19, 0x2d low = 20-23); reg 0x27 reads xF (clock valid). */
+/* The motion sensor: an ST LIS2DH or one of its copies, address 0x30 on the I2C master at 0x78c0..0x78c6. A write session is the number of a
+ * register and the bytes for it and the ones after it, a read session the bytes from the register chosen last (its bit 7 = "step on by yourself").
+ * What the firmware uses of it:
+ *   0x20  readings a second in the upper half (0 = off, 3 = 25, 4 = 50)        0x23  bits 4-5: what the largest number stands for (2, 4, 8, 16 g)
+ *   0x22  when its interrupt line (IRQ2, 0x78a0 bit 0) rises: 0x04 the FIFO has reached its mark, 0x10 there is a new reading
+ *   0x24  bit 6: the FIFO is on                0x2e  the FIFO: bits 6-7 its mode (0 empties it), bits 0-4 its mark
+ *   0x27  bits 0-3: a new reading              0x28..0x2d  x, y, z: 16 bits each, low byte first
+ * It does two things with it. It counts steps (0x078ae4): 50 readings a second into the FIFO, and twice a second an interrupt and 25 readings
+ * out of it; the day's steps are in [0x04a0]. And it takes single readings, 25 a second (0x078949), for the two games that are played by shaking, Shake to
+ * Wash and Groove, and for the factory's own test. Both only look at how strong the movement is, not at its direction.
+ * (Until 24 December 2026 this was taken for a clock chip: those games got the time for a reading, and nobody could win them.)
+ * The readings come from the host: sm_motion() in smart_lib.h. While it sends none (no sensor, or the screen is off) this one stands still: no
+ * interrupts, no new readings, so a sleeping game is not woken for nothing. */
 static struct { int arm, started, mode, nb; uint8_t reg; uint8_t regs[256]; } i2c;
-static double rtc_base = 0;                                   /* counter value at SM_NOWSEC = 0 (set when the firmware writes the time; the host keeps it across restarts with sm_rtc_set_counter) */
-static UNSP_HOT uint32_t rtc_counter(UnspCore *c) { double t = rtc_base + SM_NOWSEC(c); return t < 0 ? 0 : ((uint32_t)t) & 0xffffff; }   /* the same time base it is set with (the wall clock on the ESP32) */
+static double state_spare = 0;                                /* in the saved state, where that clock's counter was: so that older saves still load */
+static uint64_t motion_period = 0, motion_next = 0;           /* cycles from one reading to the next (0 = the sensor is off), and when the next one is due */
+static volatile int16_t motion_now[3];                        /* what the host's sensor says, 4096 = 1 g; written by another task ... */
+static volatile uint8_t motion_fed = 0;                       /* ... which also says whether it does */
+static struct { int16_t out[3], fifo[32][3]; uint8_t fresh, first, count; } motion;     /* the last reading, not fetched yet; the FIFO */
+static __attribute__((noinline)) void motion_set(void)        /* from its registers: after a write to them, and after a saved state */
+{
+    static const uint16_t rates[8] = { 0, 1, 10, 25, 50, 100, 200, 400 }; const unsigned r = i2c.regs[0x20] >> 4, hz = rates[r & 7];
+    const uint64_t p = hz && r < 8 ? (uint64_t)(cpu_hz / hz) : 0;
+    if (p != motion_period) { motion_period = p; motion_next = last_cycles + p; }
+    if (!(i2c.regs[0x24] & 0x40) || !(i2c.regs[0x2e] & 0xc0)) motion.count = 0;
+}
+static __attribute__((noinline)) void motion_tick(void)       /* a reading is due */
+{
+    const int range = (i2c.regs[0x23] >> 4) & 3;
+    for (int k = 0; k < 3; k++) {
+        int v = motion_now[k];
+        if (shake_on) { static const int8_t wave[12] = { 0, 50, 87, 100, 87, 50, 0, -50, -87, -100, -87, -50 }; const int w = wave[(uint64_t)((double)last_cycles / cpu_hz * 48.0) % 12] * 90; v = k == 0 ? w : k == 1 ? w / 2 : 4096; }   /* the PC player's S key: shaken 4 times a second, 2.2 g */
+        v = v * 4 >> range; motion.out[k] = (int16_t)((v > 32767 ? 32767 : v < -32768 ? -32768 : v) & ~15);
+    }
+    motion.fresh = 1;
+    if ((i2c.regs[0x24] & 0x40) && (i2c.regs[0x2e] & 0xc0)) {
+        if (motion.count >= 32) return;                       /* full: it waits to be read */
+        memcpy(motion.fifo[(motion.first + motion.count++) & 31], motion.out, sizeof motion.out);
+        if (motion.count == (i2c.regs[0x2e] & 0x1f) && (i2c.regs[0x22] & 0x04)) io[0x8a0] |= 0x0001;
+    } else if (i2c.regs[0x22] & 0x10) io[0x8a0] |= 0x0001;
+}
 /* storage log (diagnostics, the host's serial 'N' / 'n'): the game's flash-chip commands (not its status reads) and its DMA transfers
  * into anything but RAM, palette and sprites (into the chip's registers, or above 0x9000 where nothing is written) */
 typedef struct { uint8_t kind, b; uint16_t pad; uint32_t x, y, z, pc; } IoLog;
@@ -85,34 +121,20 @@ static __attribute__((noinline)) void io2_note(UnspCore *c, int kind, unsigned b
     io2_left--; IoLog *e = &iolog2[io2_w++ % io2_n];
     e->kind = (uint8_t)kind; e->b = (uint8_t)b; e->x = x; e->y = y; e->z = z; e->pc = unsp_lpc(c);
 }
-static UNSP_HOT uint8_t rtc_read_reg(UnspCore *c, uint8_t r)
+static __attribute__((noinline)) uint8_t motion_read(uint8_t reg)
 {
-    uint32_t n = rtc_counter(c);
-    switch (r) {
-    case 0x27: return 0x0f;
-    case 0x28: return (uint8_t)(((n >> 0) & 0xf) << 4) | 0x0f;
-    case 0x29: return (uint8_t)((n >> 4) & 0xf);
-    case 0x2a: return (uint8_t)(((n >> 8) & 0xf) << 4) | 0x0f;
-    case 0x2b: return (uint8_t)((n >> 12) & 0xf);
-    case 0x2c: return (uint8_t)(((n >> 16) & 0xf) << 4) | 0x0f;
-    case 0x2d: return (uint8_t)((n >> 20) & 0xf);
-    case 0xa8: case 0xa9: case 0xaa: case 0xab: case 0xac: case 0xad: {                 /* the motion sensor on the same bus: 3 axes x 16 bit, little endian; at rest only gravity on z */
-        int axis = (r - 0xa8) >> 1; int16_t val = axis == 2 ? 0x1000 : 0;
-        if (shake_on) { static uint32_t xs = 2463534242u; xs ^= xs << 13; xs ^= xs >> 17; xs ^= xs << 5; val = (int16_t)((int)(xs % 0x6000) - 0x3000); }
-        if (r & 1) { return (uint8_t)((uint16_t)val >> 8); } else return (uint8_t)(val & 0xff); }
-    default: return i2c.regs[r];
-    }
+    const uint8_t r = reg & 0x7f;
+    if (r == 0x27) return motion.fresh ? 0x0f : 0x00;
+    if (r == 0x2f) return (uint8_t)(motion.count | (motion.count ? 0 : 0x20) | (motion.count >= (i2c.regs[0x2e] & 0x1f) ? 0x80 : 0));
+    if (r < 0x28 || r > 0x2d) return i2c.regs[r];
+    const uint16_t v = (uint16_t)(motion.count ? motion.fifo[motion.first] : motion.out)[(r - 0x28) >> 1];
+    if (r == 0x2d) { if (motion.count) { motion.first = (motion.first + 1) & 31; motion.count--; } else motion.fresh = 0; }      /* its last byte: on to the next reading */
+    return r & 1 ? (uint8_t)(v >> 8) : (uint8_t)v;
 }
-static UNSP_HOT void rtc_write_reg(UnspCore *c, uint8_t r, uint8_t v)
+static __attribute__((noinline)) void motion_write(uint8_t reg, uint8_t v)
 {
-    i2c.regs[r] = v;
-    if (getenv("I2CLOG")) fprintf(stderr, "  RTC write reg %02x <- %02x pc %06x instr %llu" "%c", r, v, last_pc, (unsigned long long)c->instr, 10);
-    if (r == 0x2d) {                                          /* the last nibble pair of a time set: take the whole counter */
-        uint32_t n = (i2c.regs[0x28] >> 4) | ((uint32_t)(i2c.regs[0x29] & 0xf) << 4) | ((uint32_t)(i2c.regs[0x2a] >> 4) << 8) | ((uint32_t)(i2c.regs[0x2b] & 0xf) << 12) |
-                     ((uint32_t)(i2c.regs[0x2c] >> 4) << 16) | ((uint32_t)(i2c.regs[0x2d] & 0xf) << 20);
-        rtc_base = (double)n - SM_NOWSEC(c);
-        if (getenv("I2CLOG")) fprintf(stderr, "  RTC time set: counter %06x" "%c", n, 10);
-    }
+    if (getenv("I2CLOG")) fprintf(stderr, "  motion sensor reg %02x <- %02x cycles %llu" "%c", reg, v, (unsigned long long)last_cycles, 10);
+    i2c.regs[reg & 0x7f] = v; motion_set();
 }
 /* The TamaSma Card slot. A card is an SPI NOR flash chip (1 or 2 MB; the 1996 VR card 128 KB) on the chip's SPI port, 0x7940..0x7945: a
  * byte written to 0x7942 is clocked out and the byte that came back joins a receive queue of 8, read at 0x7944; 0x7943 holds how many wait
@@ -204,7 +226,7 @@ static UNSP_HOT uint16_t io_read(UnspCore *c, uint32_t a)
     case 0x7868: if (touch_now(cur_instr) & 16) v &= ~4u; else v |= 4u; break;        /* the one real button (middle, under the screen): bit 2, active low (TOUCHES mask 16) */
     case 0x78a1: v = (uint16_t)((v & ~0x403) | ((io[0xb2] & 0x8000) ? 0x400 : 0) | ((sbus_reg[0x40] & 0x0f) ? 0x02 : 0) | ((io[0x9b3] & 0x8000) ? 0x01 : 0)); break;
     case 0x79b4: v = 0; break;                             /* the microphone's sample: silence */
-    case 0x78c3: if (i2c.started && i2c.mode == 2) { v = rtc_read_reg(c, i2c.reg++); io[i] = v; } break;
+    case 0x78c3: if (i2c.started && i2c.mode == 2) { v = motion_read(i2c.reg++); io[i] = v; } break;
     case 0x78b2: v = io[0xb2]; break;                      /* TimeBase C with its bit-15 tick flag (kept in io[0xb2]): the interrupt routine at 0x911c reads it here */
     case 0x78ec: v = (io[0x8e8] & 7) ? (uint16_t)(c->cycles / 8) : (uint16_t)(uint64_t)((double)c->cycles * (48e6 / cpu_hz)); break;
         /* free-running timer counter (the firmware's delay loops wait for it to change). With clock source 0 (0x78e8 = 0xa060) it counts the
@@ -212,11 +234,25 @@ static UNSP_HOT uint16_t io_read(UnspCore *c, uint32_t a)
          * 50,624 counts apart) and, at any other rate or without the flag above, waited there for ever on a black screen */
     case 0x79a1: v = (v | 0x8000) & ~0x30; break;          /* SPI flash controller: command done, no error */
     }
+#ifndef SM_FAST
     { static int init; static uint32_t lo, hi; static uint64_t from; if (!init) { init = 1; const char *e = getenv("IORLOG"); if (e) { sscanf(e, "%x-%x:%llu", &lo, &hi, (unsigned long long *)&from); } } if (hi && a >= lo && a <= hi && cur_instr >= from) fprintf(stderr, "  IORD %04x = %04x pc %06x instr %llu\n", a, v, last_pc, (unsigned long long)cur_instr); }
     if (iolog) logio(a, v, last_pc, 'R');
     { static uint32_t la, lp, lv; static unsigned long cnt;                  /* the same register polled from the same place over and over: report it and stop */
       if (a == la && last_pc == lp && v == lv) { if (++cnt == 20000) { fprintf(stderr, "stuck polling %04x (value %04x) at pc %06x\n", a, v, last_pc); stuck = 1; } } else { la = a; lp = last_pc; lv = v; cnt = 0; } }
+#endif
     return v;
+}
+static int spu_beat_waiting(void);
+/* The interrupt lines, from the status bits. When the game writes a bit back to clear it, the line goes down at once, as on the chip. (It used to stay up
+ * until the next pass of the event loop, and the game ran its timer interrupt, 2,000 a second, about seven times for every tick: a quarter of its work.) */
+static UNSP_HOT void irq_lines(UnspCore *c)
+{
+    io[0x8a2] = (uint16_t)(((io[0xa00] & 0x8000) ? 0x100 : 0) | ((io[0xa08] & 0x8000) ? 0x200 : 0) | ((io[0xa10] & 0x8000) ? 0x400 : 0));
+    unsp_irq_line(c, 5, io[0x8a2] != 0 || spu_beat_waiting());
+    unsp_irq_line(c, 3, (io[0x8a0] & 0x0001) != 0);
+    unsp_irq_line(c, 6, (io[0x8a0] & 0x2000) != 0);
+    unsp_irq_line(c, 8, (sbus_reg[0x40] & 0x0f) != 0);
+    unsp_irq_line(c, 7, (io[0x8a1] & 0x80) != 0 || (io[0xb2] & 0x8000) != 0);
 }
 static UNSP_HOT void io_write(UnspCore *c, uint32_t a, uint16_t v)
 {
@@ -237,9 +273,11 @@ static UNSP_HOT void io_write(UnspCore *c, uint32_t a, uint16_t v)
     /* a touch scan start (0x7ac0) is never answered: sm_input() writes the filter's result itself, and the scan's interrupts and samples would cost 4-8% of the instructions */
     if (a == 0x7ac5) io[0x8a1] &= ~0x80;
     if (a == 0x78c1) { if (v == 0xd0 || v == 0x90) { i2c.arm = v == 0xd0 ? 1 : 2; i2c.started = 0; } else if (v == 0xf0 && i2c.arm == 1) { i2c.started = 1; i2c.mode = 1; i2c.nb = 0; } else if (v == 0xb0 && i2c.arm == 2) { i2c.started = 1; i2c.mode = 2; } }
-    if (a == 0x78c3 && i2c.started && i2c.mode == 1) { if (i2c.nb == 0) i2c.reg = (uint8_t)v; else rtc_write_reg(c, i2c.reg++, (uint8_t)v); i2c.nb++; }
+    if (a == 0x78c3 && i2c.started && i2c.mode == 1) { if (i2c.nb == 0) i2c.reg = (uint8_t)v; else motion_write(i2c.reg++, (uint8_t)v); i2c.nb++; }
     if (a == 0x7a80 && (v & 1)) { if (io2_left && (io[0xa82] | ((uint32_t)io[0xa85] << 16)) >= 0x7800) io2_note(c, 'D', io[0xa80] & 0xff, io[0xa81] | ((uint32_t)io[0xa84] << 16), io[0xa82] | ((uint32_t)io[0xa85] << 16), io[0xa83] | ((uint32_t)io[0xa86] << 16)); dma_run(); }
+#ifndef SM_FAST
     if (a == 0x7b41 && getenv("NORLOG")) fprintf(stderr, "  NOR cmd %04x addr %04x%04x len %04x (pc %06x)\n", v, io[0xb44], io[0xb43], io[0xb47], last_pc);
+#endif
     if (a == 0x7b41 && io2_left && (v & 0xff) != 0x05 && (v & 0xff) != 0x35) io2_note(c, 'N', v & 0xff, io[0xb43] | ((uint32_t)io[0xb44] << 16), io[0xb47], RAM(0x477));   /* z: the game's program-source pointer */
     if (a == 0x7b41) {                                   /* NOR command: erase / program act on the flash image (the firmware stores its saves in the last sectors) */
         uint32_t addr = io[0xb43] | ((uint32_t)io[0xb44] << 16); int cmdb = v & 0xff;
@@ -280,10 +318,13 @@ static UNSP_HOT void dma_run(void)
         else if (d >= 0x7400 && d < 0x7800) spram[(d & 0x3ff) + ((RAM(0x707e) & 1) ? 0x400 : 0)] = v;
         else if (d < 0x7800 || (d >= 0x8000 && d < 0x9000)) RAM(d) = v;
     }
+#ifndef SM_FAST
     if (getenv("DMALOG")) fprintf(stderr, "  DMA %06x -> %06x  %x words (ctl %04x)\n", src, dst, len, io[0xa80]);
+#endif
 }
 static uint16_t gfx_read(uint32_t a) { return mem24(a & 0x7ffffff); }
-static Spu spu; static uint64_t spu_next; static double spu_acc; static int16_t *wavbuf; static size_t wavn, wavcap; static int wav_on;
+static Spu spu; static int spu_beat_waiting(void) { return spu_beat_irq(&spu); }
+static uint64_t spu_next; static double spu_acc; static int16_t *wavbuf; static size_t wavn, wavcap; static int wav_on;
 static uint16_t spu_mem(void *u, uint32_t a) { (void)u; return mem24(a & 0x3fffff); }
 static inline int is_spu(uint32_t a) { return (a >= 0x7b80 && a < 0x7bc0) || (a >= 0x7c00 && a < 0x8000); }
 #ifdef UNSP_PROF
@@ -333,7 +374,7 @@ static __attribute__((noinline)) void lcd_ctrl(uint16_t v)   /* not inlined: kep
         lcd_rd_on = (RAM(0x705b) & 0xff) == 0x2e;
         if (lcd_rd_on) {
             if (!lcd_gram) lcd_gram = (uint16_t *)sm_alloc(128 * 128 * sizeof(uint16_t));   /* PSRAM: only a photo needs it */
-            if (lcd_gram) { if (render_lock) render_lock(1); ppu_render_win(lcd_gram, 96, 0, 128, 128); if (render_lock) render_lock(0); }
+            if (lcd_gram) { if (render_lock) render_lock(1); ppu_render_win(lcd_gram); if (render_lock) render_lock(0); }
             lcd_rd_phase = -1; lcd_rd_pos = 0;
         }
     } else if (v == 0x20b7 && lcd_rd_on && lcd_gram) {
@@ -359,14 +400,16 @@ static UNSP_HOT void wr(UnspCore *c, uint32_t a, uint16_t v)
     if (a == 0x7072) {                                      /* video DMA: copy size+1 words from CPU space into sprite RAM (bank per 0x707e) */
         uint32_t src = RAM(0x7070), dst = RAM(0x7071) & 0x3ff, size = v & 0x3ff;
         for (uint32_t i = 0; i <= size; i++) { uint16_t d = mem24((src + i) & 0xffff); if (dst + i < 0x400) spram[(dst + i) + ((RAM(0x707e) & 1) ? 0x400 : 0)] = d; }
+#ifndef SM_FAST
         if (getenv("LCDLOG")) fprintf(stderr, "  video DMA src %04x dst %04x size %04x bank %u (pc %06x)\n", src, dst, size, RAM(0x707e) & 1, last_pc);
+#endif
         RAM(a) = 0; return;
     }
     if (a == 0x7063) { RAM(a) &= ~v; if (iolog) logio(a, v, last_pc, 'w'); return; }          /* display frame flag: write 1 to clear */
     if (a == 0x7050) { RAM(a) = v; lcd_ctrl(v); return; }
     if (a < 0x7800) { RAM(a) = v; if (iolog && a >= 0x7040 && a < 0x7090) logio(a, v, last_pc, 'w'); return; }
-    if (is_spu(a)) { spu_write(&spu, a, v); return; }
-    if (a < 0x8000) { io_write(c, a, v); return; }
+    if (is_spu(a)) { spu_write(&spu, a, v); if (c->sirq) irq_lines(c); return; }
+    if (a < 0x8000) { io_write(c, a, v); if (c->sirq) irq_lines(c); return; }
     if (a < 0x9000) { RAM(a) = v; return; }
 #ifndef SM_FAST
     pg_w[(a >> 16) & 63]++;
@@ -426,7 +469,7 @@ int main(int argc, char **argv)
         if (t08 && n % t08 == 0) io[0xa08] |= 0x8000;
         io[0x8a2] = (uint16_t)(((io[0xa00] & 0x8000) ? 0x100 : 0) | ((io[0xa08] & 0x8000) ? 0x200 : 0) | ((io[0xa10] & 0x8000) ? 0x400 : 0));
         unsp_irq_line(&C, 5, io[0x8a2] != 0 || spu_beat_irq(&spu));
-        if (rtci && n % rtci == 0) io[0x8a0] |= 0x0001;                                        /* IRQ2: RTC / external chip interrupt */
+        if (rtci && n % rtci == 0) io[0x8a0] |= 0x0001;                                        /* IRQ2: the motion sensor's */
         unsp_irq_line(&C, 3, (io[0x8a0] & 0x0001) != 0);
         unsp_irq_line(&C, 6, (io[0x8a0] & 0x2000) != 0);
         if (touch_pending && C.cycles >= touch_due) { touch_pending = 0; io[0x8a1] |= 0x80; }

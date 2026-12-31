@@ -39,6 +39,23 @@ constexpr int MARK_W = 28;  // the card mark (paintCardMark): left of the meter,
 constexpr int MARK_X = METER_X - MARK_W - 4;
 static_assert(MARK_X % 2 == 0 && MARK_W % 2 == 0, "the CO5300 ignores odd drawing windows");
 
+// Where the icon and the card mark are put together, and from there to the panel. The 2.16 needs displayBand for the sending.
+static uint16_t *workspace() {
+#ifdef PANEL_BY_COLUMNS
+  static uint16_t *own = (uint16_t *)heap_caps_malloc(METER_W * METER_H * 2, MALLOC_CAP_SPIRAM);
+  return displayBand ? own : nullptr;
+#else
+  return displayBand;
+#endif
+}
+static void workspaceToPanel(int x, int w) {
+#ifdef PANEL_BY_COLUMNS
+  displayPush(workspace(), w, x, METER_Y, w, METER_H, true);
+#else
+  gfx->draw16bitRGBBitmap(x, METER_Y, displayBand, w, METER_H);
+#endif
+}
+
 static BatteryStatus battery = {false, false, false, -2, 0, -1};
 static bool redrawWanted = true;
 static bool shown = false;  // is the icon on the panel right now
@@ -177,11 +194,11 @@ static void composeCardMark(uint16_t *mark, uint16_t (*background)(int x, int y)
 }
 
 static void paintCardMark(bool on) {
-  if (!displayBand || (!on && !markShown))
+  if (!workspace() || (!on && !markShown))
     return;
-  uint16_t *mark = displayBand;
+  uint16_t *mark = workspace();
   composeCardMark(mark, bezelBackground, on);
-  gfx->draw16bitRGBBitmap(MARK_X, METER_Y, mark, MARK_W, METER_H);
+  workspaceToPanel(MARK_X, MARK_W);
   markShown = on;
 }
 
@@ -208,6 +225,8 @@ static void composeMeter(bool warning) {
   int fillWidth = known ? 32 * battery.percent / 100 : 0;
   if (known && battery.percent > 0 && fillWidth < 2)
     fillWidth = 2;
+  if (OUTLINE == 2)
+    fillWidth &= ~1;  // (the 1.54: whole pixels of its LCD)
   fillRect(66, 10, 66 + fillWidth, 22, fillColour);
   if (known && battery.charging) {
     for (int pass = 0; pass < 2; pass++)
@@ -215,10 +234,10 @@ static void composeMeter(bool warning) {
   }
 }
 
-// Only the meter's own pixels, in displayBand: NOTHING everywhere else.
+// Only the meter's own pixels, in the workspace: NOTHING everywhere else.
 constexpr uint16_t NOTHING = 0x0821;  // a colour the pictures here never use
 static void composeMeterAlone(bool warning) {
-  icon = displayBand;
+  icon = workspace();
   for (int i = 0; i < METER_W * METER_H; i++)
     icon[i] = NOTHING;
   composeMeter(warning);
@@ -229,6 +248,7 @@ static void composeMeterAlone(bool warning) {
 // on its way to the panel, so the game drawing under it never wipes it or makes it blink. Made by the main loop, read by the panel task:
 // the two never run at once (displayPushStart).
 constexpr int OVER_X = MARK_X, OVER_W = METER_X + METER_W - MARK_X;
+static_assert(OVER_X == BATTERY_OVER_X && OVER_W == BATTERY_OVER_W, "as display.cpp has it");
 static uint16_t *over;  // OVER_W x METER_H pixels
 static bool overShown = false;
 
@@ -238,7 +258,7 @@ static void makeOverPicture() {
   const uint32_t now = 1 | (wanted ? 2 : 0) | (mark ? 4 : 0) | (batteryWarning() ? 32 : 0) |
                        (wanted ? (battery.present ? 8 : 0) | (battery.charging ? 16 : 0) | ((uint32_t)(uint8_t)battery.percent << 8) : 0);
   markShown = mark;
-  if (now == made || !displayBand)
+  if (now == made || !workspace())
     return;
   if (!over && (wanted || mark))
     over = (uint16_t *)heap_caps_malloc((size_t)OVER_W * METER_H * 2, MALLOC_CAP_SPIRAM);
@@ -246,14 +266,14 @@ static void makeOverPicture() {
     for (int i = 0; i < OVER_W * METER_H; i++)
       over[i] = NOTHING;
     if (mark) {
-      composeCardMark(displayBand, [](int, int) -> uint16_t { return NOTHING; }, true);
+      composeCardMark(workspace(), [](int, int) -> uint16_t { return NOTHING; }, true);
       for (int r = 0; r < METER_H; r++)
-        memcpy(over + r * OVER_W, displayBand + r * MARK_W, MARK_W * 2);
+        memcpy(over + r * OVER_W, workspace() + r * MARK_W, MARK_W * 2);
     }
     if (wanted) {
       composeMeterAlone(batteryWarning());
       for (int r = 0; r < METER_H; r++)
-        memcpy(over + r * OVER_W + METER_X - OVER_X, displayBand + r * METER_W, METER_W * 2);
+        memcpy(over + r * OVER_W + METER_X - OVER_X, icon + r * METER_W, METER_W * 2);
     }
   }
   overShown = over && (wanted || mark);
@@ -275,35 +295,50 @@ void batteryMeterOverStretched(uint16_t *rows, int y0, int count) {
   }
 }
 
+bool batteryMeterOverColumn(uint16_t *column, int x) {
+  if (!overShown || x < OVER_X || x >= OVER_X + OVER_W)
+    return false;
+  bool any = false;
+  const uint16_t *in = over + x - OVER_X;
+  for (int r = 0; r < METER_H; r++, in += OVER_W) {
+    const uint16_t c = *in;
+    if (c != NOTHING) {
+      column[METER_Y + r] = (uint16_t)(c << 8 | c >> 8);
+      any = true;
+    }
+  }
+  return any;
+}
+
 static void drawMeter() {
-  if (!displayBand || displayStretch())
+  if (!workspace() || displayStretch())
     return;
-  icon = displayBand;
+  icon = workspace();
   for (int r = 0; r < METER_H; r++) {
     for (int c = 0; c < METER_W; c++)
       icon[r * METER_W + c] = bezelBackground(METER_X + c, METER_Y + r);
   }
   if (batteryIconWanted())  // hidden: the frame alone, which also takes away the icon shown until now
     composeMeter(batteryWarning());
-  gfx->draw16bitRGBBitmap(METER_X, METER_Y, icon, METER_W, METER_H);
+  workspaceToPanel(METER_X, METER_W);
   paintCardMark(cardTrouble());
 }
 
 static void clearMeter() {
-  if (!displayBand || displayStretch())
+  if (!workspace() || displayStretch())
     return;
   for (int r = 0; r < METER_H; r++) {
     for (int c = 0; c < METER_W; c++)
-      displayBand[r * METER_W + c] = bezelBackground(METER_X + c, METER_Y + r);
+      workspace()[r * METER_W + c] = bezelBackground(METER_X + c, METER_Y + r);
   }
-  gfx->draw16bitRGBBitmap(METER_X, METER_Y, displayBand, METER_W, METER_H);
+  workspaceToPanel(METER_X, METER_W);
   paintCardMark(false);
 }
 
 // The frame's own meter in the menu's canvas (ui.h), at the place it has in the frame (the owner, 13 December: one design, the same
 // font and the same position as with the border). Only its own pixels are drawn: what the menu has there shows between them.
 void batteryMeterDrawInMenu() {
-  if (!displayBand)
+  if (!workspace())
     return;
   composeMeterAlone(false);
   for (int r = 0; r < METER_H; r++) {

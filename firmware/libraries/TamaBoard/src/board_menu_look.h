@@ -113,6 +113,12 @@ inline void menuLookRow(int top, int h, bool selected, const char *label, const 
   }
 }
 
+// A box to tick at the end of a row drawn without a value (the Mods page).
+inline void menuLookTickBox(int top, int h, bool selected, bool ticked) {
+  constexpr int SIZE = 24;
+  uiTickBox(MENU_RIGHT - SIZE, top + (h - SIZE) / 2, SIZE, ticked, selected ? MENU_ON_ACCENT : MENU_TEXT);
+}
+
 // What the selected row is or does, under the rows: one line, or two. `warning`: in red.
 inline void menuLookHelp(const char *line, const char *second = nullptr, bool warning = false) {
   const uint16_t colour = warning ? MENU_DANGER : MENU_QUIET;
@@ -208,6 +214,32 @@ inline void menuLookChevron(int rightX, int centreY, uint16_t colour) {
     uiFillRect(rightX - 7 + k, centreY - 6 + k, 2, 1, colour);
     uiFillRect(rightX - 7 + k, centreY + 5 - k, 2, 1, colour);
   }
+}
+
+// One row of a list of games, `top` its first row of pixels: its name, and at its end the mark of a row that opens more or, small, which
+// version or file it is (`tag`). Where both do not fit beside each other they stand on two lines, small: cut, two files of one game read
+// "Connec... tama_v3" and "Co... Tamagotchi_v3".
+inline void menuLookGameRow(int top, const char *name, const char *tag, bool opens, bool on) {
+  constexpr int ROOM = MENU_RIGHT - MENU_GAME_TEXT_X;
+  const uint16_t text = on ? MENU_ON_ACCENT : MENU_TEXT, quiet = on ? MENU_ON_ACCENT : MENU_QUIET;
+  const int baseline = menuLookBaseline(top, MENU_GAME_BAR_H);
+  char cut[40];
+  if (on)
+    menuLookBar(top, MENU_GAME_BAR_H, false, MENU_GAME_BAR_X, MENU_GAME_BAR_W);
+  const int tagWidth = opens ? 20 : tag[0] ? uiTextWidth(UI_FONT_SMALL, tag) + 10 : 0;
+  if (!opens && tag[0] && uiTextWidth(UI_FONT_BODY, name) + tagWidth > ROOM) {
+    menuLookFit(UI_FONT_SMALL, name, ROOM, cut, sizeof cut);
+    uiText(UI_FONT_SMALL, MENU_GAME_TEXT_X, top + 16, cut, text);
+    menuLookFit(UI_FONT_SMALL, tag, ROOM, cut, sizeof cut);
+    uiText(UI_FONT_SMALL, MENU_GAME_TEXT_X, top + 34, cut, quiet);
+    return;
+  }
+  menuLookFit(UI_FONT_BODY, name, ROOM - tagWidth, cut, sizeof cut);  // one size in the list: a long name is cut
+  uiText(UI_FONT_BODY, MENU_GAME_TEXT_X, baseline, cut, text);
+  if (opens)
+    menuLookChevron(MENU_RIGHT, top + MENU_GAME_BAR_H / 2, quiet);
+  else
+    uiTextRight(UI_FONT_SMALL, MENU_RIGHT, baseline - 1, tag, quiet);
 }
 
 // Where a list is, when it has more rows than fit: at the sheet's right edge, `h` pixels down from `top`.

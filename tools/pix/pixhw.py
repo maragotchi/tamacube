@@ -262,6 +262,7 @@ class Capture:
         self.frame_at = None        # cycle at which the last sensor frame started
         self.started = None         # start of the frame being sent (None = not started yet)
         self.frames = 0             # frames delivered
+        self.scaler = None          # the Scaler, told when the capture is switched off (build)
         self.set_picture(picture if picture is not None else test_picture())
 
     def set_picture(self, picture):
@@ -275,6 +276,7 @@ class Capture:
         if off == 4: self.ptr = v
         if off == 0x118 and v & 1 and not self.regs.get(0x118, 0) & 1:
             self.line = 0; self.started = None
+        if off == 0 and self.regs.get(0, 0) & 0x8000 and not v & 0x8000 and self.scaler: self.scaler.input_gone()
         self.regs[off] = v
 
     def on(self):
@@ -377,6 +379,14 @@ class Scaler:
         elif off == 0x118 and v & 1:
             self.pending = (self.regs.get(0x110, 0), self.regs.get(0x114, 0))
             self._output()
+
+    def input_gone(self):
+        """The capture was switched off: the camera's next picture never comes, so an output transfer that waits for its lines
+        ends, with nothing written and no interrupt. The firmware switches the capture off first and then waits for this
+        channel, up to 2^24 polls (README "The camera's stop")."""
+        if self.pending is None or self.regs.get(0, 0) >> 12 & 3 != 2: return
+        self.inp = bytearray(); self.out_line = 0; self.pending = None
+        self.regs[0x118] = self.regs.get(0x118, 0) & ~1
 
     def _output(self):
         import numpy as np
@@ -1462,6 +1472,7 @@ def build(pix, clock=None, rtc=None):
     hw['sensor'] = hw['i2c0'].devices[0x21] = CameraSensor()
     hw['capture'] = pix.attach(0x40025000, Capture(pix))      # the picture it sees: hw['capture'].set_picture(...)
     hw['scaler'] = pix.attach(0x40026000, Scaler(pix))
+    hw['capture'].scaler = hw['scaler']
     hw['jpegenc'] = pix.attach(0x40027000, JpegEncoder(pix))
     hw['jpegdec'] = pix.attach(0x40028000, JpegDecoder(pix))
     hw['audio'] = Speaker(pix, hw['timer6'])                  # sits in front of timer 6: hw['audio'].take() = samples

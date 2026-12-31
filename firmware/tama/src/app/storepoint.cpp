@@ -2,6 +2,7 @@
 
 #include <TamaBoard.h>
 
+#include <board_replay.h>
 #include "app.h"
 #include "display.h"
 #include "game.h"
@@ -10,8 +11,8 @@
 // measured on the PC build of this core, 23 November, 4U and 4U+ alike): the toy never talks to the point. The point's field wakes its
 // NFC reader, about 4 s later it shows TOUCH!, and once the field has been there for 9 s an event plays (a visitor, a bug in the room,
 // ...) and the toy goes home. Two things go wrong with a field that is simply there while a key is held:
-//  - taken away before those 9 s (8 s tried) the toy stays on TOUCH! for good: five minutes on the PC, and C does not leave it. Only
-//    a point held to it again gets it out;
+//  - taken away before those 9 s (8 s tried) the toy stayed on TOUCH! for good: five minutes on the PC, and C did not leave it. Only
+//    a point held to it again got it out. (Since 25 December it goes home by itself, without an event: core/inc/periph.h, adc_tick);
 //  - still there about 23 s after it came, a second visit starts, and that one is then cut off the same way.
 // So one touch is one whole visit, and the board keeps the time: a finger on the lit screen for FINGER_DOWN_MS puts a point in the
 // field for VISIT_SECONDS of the toy's time (inside the 9 to 23 s that give exactly one event), and the core takes it away again
@@ -24,6 +25,12 @@
 // finger does nothing, so no store point can be touched until it is switched back.
 constexpr uint32_t POLL_MS = 30, FINGER_DOWN_MS = 300, CHIP_WAKE_MS = 150;
 constexpr double VISIT_SECONDS = 14.0;
+
+static uint32_t pretendUntil = 0;  // the serial port's finger, 0 = none
+
+void storePointTestTap() {
+  pretendUntil = millis() + 2 * FINGER_DOWN_MS;
+}
 
 void storePointPoll() {
   if (!gameIs4U() || !touchAvailable())
@@ -48,8 +55,11 @@ void storePointPoll() {
   if ((int32_t)(ms - chipReadyAt) < 0 || ms - lastPoll < POLL_MS)
     return;
   lastPoll = ms;
+  const bool pretend = pretendUntil && (int32_t)(pretendUntil - ms) > 0;
+  if (!pretend)
+    pretendUntil = 0;
   int x, y;
-  if (!displayGameTouch(&x, &y)) {
+  if (!pretend && (!displayGameTouch(&x, &y) || boardReplayDrawing())) {  // (a circle for the Replay mod is not held still)
     fingerDown = visited = false;
     return;
   }

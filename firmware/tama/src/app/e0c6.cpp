@@ -142,7 +142,7 @@ void e0c6Save() {
     return;
   e0c6g_state_save(blob);
   const int slot = cardSaveWrite(game.path, blob, size);
-  char path[80];
+  char path[BOARD_BESIDE_BYTES];
   cardSavePath(game.path, slot < 0 ? 0 : slot, path, sizeof path);
   if (slot >= 0) {
     Serial.printf("[e0c6] saved %s (ok)\n", path);
@@ -225,22 +225,6 @@ const uint8_t *e0c6IconRow(int icon, int row) {
     set = own >= 0 && own < E0C6_ICONSET_COUNT ? own : (int)E0C6_ICONSET_P1;
   }
   return E0C6_ICON_SETS[set < 0 ? (int)E0C6_ICONSET_P1 : set][icon][row];
-}
-
-void e0c6DrawDimmed(uint16_t *canvas) {
-  uint8_t shades[E0C6_W * E0C6_H];
-  e0c6Picture(shades);
-  uint16_t dim[4];
-  for (int s = 0; s < 4; s++)
-    dim[s] = uiBlend(tamagoColour(s), 0, 10);
-  for (int y = 0; y < LCD_PX; y++) {
-    if (LCD_Y0 + y < uiClipTop() || LCD_Y0 + y >= uiClipBottom())
-      continue;  // (only the rows being drawn: ui.h)
-    uint16_t *row = canvas + (size_t)(LCD_Y0 + y) * UI_W + LCD_X0;
-    const int py = y - E0C6_PICTURE_TOP;
-    for (int x = 0; x < LCD_PX; x++)
-      row[x] = (py >= 0 && py < E0C6_PICTURE_H) ? dim[shades[(py / E0C6_SCALE) * E0C6_W + x / E0C6_SCALE]] : dim[0];
-  }
 }
 
 void e0c6CopyPicture(uint16_t *image) {
@@ -383,6 +367,7 @@ static void speedStats(uint64_t runUs, uint64_t ticksRun) {
     return;
   Serial.printf("[e0c6] speed %.2f  core %.1f%%  render %.1f%%  lost %.0f ms  %u MHz\n", (double)ticks / E0C6_TICK_HZ / (span / 1e6), 100.0 * core / span,
                 100.0 * statRenderUs / span, statLostUs / 1000.0, (unsigned)getCpuFrequencyMhz());
+  displayPrintPictures();
   windowStart = now;
   ticks = core = statRenderUs = statLostUs = 0;
 }

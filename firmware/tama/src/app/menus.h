@@ -15,16 +15,14 @@ bool menuRunGameList(SwitchRequest *request, bool openedFromSmart = false, bool 
 // The screen while there is no game to play (no card, or no ROM on it), instead of a dead end: an empty game list, from which B or holding C
 // opens the menu. Returns after a few seconds so that the card is looked at again; true when another app's game was picked in the menu.
 bool menuRunNoGame(SwitchRequest *request, bool cardReadable);
+// The Smart, or the Pix, for a card that holds nothing else (cardScan has just looked). False: it holds neither, or their app is not on the chip.
+bool menuPickSmartOrPix(SwitchRequest *request);
 
 // "Load files via USB" chosen in the Meets / On, Smart or Pix app's menu (BOARD_USB_FROM_*, TamaBoard's board_games.h): this app runs
 // the drive for it, before any game is loaded, and restarts into that app when it ends. Returns only when that app is not on the chip.
 void menuRunUsbFor(uint8_t from);
 
-// The dimmed game and the sheet over it, for other menus (the download menu). `full` draws it anew, else the part below the title is restored
-// from a copy kept in PSRAM. menuCacheAcquire makes that copy if there is none: true if it did, which then goes to menuCacheRelease.
-bool menuCacheAcquire();
-bool menuCacheReady();
-void menuCacheRelease(bool acquired);
+// The menus' sheet, for other menus (the download menu). `full`: with the frame round it, for a canvas not drawn on yet.
 void menuDrawPanel(uint16_t *canvas, bool full);
 void menuPushPanel(uint16_t *canvas, bool full);
 // A loading bar on the menu panel while something reads the card (shown only once it has taken 150 ms). Begin, then Step for each

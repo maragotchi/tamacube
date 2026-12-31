@@ -10,6 +10,41 @@
 #include "esp_heap_caps.h"
 #endif
 
+/* the game's memory and registers read and written as words: they are bytes everywhere else */
+typedef uint32_t __attribute__((may_alias)) mem32;
+typedef uint16_t __attribute__((may_alias)) mem16;
+
+WriteLog wlog;
+
+void IRAM_ATTR wlog_note(Emu *e, const uint8_t *p, uint32_t size)
+{
+    uint32_t o = (uint32_t)(p - e->a0ram);
+    if (o >= WLOG_MAIN) o = (uint32_t)(p - e->l27.iram) + WLOG_MAIN;
+    for (uint32_t b = o / WLOG_BLOCK; b <= (o + size - 1) / WLOG_BLOCK; b++) {
+        if (b >= WLOG_BLOCKS || (wlog.noted[b / 32] >> (b & 31) & 1)) continue;
+        if (wlog.n == WLOG_MAX) { wlog.over = 1; wlog.on = 0; return; }
+        wlog.noted[b / 32] |= 1u << (b & 31);
+        wlog.block[wlog.n] = (uint16_t)b;
+        memcpy(wlog.was[wlog.n++], b < WLOG_MAIN / WLOG_BLOCK ? e->a0ram + b * WLOG_BLOCK : e->l27.iram + b * WLOG_BLOCK - WLOG_MAIN, WLOG_BLOCK);
+    }
+}
+
+void IRAM_ATTR wlog_start(void)
+{
+    for (uint32_t i = 0; i < wlog.n; i++) wlog.noted[wlog.block[i] / 32] = 0;
+    wlog.n = 0; wlog.over = 0; wlog.on = 1;
+}
+
+int IRAM_ATTR wlog_same(Emu *e)
+{
+    if (wlog.over) return 0;
+    for (uint32_t i = 0; i < wlog.n; i++) {
+        const uint32_t o = wlog.block[i] * WLOG_BLOCK;
+        if (memcmp(wlog.was[i], o < WLOG_MAIN ? e->a0ram + o : e->l27.iram + o - WLOG_MAIN, WLOG_BLOCK)) return 0;
+    }
+    return 1;
+}
+
 const uint8_t *fetch_shadow = 0; uint32_t fetch_shadow_lo = 0, fetch_shadow_n = 0;
 
 #define DEV const DeviceProfile *dev = &e->dev
@@ -61,6 +96,7 @@ static uint8_t IRAM_ATTR unmapped_read(Emu *e, uint32_t a)
 uint8_t *rom_ff_page;   /* SD-card ROMs (P's): erased 64 KB granules all point at this shared 0xFF page (never written to: a write gets its own copy) */
 uint8_t *IRAM_ATTR rom_wptr(Emu *e, uint32_t off)
 {
+    cpu_blocks_drop();                   /* what is kept decoded may be what changes now */
     uint32_t g = off >> ROM_GRAN_SHIFT;
     if (g >= 128) return NULL;
     const int shared_ff = e->ovl[g] && rom_ff_page && e->ovl[g] == rom_ff_page;
@@ -70,6 +106,7 @@ uint8_t *IRAM_ATTR rom_wptr(Emu *e, uint32_t off)
         if (!e->rom || shared_ff) memset(b, 0xFF, ROM_GRAN_SIZE);
         else memcpy(b, e->rom + (g << ROM_GRAN_SHIFT), ROM_GRAN_SIZE);
         e->ovl[g] = b;
+        cpu_window_reset();   /* code may be running from it */
     }
     e->ovl_dirty[g] = 1;
     e->ovl_pages[g] |= (uint16_t)(1u << ((off >> 12) & 15));
@@ -114,7 +151,7 @@ static uint16_t IRAM_ATTR flash_status(Emu *e)
     return s;
 }
 
-static void IRAM_ATTR flash_write(Emu *e, uint32_t a, uint32_t v, int size)
+static __attribute__((noinline)) void flash_write(Emu *e, uint32_t a, uint32_t v, int size)
 {
     DEV;
     uint32_t off = a - dev->rom_base;
@@ -272,14 +309,15 @@ void IRAM_ATTR mem_write8(Emu *e, uint32_t a, uint8_t v)
                     "ABC"[a - e->btn_cnt_addr], e->a0ram[a - dev->a0ram_base], v,
                     e->pc, e->emu_secs);
         if (e->rwatch_n) ram_watch(e, a, e->a0ram[a - dev->a0ram_base], v);
+        wlog_write(e, e->a0ram + (a - dev->a0ram_base), 1);
         e->a0ram[a - dev->a0ram_base] = v;
         return;
     }
-    if (a - L27_IRAM_BASE < L27_IRAM_SIZE && e->l27.on) { e->l27.iram[a - L27_IRAM_BASE] = v; return; }
+    if (a - L27_IRAM_BASE < L27_IRAM_SIZE && e->l27.on) { wlog_write(e, e->l27.iram + (a - L27_IRAM_BASE), 1); e->l27.iram[a - L27_IRAM_BASE] = v; return; }
     if (a == dev->lcd_cmd_addr)  { e->lcd_writes++; lcd_cmd(e, v);  return; }
     if (a == dev->lcd_data_addr) { e->lcd_writes++; lcd_data(e, v); return; }
     if (a - dev->io_base < dev->io_size) { e->io_writes++; periph_write8(e, a, v); return; }
-    if (a - dev->ivram_base < dev->ivram_size)  { e->ivram[a - dev->ivram_base] = v; return; }
+    if (a - dev->ivram_base < dev->ivram_size)  { wlog_write(e, e->ivram + (a - dev->ivram_base), 1); e->ivram[a - dev->ivram_base] = v; return; }
     if (a - dev->dstram_base < dev->dstram_size) {
         if (e->watch_hi && a >= e->watch_lo && a < e->watch_hi) {
             static int n;
@@ -289,6 +327,7 @@ void IRAM_ATTR mem_write8(Emu *e, uint32_t a, uint8_t v)
                         a, v, e->pc, (unsigned long long)e->cycles);
             }
         }
+        wlog_write(e, e->dstram + (a - dev->dstram_base), 1);
         e->dstram[a - dev->dstram_base] = v;
         return;
     }
@@ -359,12 +398,14 @@ void IRAM_ATTR mem_write16(Emu *e, uint32_t a, uint16_t v)
             ram_watch(e, a,     e->a0ram[a - dev->a0ram_base],     (uint8_t)v);
             ram_watch(e, a + 1, e->a0ram[a - dev->a0ram_base + 1], (uint8_t)(v >> 8));
         }
+        wlog_write(e, e->a0ram + (a - dev->a0ram_base), 2);
         e->a0ram[a - dev->a0ram_base] = (uint8_t)v;
         e->a0ram[a - dev->a0ram_base + 1] = (uint8_t)(v >> 8);
         return;
     }
     if (a - L27_IRAM_BASE < L27_IRAM_SIZE - 1 && e->l27.on) {
         uint8_t *p = e->l27.iram + (a - L27_IRAM_BASE);
+        wlog_write(e, p, 2);
         p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
         return;
     }
@@ -391,12 +432,14 @@ void IRAM_ATTR mem_write32(Emu *e, uint32_t a, uint32_t v)
         if (e->rwatch_n)
             for (int i = 0; i < 4; i++)
                 ram_watch(e, a + (uint32_t)i, p[i], (uint8_t)(v >> (8 * i)));
+        wlog_write(e, p, 4);
         p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
         p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
         return;
     }
     if (a - L27_IRAM_BASE < L27_IRAM_SIZE - 3 && e->l27.on) {
         uint8_t *p = e->l27.iram + (a - L27_IRAM_BASE);
+        wlog_write(e, p, 4);
         p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
         return;
     }

@@ -231,8 +231,8 @@ Worked out on 12 November 2026 from the drivers and by running them (logs of eve
 (`pix_hw.c`), the same bit for bit.
 
 What the firmware does after the shutter (camera view; 0x1003BDFA, case 0):
-1. The camera picture freezes, a shutter animation plays, the camera is stopped (0x1006C158: with the models this waits its
-   3 s, as on leaving the camera view, see "The C machine").
+1. The camera picture freezes, a shutter animation plays, the camera is stopped (0x1006C158; see "The
+   camera's stop" below: until 24 December 2026 the models made this wait a few seconds).
 2. **Screenshot** (0x10047B8C): the picture is read back from the LCD panel, not taken from the camera: window columns 2..0x81,
    rows 1..0x80 (0x1004F832), colour mode 0x3A = 0x66 (18-bit), 0x2E (memory read), one dummy read, then 3 reads a pixel
    (R, G, B: 6 bits in bits 7:2) through the display port (0x1006F54C, one byte a transfer: +0xC0 = 3, the byte in +0xC8),
@@ -244,8 +244,9 @@ What the firmware does after the shutter (camera view; 0x1003BDFA, case 0):
    then an endless loop). Seen: three encodes, 80, 90 and 95, for both pictures on the paths.
 4. **Save** (0x10045608): the whole JPEG file (FF D8 .. FF D9, header included) goes to flash slot n at
    **0x6D0000 + 0x3000 n** (seen: the first photo at 0x6D0000, the second at 0x6D3000; the sectors are erased first and the
-   rest of a slot is 0), and the settings copies at 0x7FC000 / 0x7FE000 are rewritten. The album shows "025~001": 25 slots
-   (0x6D0000..0x724FFF), by the look of it.
+   rest of a slot is 0), and the settings copies at 0x7FC000 / 0x7FE000 are rewritten. There are 100 slots
+   (0x6D0000..0x7FBFFF, up to the settings); the album's badge page shows one badge for 25 of them ("025~001"). With 100
+   photos the toy says TOO MANY PHOTOS instead of opening the camera (seen on 24 December 2026).
 5. SAVED!, then PLEASE WAIT while the camera starts again, then the camera view. On the egg screen: SAVED!, back to the egg,
    which hatches as before.
 
@@ -303,6 +304,56 @@ output buffers of 37 bytes, so interrupt 56 comes hundreds of times): every byte
 Cost in the C machine (RV32IM, -O2, counted in Unicorn): the test picture at quality 95 1.82 million instructions an
 encode (3550 an 8 x 8 block: about 1640 the DCT, the rest quantization and Huffman coding), scaler mode 3 0.75 million
 (46 a pixel); 1/16 of that in each tick. Not measured on the board.
+
+### The camera's stop (24 December 2026)
+
+Leaving the camera view, and every shutter press, calls the stop at 0x1006C158: it switches the capture off (+0 bit 15 of
+0x40025000) and then waits for the scaler's output channel (+0x118 bit 0 of 0x40026000), up to 2^24 polls. In the models
+that channel nearly always had a transfer waiting for lines of the next camera picture, which never comes, so the toy stood
+still for the whole wait, about 4 s, and PLEASE WAIT and SAVED! came that much later. What the real block does is not known;
+a wait of up to 2^24 polls looks like a guard against a fault, not like a part of every photo.
+
+Now switching the capture off ends an output transfer of the camera's mode (2) that waits for input: nothing is written, no
+interrupt comes, bit 0 of +0x118 drops (`Scaler.input_gone` in `pixhw.py`, `sc_input_gone` in `pix_hw.c`, called where
+bit 15 of the capture's +0 goes from 1 to 0). Mode 3 (the JPEG encoder's) and the album's plain mode are not touched.
+
+In toy frames (75 a second), camera rate 4, before and after, started at different moments of the camera's picture: C out of
+the view 308 to 320 and 32 to 44; the shutter to SAVED! 472 to 476 and 196 to 200; the shutter to the view again 908 to 912
+and 626 to 628. What is left is the toy's own: PLEASE WAIT is about 190 frames,
+SAVED! about 240. `ccheck.py`: full 2292, care 931, photo 1616, cook 1905 pictures the same in both machines, sound and
+flash too.
+
+### When the shutter works (24 December 2026)
+
+Until this day the board's key C was the toy's shutter, everywhere. In the camera view that is the key people press to get out (the toy's
+own C goes back there), and it took a photo instead: 13 s on the board in which the toy looks at no button, then the same view again. Press C
+once more, and so on: the toy seemed stuck at its camera. Now key C is the toy's C everywhere, and a photo is taken where the game would
+take one. `pix_photo()` (`pix_machine.c`) says what the shutter would do now, and `inputSetPhoto()` (`firmware/pix/src/app/input.cpp`)
+gives it the keys:
+
+| `pix_photo()` | In the game | On the board |
+|---|---|---|
+| `VIEW` | a camera view waits for the shutter or for C; A and B do nothing | key B and the middle third of the glass are the shutter, C goes back; the labels say "B Photo" and "C Back" |
+| `BUSY` | that view starts, or saves a photo: no button is looked at | the same labels. A C pressed now is kept, and given to the toy as soon as it waits again |
+| `FIRST` | set-up, the picture of the owner: only the shutter does something | as `VIEW`, without the way back |
+| `KEYS` | a view in which A and B do something too (read in the code, not met in play) | a "Photo" button above the picture |
+| `ICON` | the toy shows its little camera at the bottom left: a photo of the screen (the room, EXPLORE, a party) | the "Photo" button, or a tap on the little camera itself |
+| `NO` | nothing (or the album is full) | no shutter |
+| `UNKNOWN` | not the Pix Party: the earlier Pix's scenes are not known | the "Photo" button, always |
+
+How it knows: every scene of the Party keeps the address of its object at a fixed place, the object's +2 is the part of the scene that runs and
+its +6 that part's step. Each camera view has one step in which it waits (the table `views` in `pix_machine.c`: OUTSIDE, INSIDE, a party's
+INSIDE and COOK, FEED > COOK and set-up were met in play and followed step by step, two more only read in the code). The little camera is the scene
+manager's (0x300013F0): +8 is 1 while a scene runs, +0x30 is set where that scene allows a photo of the screen.
+
+**The colour circles** (red, yellow, blue, white, black: a tap puts that plain colour in front of the camera) stand on a bar with a white and a
+dark line, so that neither a black nor a white camera picture hides one of them. They come with the camera's first frame and go the moment the
+view is left or its scene ends (`noteViewLeft()` in `pix.ino`, `pix_scene_over()`: the scene manager's +8 is not 1): the camera's last frame
+comes up to 0.2 s after that, and waiting for the frames to stop left them lying over the next screen for 0.8 s. In EXPLORE and at a party the
+little camera comes and goes in the middle of the scene while the toy's camera runs on, and the circles stay.
+
+Checked on the board and with the board's own `input.cpp` and `screen.cpp` run on the PC, with the finger and with the keys: out of the view at once with C,
+a C in the middle of a photo, quick taps, every view of the table that is met in play.
 
 ### The album: the JPEG decoder (13 November)
 
@@ -370,19 +421,20 @@ input wait. With bit 6 set (the camera) nothing changed; mode 3 neither.
 
 **What the album and SOCIAL do now** (checked on the C machine from a grown pet with three photos, and on ccheck's
 photo path in both machines):
-- CAMERA > ALBUM: the badge page ("025~001", the 25 slots), B: the newest photo full screen with "3/ 3" and arrows;
+- CAMERA > ALBUM: the badge page ("025~001", a badge for 25 photos), B: the newest photo full screen with "3/ 3" and arrows;
   A goes to the older ones (each is decoded when shown); B on a photo: EDIT / UPLOAD / DELETE (UPLOAD greyed for the
   egg-screen picture and for every photo while the pet is a baby). EDIT > FILTERS changes the picture (a grey filter
   seen), DONE asks KEEP EDITING?. C goes back: photo, badge page, CAMERA's list, the menu, the room.
 - PHONE > SOCIAL (not offered to a baby: B does nothing on PHONE): the pet on its phone, the badge page, B: the newest
   photo, B: the photo darkened in a frame, B: the frame on white, then **CAPTION THIS!** with 8 green cells: B opens a
   row of letters (A scrolls it, B picks one, C closes the row; C on the cells goes back to the framed photo and the
-  album). How a caption is confirmed was not found: left a few seconds the screen goes back to the room by itself
+  album). A caption is confirmed by going past its last cell: A on the 8th asks REALLY SURE?, YES asks IS THIS OKAY?,
+  YES posts the photo (it shows "1/ 1", then the room). Left alone a few seconds the screen goes back to the room by itself
   (with a write of the settings at flash 0x7FF000), as it does after letters were picked. Nothing unmodelled is touched
   on the way (the hardware log shows only the clock chip, the flash controller, the buttons, the watchdog and the display).
   UPLOAD in the album's menu leads to the same framed photo and CAPTION THIS!.
-- Not looked at: DELETE, EDIT > STICKERS, EDIT > DONE's saving (it may encode again), the E-SHOP and FOOD entries of
-  PHONE.
+- DELETE, EDIT > STICKERS, EDIT > DONE's saving (it encodes again and keeps the edited photo as a new one), the E-SHOP and
+  FOOD entries of PHONE: all looked at on 24 December 2026, see "Every feature once" at the end.
 
 **State.** The decoder's state is in `PixState` (`JpegDec jdec`: the tables, the 4 KB input buffer, the bit position,
 the predictions, the channels; 4304 bytes on the PC) and the scaler's waiting input in its existing buffer; the layout
@@ -583,7 +635,8 @@ added 4304 on 13 November, its 4 KB input buffer most of it, and the state layou
   instructions; a native (0x1006C16E, below) does its rounds at once. `ccheck.py --path care` now ends with CAMERA > TAKE PHOTO >
   OUTSIDE, out with C, in again, back to the room: the same in both machines. The shutter in the camera view and on the dark
   egg screen start the JPEG encoder (0x40027000) with the scaler in mode 3 and wait for its "done" with no way to give up;
-  modelled since 12 November ("Taking a photo"). The shutter also stops the camera, so the 3 s wait comes there too.
+  modelled since 12 November ("Taking a photo"). The shutter also stops the camera, so the 3 s wait came there too. **The wait is gone since 24 December
+  2026** ("The camera's stop").
 * **Statics outside `PixState`** (an RV32 build, `-DPIX_STATE_PTR`, -O2): writable 9.7 KB: the page cache `tlb` 3072, `pal565`
   2048 (16384 since 13 November, and `pal888` the same: "Cooking"), `cpu` 1072 (registers, idle snapshots), the core's merged globals 1416, `icache` 512, the machine's globals 348,
   `note_bits` 276, `natives` 256, `counts` 176, the native counts 3 x 128, `nat_log` 16 entries (192), and words; read-only 12.6
@@ -2617,7 +2670,7 @@ Checked (C machine, both ROMs):
   v3: 21,149 (41,766) against 463,288 (1,452,480); 13,015 (21,242) against 131,884 (1,907,655).
 - From the give: at camera rate 30 taken 1 frame later, the flag 3 (v3 2), the rays 13 (v3 171); at rate 4 taken 13
   frames later (the next camera frame), the flag 15 (v3 14), the rays 197 (both). The long gaps are the camera's stop on
-  the way out, which waits for the scaler (the toy's code at 0x1006C16E / v3 0x1006335A, "Taking a photo"): the same
+  the way out as it was then (until 24 December 2026, "The camera's stop"), which waited for the scaler (the toy's code at 0x1006C16E / v3 0x1006335A, "Taking a photo"): the same
   wait follows a camera read at rate 4 and leaving the view with C (about 170 frames); it depends on where in the camera
   frame the stop falls, not on the hook.
 - Saved while a payload waits and loaded (it stays), or saved with the screen up and loaded into a fresh DLL with the hook
@@ -2846,6 +2899,29 @@ Interpreted instructions in the 120 frames after the choice (the Set L31 table):
 1,538,933 -> 1,540,108. The switch's frames now also run interrupt 63 and the PLL code, and the boot ROM's delays count at
 162 MHz; most in a frame 43,162 / 37,138 (+36).
 
+### Filters and parties: eight more entries (24 December 2026)
+
+Two things still held the picture on the board (about 27,000 interpreted instructions fit in one of its 13.3 ms frames).
+
+- **ALBUM > EDIT > FILTERS**: each press of A filters the whole 128 x 128 photo in one step of the game (0x1003AC68): 1.8
+  million instructions for grey and for vivid, 0.3 million for the negative, so most of a second with nothing moving.
+  `NAT_FILTER` does the pixels of the three inner loops (0x1003ACF0, 0x1003AD34, 0x1003AC84) with the toy's own integer
+  steps to hue, saturation and value and back (0x1003AABE, 0x1003AB90) and their instruction counts branch by branch.
+- **A party with friends** (PARTY > INVITE): six to eight blocks of 256 colours at once. A third of the work was memcmp
+  (0x7838) over palettes that lie at odd addresses; the blocks going into the picture unit's table a halfword at a time
+  (0x104A, through a call each) and into the request (0x1176) took 10,000 instructions a change. `NAT_WCMP` (words at 0x7842, bytes at
+  0x7870), `NAT_PAL` (blocks of 256 at 0x109E, of 16 at 0x1064) and `NAT_CP16` (0x11CC).
+
+Interpreted instructions a frame, before and after, in five stretches of random play with parties: 40,660 and 22,732 (the heaviest frame 101,057
+and 47,993), 29,724 and 22,048, 28,844 and 20,879, 21,202 and 18,412, 18,660 and 16,707. In 60,000 frames of random play
+with each of eight seeds the board would now fall behind once, by 0.28 s; one of them fell 12.7 s behind before.
+
+Checked: the verify build over 11 photos with the three filters (2.1 million rounds) and over 80,000 frames of random play
+with parties (seeds 4, 9, 10): 0 mismatches; the old and the new build side by side over 31,614 frames of filters and 70,000
+of random play (seeds 4, 11): picture, sound, registers, cycles, flash and RAM the same; `ccheck.py` full, care, photo and
+cook as above. Only in the Pix Party's table (v3 was not at hand). The table now holds 60 entries, 62 with the QR hook's
+two, of `NAT_MAX` 64; a build with more than fit stops with an error.
+
 ## The board on its cell (15 November)
 
 What the board app (`firmware/pix`) does to save the cell, and how to see what it saves. Nothing of this is in the two machines:
@@ -2983,16 +3059,63 @@ videos). Now each of the two shows the list itself, on its menu's canvas over it
 - The Smart app keeps the table in PSRAM while the list is open: its internal RAM had no 1.4 KB left (the link failed by
   1,272 bytes with it as a static).
 
-Pix serial `G` prints the list (13 games read from the card in about 190 ms on the owner's board, the same 13 in the same
-order as the Tamagotchi app's list in the owner's video). The Tamagotchi app is unchanged; its start-up list (the `pickgame`
-flag) is still what the Smart app's serial `X` uses.
+The list took about 190 ms to read for 13 games on the owner's board, the same 13 in the same order as the Tamagotchi app's list in the owner's
+video. The Tamagotchi app is unchanged; its start-up list (the `pickgame` flag) is still what the Smart app's serial `X` uses.
 
-**No taps in the menus.** The Tamagotchi app's menu code has taps on its rows, but they are compiled out
+**One menu for both apps (24 December 2026).** The Pix's and the Smart's menu had grown apart, from each other and from the Tamagotchi app's.
+Both now include `firmware/libraries/TamaBoard/src/board_app_menu.h` once, in their `menu.cpp`: the pages, rows and lists of the Tamagotchi app, with the
+app's own rows handed in. It draws on one canvas over the kept picture and pushes only the rows that change: 11 to 16 ms from the key to
+the panel (`t` in an open menu prints it for every key). The card is read by a task of its own meanwhile: the list of games, the pictures
+beside it and the borders are there when they are asked for.
+
+**No taps in the menus** (the shared menu keeps to it: `MENU_TAPS` in `board_app_menu.h`). The Tamagotchi app's menu code has taps on its rows, but they are compiled out
 (`TOUCH_FEATURE = false` in its `app.h`): none of its menus take a touch. Taps were added to the Pix and Smart menus the
 same evening on a misreading of that code and taken out again within the hour at the owner's word ("the others don't let
 you select a device with tap ... it's not needed at all"). The menus of all three apps are worked with the keys only. (The
 removed version is kept in `backups/taps_removed/`.) Read from the Smart app's code while doing this, not seen on the
 board: a touch on the panel while the Smart's menu is open is still handed to its game as a tap once the menu closes.
+
+## Every feature once (24 December 2026)
+
+The Pix Party, on the PC (the C machine at the board's settings: camera rate 4, `pix_drop_cache_ram(1)`, the natives on), each
+followed to its end and looked at. Only what the sections above do not have yet.
+
+- **Photos.** OUTSIDE; INSIDE: A goes round four places, the room, a roped-off door, the garden and the park. A baby can only
+  be photographed in its room, a child in the garden and the park too; B does nothing at the door. The photo is taken with
+  the shutter (+ in the middle), SAVED!, back to the view.
+- **EXPLORE** (GO OUT): the shutter works while the small camera icon is at the bottom left. A friend turns up after a while
+  and there is a new icon for a photo together. Friends met here can be invited to a party.
+- **A party with friends**: PARTY > INVITE > CONNECT TO INVITE? NO > PICK GUESTS FROM LIST > RANDOM > B > IS THIS OKAY?
+  YES. Presents, then a menu: COOK (two photos make a cake that all eat), PHOTO (the shutter works when the icon shows; a
+  count of 3), BINGO (slide to turn the drum), DJ PLAY (slide the way the arrows point; the bar fills). C: END THE PARTY?
+- **PHONE > FOOD**: B on a dish, ORDER? (starts on NO), YES. About 12 minutes later the delivery comes, the dish is eaten and
+  SAVE FAVORITE? asked. E-SHOP and TAMA STORE sell items, NOT ENOUGH! without the money.
+- **ARCADE**: Coffee Cup (slide A B C or C B A: a calm slide fills the hearts, fast ones frighten the Tamagotchi), Balloons
+  (A, B, C pop the left, middle and right one; the coins fall and are caught).
+- **CONNECT > DOWNLOAD** with the toy's own reader (the QR hook off): 6 codes of 6 read from the camera and stored. It costs
+  6.2 million instructions in five frames, so nearly 3 s of standing still on the board; there the list is used instead
+  ("Download codes").
+
+**Slides on the board's glass.** The toy counts a slide only when each pad is down for at least 3 frames, one after the
+other, no more than 15 frames apart, the first up before the last is down. `t_touch.py` compiles the board's own
+`input.cpp` for the PC and moves a finger over it: of slides of 30 to 70 ms none counted, of 100 ms most. A finger that
+rested on the line between two zones pressed both in turn. `input.cpp` now gives the toy every zone a finger crosses, in
+order, for 48 ms at least, and a finger has to be 14 pixels past a line to change zones: all from 40 to 400 ms count.
+
+## A camera on the USB-C socket (24 December 2026)
+
+Wanted: a small USB camera on the board's socket in place of the pictures in `/pix_camera`. Only the first step is there, a look: the
+menu's row "USB camera" in a build with `PIX_USB_CAMERA` 1 (`firmware/pix/src/app/usbcam.h`; 0 in every release, and the code is not even compiled then).
+It starts the chip's USB host for at most 4 s with the toy paused, asks what is on the socket, says its name and the picture size that would suit, writes
+the camera's description to `/pix_camera/usb_camera.txt` and gives the port back to the serial side. With a computer on the cable it does not start at all.
+
+- **The board cannot power a camera.** Its socket has the 5.1 k pull-downs of a device and its 5 V goes only into the power chip, which cannot send any
+  out (Waveshare's schematic). A camera needs a USB-C splitter with a supply of its own.
+- `usbcam_desc.h` reads the camera's description and picks the picture: 320 x 240 YUY2 first, which is the toy's Y Cb Y Cr byte for byte, then JPEG of that
+  size, then the nearest. `t_usbcam.py` runs it on the PC over the descriptions of real cameras (Espressif's own tests hold some), cut short at every byte and with bytes changed.
+- Not done: the video itself. The socket is full speed (12 Mbit/s): 320 x 240 YUY2 fits about five times a second, and the toy is given four. The
+  frames go to `pix_set_camera()`, as the pictures do.
+- Not tried with a real camera: none was on a powered splitter so far.
 
 ## Credits
 

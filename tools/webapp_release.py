@@ -3,11 +3,10 @@
     python tools/webapp_release.py            every device
     python tools/webapp_release.py lcd154     only the Touch-LCD-1.54 (its folder firmware/lcd154)
 
-Run it after tools/build.py (and tools/build.py --board lcd154, whose builds are in build/tama_lcd154 and build/meets_lcd154).
+Run it after tools/build.py (and tools/build.py --board lcd154, whose builds are in build/<app>_lcd154).
 A build made for the other device is refused, and so are two devices with different version numbers: the page knows one number. Raise the number in firmware/tama/src/app/version.h first: the page only sees that number.
 Write what is new in tools/release_note.txt, a sentence or two: the page shows it under the new version's number.
-The Smart app is included when it has been built (tools/smart/README.md), but never committed: it contains code generated from a
-Smart dump, and .gitignore keeps webapp/firmware/smart.bin out (the same rule as prebuilt/smart.bin).
+A Smart build with code generated from a dump (tools/build.py smart --speed-files) is refused.
 """
 import hashlib
 import json
@@ -25,8 +24,6 @@ IMAGES = {
     "tama": ("tama/tama.ino.bin", 0x10000),
     "meets": ("meets/tama.ino.bin", 0x610000),
     "pix": ("pix/pix.ino.bin", 0xB10000),
-    # Built from code made from a Smart dump: written by your own copy of the page only. The repository's .gitignore keeps
-    # webapp/firmware/smart.bin out, and the page installs without it where it is missing.
     "smart": ("smart/smart.ino.bin", 0x310000),
 }
 LCD154_IMAGES = {
@@ -34,10 +31,12 @@ LCD154_IMAGES = {
     "partitions": ("tama_lcd154/tama.ino.partitions.bin", 0x8000),
     "tama": ("tama_lcd154/tama.ino.bin", 0x10000),
     "meets": ("meets_lcd154/tama.ino.bin", 0x610000),
+    "pix": ("pix_lcd154/pix.ino.bin", 0xB10000),
+    "smart": ("smart_lcd154/smart.ino.bin", 0x310000),
 }
 # the page's name for a device (webapp/js/devices.js) -> (its images, its folder in webapp/firmware)
 DEVICES = {"amoled216": (IMAGES, ""), "lcd154": (LCD154_IMAGES, "lcd154")}
-LCD154_MARK = b" for LCD-1.54"  # in the version line of the 1.54's apps (firmware/tama/src/app/console.cpp)
+LCD154_MARK = b" for LCD-1.54"  # in the version line of the 1.54's apps (console.cpp of the Tamagotchi app, board_files.cpp of the others)
 
 
 def release(device, version, note):
@@ -46,12 +45,12 @@ def release(device, version, note):
     loaded = {}
     for name, (source, _) in images.items():  # all read and checked before anything is written
         path = os.path.join(BUILD, *source.split("/"))
-        if name == "smart" and not os.path.exists(path):
-            continue
         data = open(path, "rb").read()
+        if name == "smart" and (b"code: with speed files" in data or b"code: own\0" not in data):
+            sys.exit("%s has code generated from a dump in it, or is an old build: nothing was released (python tools/build.py smart)" % path)
+        if name not in ("bootloader", "partitions") and (LCD154_MARK in data) != (device == "lcd154"):
+            sys.exit("%s is not a build for the %s: nothing was released" % (path, device))
         if name in ("tama", "meets"):
-            if (LCD154_MARK in data) != (device == "lcd154"):
-                sys.exit("%s is not a build for the %s: nothing was released" % (path, device))
             if version.encode() + b"\0" not in data:
                 sys.exit("%s is not version %s (firmware/tama/src/app/version.h): build it again" % (path, version))
         loaded[name] = data

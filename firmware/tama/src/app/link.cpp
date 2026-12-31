@@ -1,6 +1,6 @@
 #include "link.h"
 
-#include <WiFi.h>
+#include <esp_event.h>
 #include <esp_heap_caps.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -8,33 +8,40 @@
 #include "app.h"
 #include "core_exports.h"
 
+// The table of the other boards is used by the Wi-Fi task (receive and sent callbacks) and by the main task.
+static portMUX_TYPE peersLock = portMUX_INITIALIZER_UNLOCKED;
+#define LINK_PEERS_LOCK() portENTER_CRITICAL(&peersLock)
+#define LINK_PEERS_UNLOCK() portEXIT_CRITICAL(&peersLock)
+#include "link_peers.h"
+
 constexpr int RX_QUEUE = 1024;  // records, in PSRAM
 constexpr int TX_QUEUE = 1024;
-constexpr int RECORDS_PER_FRAME = 14;
-constexpr int RECORD_SIZE = 16;
-constexpr uint8_t FRAME_RECORDS = 0xA7;  // {A7, seq, records...}
-constexpr uint8_t BEACON_0 = 0x7A, BEACON_1 = 0x71;
+constexpr int RECORD_SIZE = LINK_RECORD_SIZE;
+constexpr uint8_t BEACON_0 = 0x7A;
+constexpr uint8_t LINK_FRAME_MEETS = 0xA8;  // {A8, seq, records...}: the Meets / On family's frames (link.h)
+constexpr uint8_t LINK_FRAME_NFC = 0xA9;    // the 4U family's
+// (from here on a family's frames start with a byte of their own in the order of the families: AA the v3 ... AD the Friends)
+constexpr uint8_t LINK_FRAME_LAST = LINK_FRAME_RECORDS + (LINK_FAMILY_LAST - LINK_FAMILY_EPSON);
+static_assert(LINK_FRAME_NFC - LINK_FRAME_RECORDS == LINK_FAMILY_NFC - LINK_FAMILY_EPSON, "frame bytes follow the families");
+static uint8_t beaconFamily = LINK_FAMILY_EPSON;  // the beacon's second byte (link.h)
 constexpr uint32_t BEACON_INTERVAL_MS = 50;
-constexpr uint32_t PEER_QUIET_MS = 8000;    // no frame or beacon for this long: the other board is gone
-constexpr uint32_t FRAME_TIMEOUT_MS = 100;  // no send callback for this long: send the frame again
-constexpr int FAILED_FRAMES_BEFORE_FORGET = 8;
-constexpr int SEND_ERRORS_BEFORE_RESTART = 25;
 constexpr uint32_t REPORT_INTERVAL_MS = 5000;
 constexpr uint8_t FIRST_CHANNEL = 1, LAST_CHANNEL = 13;
 
 static const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 static LinkMode mode = LINK_ESPNOW;
-static bool radioUp = false;
+static bool radioUp = false;   // the link is up, over the radio or over USB
+static bool espNowUp = false;  // Wi-Fi and ESP-NOW are on
 static bool radioRestartDue = false;  // sends kept failing: linkRadioTick turns the radio off, outside the game's turn
 static uint8_t channel = FIRST_CHANNEL;
+static void wifiDown();
 
 // ---- receive side: records from the other board, read by the game --------------------------------------------------------
 static uint8_t (*rxRing)[RECORD_SIZE];
 static volatile uint32_t rxWrite = 0, rxRead = 0, rxDropped = 0;
 static portMUX_TYPE rxLock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t recordsIn = 0, recordsOut = 0;
-static int lastFrameSeq = -1;
 
 static void pushReceived(const uint8_t *record) {
   portENTER_CRITICAL(&rxLock);
@@ -52,46 +59,40 @@ void linkAcceptBridgeRecord(const uint8_t *record) {
   pushReceived(record);
 }
 
-// ---- the other board ----------------------------------------------------------------------------------------------------------
-static uint8_t peerMac[6];
-static volatile bool peerSeen = false;
-static bool peerAdded = false;
-static volatile uint32_t peerHeardMs = 0;
+// ---- the other boards: up to three, see link_peers.h --------------------------------------------------------------------------
+static LinkPeers peers;
 static volatile uint8_t beaconChannel = 0, beaconFixed = 0;
-static uint8_t beaconMac[6];
 static uint32_t beaconSentMs = 0, reportMs = 0;
-
-static volatile uint32_t sendOk = 0, sendFail = 0, beaconsIn = 0, failedFrameRun = 0;
-static uint32_t sendErrors = 0, sendErrorRun = 0;
-static int lastSendError = 0;
+static volatile uint32_t beaconsIn = 0;
 
 // ---- send side: a queue of records, sent as frames with one frame in flight ---------------------------------------------
 static uint8_t (*txRing)[RECORD_SIZE];
-static uint32_t txWrite = 0, txRead = 0, txDropped = 0;
-enum FrameState : uint8_t { FRAME_IDLE, FRAME_IN_FLIGHT, FRAME_DELIVERED, FRAME_FAILED };
-static volatile uint8_t frameState = FRAME_IDLE;
-static uint8_t frameSeq = 0, frameRecords = 0;
-static uint32_t frameSentMs = 0, framesResent = 0;
+static uint32_t txDropped = 0;
 
 static void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-  if (len == 4 && data[0] == BEACON_0 && data[1] == BEACON_1) {
-    if (info && info->src_addr)
-      memcpy(beaconMac, info->src_addr, 6);
+  const uint8_t *from = info ? info->src_addr : nullptr;
+  if (len == 4 && data[0] == BEACON_0 && data[1] >= LINK_FAMILY_EPSON && data[1] <= LINK_FAMILY_LAST) {
+    if (data[1] != beaconFamily)
+      return;  // a board with another family of game on its Link screen: not a partner
     beaconChannel = data[2];
     beaconFixed = data[3];
     beaconsIn++;
-    peerHeardMs = millis();
+    // A board that cannot move and is on another channel is followed first (followBeacon); its next beacon makes it a partner.
+    if (from && (!data[3] || data[2] == channel))
+      linkPeersHeard(peers, from, millis());
     return;
   }
-  peerHeardMs = millis();
-  if (len >= 2 && data[0] == FRAME_RECORDS && (len - 2) % RECORD_SIZE == 0) {
-    if (data[1] == lastFrameSeq)
-      return;  // a repeat: the frame arrived but its acknowledgement was lost
-    lastFrameSeq = data[1];
+  if (len >= 2 && (len - 2) % RECORD_SIZE == 0 && data[0] >= LINK_FRAME_RECORDS && data[0] <= LINK_FRAME_LAST) {
+    if (data[0] != (peers.frameKind ? peers.frameKind : LINK_FRAME_RECORDS))
+      return;  // another family's frame
+    if (!from || !linkPeersTakeFrame(peers, from, data[1], millis()))
+      return;  // a repeat (the frame arrived but its acknowledgement was lost), or a fourth other board
     for (int o = 2; o + RECORD_SIZE <= len; o += RECORD_SIZE)
       pushReceived(data + o);
     return;
   }
+  if (len % RECORD_SIZE)
+    return;  // nothing of ours
   for (int o = 0; o + RECORD_SIZE <= len; o += RECORD_SIZE)
     pushReceived(data + o);  // plain records (USB bridge tests)
 }
@@ -99,82 +100,62 @@ static void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int 
 static void onSent(const esp_now_send_info_t *tx, esp_now_send_status_t status) {
   if (!tx || !tx->des_addr || tx->des_addr[0] == 0xFF)
     return;  // beacons and broadcasts have no acknowledgement
-  if (status == ESP_NOW_SEND_SUCCESS) {
-    sendOk++;
-    failedFrameRun = 0;
-  } else {
-    sendFail++;
-    failedFrameRun++;
-  }
-  if (frameState == FRAME_IN_FLIGHT)
-    frameState = status == ESP_NOW_SEND_SUCCESS ? FRAME_DELIVERED : FRAME_FAILED;
+  linkPeersSent(peers, tx->des_addr, status == ESP_NOW_SEND_SUCCESS);
 }
 
-static void forgetPeerAndQueue() {
-  txRead = txWrite;
-  frameRecords = 0;
-  frameState = FRAME_IDLE;
-  lastFrameSeq = -1;
+// ---- what link_peers.h needs of the radio --------------------------------------------------------------------------------------
+static int radioSend(void *, const uint8_t *mac, const uint8_t *data, int len) {
+  return (int)esp_now_send(mac ? mac : BROADCAST, data, len);
 }
+
+static bool radioAddPeer(void *, const uint8_t *mac) {
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, mac, 6);
+  peer.channel = 0;
+  peer.encrypt = false;
+  const bool added = esp_now_add_peer(&peer) == ESP_OK || esp_now_is_peer_exist(mac);
+  static uint32_t failureSaidMs = 0;
+  if (added || millis() - failureSaidMs > 2000) {  // a failed add is tried again with every tick: say it now and then only
+    if (!added)
+      failureSaidMs = millis();
+    Serial.printf("[link] other board %02x:%02x:%02x:%02x:%02x:%02x on channel %u%s\n", mac[0], mac[1], mac[2], mac[3], mac[4],
+                  mac[5], channel, added ? "" : " (add failed)");
+  }
+  return added;
+}
+
+static void radioDelPeer(void *, const uint8_t *mac) {
+  esp_now_del_peer(mac);
+  Serial.printf("[link] board %02x:%02x:%02x:%02x:%02x:%02x quiet or not acking - searching for it again\n", mac[0], mac[1], mac[2],
+                mac[3], mac[4], mac[5]);
+}
+
+// A group of three or four boards: 6 Mbit/s for the frames to each board, in place of the 1 Mbit/s that ESP-NOW uses by default.
+// The boards lie next to each other, so the shorter reach does not matter.
+static void radioSetFast(void *, const uint8_t *mac) {
+  esp_now_rate_config_t rate = {};
+  rate.phymode = WIFI_PHY_MODE_11G;
+  rate.rate = WIFI_PHY_RATE_6M;
+  const esp_err_t err = esp_now_set_peer_rate_config(mac, &rate);
+  Serial.printf("[link] board %02x:%02x:%02x:%02x:%02x:%02x: quicker rate for a group %s (0x%x)\n", mac[0], mac[1], mac[2], mac[3],
+                mac[4], mac[5], err == ESP_OK ? "set" : "NOT set", (unsigned)err);
+}
+
+static const LinkRadioOps radioOps = {nullptr, radioSend, radioAddPeer, radioDelPeer, radioSetFast};
 
 // Moves the send queue along; called often from the main task.
 static void pumpSendQueue() {
-  const uint32_t ms = millis();
-  if (failedFrameRun >= FAILED_FRAMES_BEFORE_FORGET && peerAdded) {
-    // Frames to the peer are not acknowledged (it left, or we are on different channels). Hammering it fills ESP-NOW's queue
-    // (error NO_MEM, nothing sent for minutes): forget it and find it again from its beacons.
-    failedFrameRun = 0;
-    esp_now_del_peer(peerMac);
-    peerAdded = false;
-    peerSeen = false;
-    frameState = FRAME_IDLE;
-    Serial.println("[link] peer not acking - searching for it again");
+  linkPeersPump(peers, radioOps, millis());
+  if (peers.restartDue) {
+    peers.restartDue = false;
+    Serial.printf("[link] send keeps failing (err 0x%x, internal heap free %u): restarting the radio\n",
+                  (unsigned)peers.lastSendError, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    radioRestartDue = true;  // not here: this can be inside the core's link_tx, which goes on using E->link
   }
-  if (frameState == FRAME_DELIVERED) {
-    txRead += frameRecords;
-    frameRecords = 0;
-    frameSeq++;
-    frameState = FRAME_IDLE;
-  } else if (frameState == FRAME_FAILED) {
-    frameState = FRAME_IDLE;
-    framesResent++;  // the same frame goes out again
-  } else if (frameState == FRAME_IN_FLIGHT && ms - frameSentMs > FRAME_TIMEOUT_MS) {
-    frameState = FRAME_IDLE;
-    framesResent++;  // no callback: try again
-  }
-  if (frameState != FRAME_IDLE || txWrite == txRead)
-    return;
-
-  if (!frameRecords)
-    frameRecords = (uint8_t)min<uint32_t>(txWrite - txRead, RECORDS_PER_FRAME);
-  uint8_t frame[2 + RECORD_SIZE * RECORDS_PER_FRAME];
-  frame[0] = FRAME_RECORDS;
-  frame[1] = frameSeq;
-  for (int k = 0; k < frameRecords; k++)
-    memcpy(frame + 2 + RECORD_SIZE * k, txRing[(txRead + k) % TX_QUEUE], RECORD_SIZE);
-  const bool unicast = peerAdded;
-  frameState = FRAME_IN_FLIGHT;
-  frameSentMs = ms;
-  const esp_err_t err = esp_now_send(unicast ? peerMac : BROADCAST, frame, 2 + RECORD_SIZE * frameRecords);
-  if (err != ESP_OK) {  // queue busy or peer gone: try again next call. A long run of these means the peer entry is bad
-    frameState = FRAME_IDLE;
-    lastSendError = err;
-    sendErrors++;
-    if (++sendErrorRun >= SEND_ERRORS_BEFORE_RESTART) {
-      sendErrorRun = 0;
-      Serial.printf("[link] send keeps failing (err 0x%x, internal heap free %u): restarting the radio\n",
-                    (unsigned)err, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-      radioRestartDue = true;  // not here: this can be inside the core's link_tx, which goes on using E->link
-    }
-    return;
-  }
-  sendErrorRun = 0;
-  if (!unicast)
-    frameState = FRAME_DELIVERED;  // broadcast (no peer yet): nothing acknowledges it
 }
 
 static void sendBeacon() {
-  const uint8_t beacon[4] = {BEACON_0, BEACON_1, channel, 0};
+  const uint8_t beacon[4] = {BEACON_0, beaconFamily, channel, 0};
   esp_now_send(BROADCAST, beacon, sizeof beacon);
 }
 
@@ -188,51 +169,21 @@ static void followBeacon() {
     esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
     Serial.printf("[link] moved to the other board's channel %u\n", channel);
   }
-  if (!peerSeen && (heard == channel || !beaconFixed)) {
-    memcpy(peerMac, beaconMac, 6);
-    peerSeen = true;
-  }
-}
-
-static void addPeerIfNeeded() {
-  if (!peerSeen || peerAdded)
-    return;
-  esp_now_peer_info_t peer = {};
-  memcpy(peer.peer_addr, peerMac, 6);
-  peer.channel = 0;
-  peer.encrypt = false;
-  peerAdded = esp_now_add_peer(&peer) == ESP_OK || esp_now_is_peer_exist(peerMac);
-  Serial.printf("[link] other board %02x:%02x:%02x:%02x:%02x:%02x on channel %u%s\n", peerMac[0], peerMac[1],
-                peerMac[2], peerMac[3], peerMac[4], peerMac[5], channel,
-                peerAdded ? "" : " (add failed, staying on broadcast)");
-}
-
-static void dropQuietPeer() {
-  // Signed, and the clock read after peerHeardMs: a beacon arriving during this tick (receive callback, other core) stamps a time
-  // later than one read at the top of the tick, and the unsigned difference wrapped to ~49 days: the peer was dropped with the
-  // records queued for it, every few seconds, cutting IR messages short (2026-11-20).
-  const uint32_t heard = peerHeardMs;
-  if (!peerSeen || (int32_t)(millis() - heard) <= (int32_t)PEER_QUIET_MS)
-    return;
-  if (peerAdded)
-    esp_now_del_peer(peerMac);
-  peerSeen = false;
-  peerAdded = false;
-  forgetPeerAndQueue();  // what was queued for it is dropped
-  Serial.println("[link] other board quiet - back to searching");
 }
 
 static void reportHealth(uint32_t ms) {
-  if (!peerSeen || ms - reportMs < REPORT_INTERVAL_MS)
+  const int boards = linkPeersCount(peers, false);
+  if (!boards || ms - reportMs < REPORT_INTERVAL_MS)
     return;
   reportMs = ms;
   Serial.printf(
-      "[link] ch %u  records out %lu in %lu (dropped %lu)  frames ok %lu failed %lu resent %lu  queued %lu lost %lu  "
+      "[link] ch %u  other boards %d  records out %lu in %lu (dropped %lu)  frames ok %lu failed %lu resent %lu  queued %lu lost %lu  "
       "beacons in %lu  ir tx %lu rx %lu  send errors %lu (last 0x%x)  heap %u\n",
-      channel, (unsigned long)recordsOut, (unsigned long)recordsIn, (unsigned long)rxDropped, (unsigned long)sendOk,
-      (unsigned long)sendFail, (unsigned long)framesResent, (unsigned long)(txWrite - txRead), (unsigned long)txDropped,
-      (unsigned long)beaconsIn, (unsigned long)E->irg_tx_events, (unsigned long)E->irg_rx_events,
-      (unsigned long)sendErrors, (unsigned)lastSendError, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      channel, boards, (unsigned long)recordsOut, (unsigned long)recordsIn, (unsigned long)rxDropped,
+      (unsigned long)peers.sendOk, (unsigned long)peers.sendFail, (unsigned long)peers.framesResent,
+      (unsigned long)(peers.txWrite - peers.txRead), (unsigned long)txDropped, (unsigned long)beaconsIn,
+      (unsigned long)E->irg_tx_events, (unsigned long)E->irg_rx_events, (unsigned long)peers.sendErrors,
+      (unsigned)peers.lastSendError, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
 void linkRadioTick() {
@@ -250,45 +201,110 @@ void linkRadioTick() {
     sendBeacon();
   }
   followBeacon();
-  addPeerIfNeeded();
-  dropQuietPeer();
+  linkPeersAddNew(peers, radioOps);
+  linkPeersDropGone(peers, radioOps, ms);
   reportHealth(ms);
 }
 
 void linkRadioStop() {
-  if (!radioUp || mode != LINK_ESPNOW)
+  if (!radioUp)
     return;
-  esp_now_unregister_recv_cb();
-  esp_now_unregister_send_cb();
-  esp_now_deinit();
-  WiFi.mode(WIFI_OFF);
+  Serial.println(espNowUp ? "[link] radio off (not on the Link screen)" : "[link] USB link closed");
+  if (espNowUp) {
+    esp_now_unregister_recv_cb();
+    esp_now_unregister_send_cb();
+    esp_now_deinit();
+    wifiDown();
+    espNowUp = false;
+  }
   radioUp = false;
-  peerSeen = false;
-  peerAdded = false;
   beaconChannel = 0;
-  forgetPeerAndQueue();
+  linkPeersReset(peers);  // the radio forgot its partners with esp_now_deinit
   rxRead = rxWrite;
   link_close(&E->auto_link_storage);
   E->link = NULL;
-  Serial.println("[link] radio off (not on the Link screen)");
 }
 
 bool linkRadioUp() {
   return radioUp;
 }
 bool linkTrafficPending() {
-  return txWrite != txRead || rxRead != rxWrite;
+  return peers.txWrite != peers.txRead || rxRead != rxWrite;
 }
+// From the radio to USB or back: the link closes, and the game's link code opens it again, the new way, when it next uses the IR port. (It used to
+// go on as if nothing had changed: back on the radio it found no other board, and over USB the Wi-Fi stayed on for nothing.)
 void linkSetMode(LinkMode m) {
+  if (m == mode)
+    return;
+  linkRadioStop();
   mode = m;
+}
+void linkCableOut() {
+  if (mode != LINK_USB_BRIDGE)
+    return;
+  linkSetMode(LINK_ESPNOW);
+  Serial.println("[link] mode ESP-NOW: the cable is out");
 }
 LinkMode linkMode() {
   return mode;
 }
+void linkSetFamily(uint8_t family) {
+  beaconFamily = family;
+  peers.frameKind = family == LINK_FAMILY_EPSON ? 0 : (uint8_t)(LINK_FRAME_RECORDS + (family - LINK_FAMILY_EPSON));
+  peers.partnersOnly = family != LINK_FAMILY_EPSON;
+}
 
 LinkCounters linkCounters() {
-  return {recordsOut, recordsIn, rxDropped,  sendOk,        sendFail, framesResent, txWrite - txRead,
-          txDropped,  beaconsIn, sendErrors, lastSendError, channel,  radioUp};
+  return {recordsOut, recordsIn, rxDropped, peers.sendOk, peers.sendFail, peers.framesResent, peers.txWrite - peers.txRead,
+          txDropped, beaconsIn, peers.sendErrors, peers.lastSendError, channel, radioUp, (uint8_t)linkPeersCount(peers, true),
+          peers.unsent};
+}
+
+// ---- Wi-Fi on and off, by hand -------------------------------------------------------------------------------------------------
+// ESP-NOW needs the Wi-Fi driver running and nothing else. The Arduino WiFi class also starts the network stack, its own event task
+// and two network interfaces: about 19 KB of internal RAM that never came back after the first link, on top of the 25 KB a running
+// radio took, which left a P's 8 to 14 KB with the radio on (2026-12-27: one board had 7.8 KB, every send was refused with
+// ESP_ERR_ESPNOW_NO_MEM and it sat on STANDBY). Here: the default event loop (the driver posts to it), the driver, station mode.
+static bool wifiOn = false;
+static bool wifiUp() {
+  if (wifiOn)
+    return true;
+  const esp_err_t loop = esp_event_loop_create_default();
+  if (loop != ESP_OK && loop != ESP_ERR_INVALID_STATE) {  // INVALID_STATE: it is there already
+    Serial.printf("[link] event loop not made (0x%x)\n", (unsigned)loop);
+    return false;
+  }
+  wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+  cfg.static_tx_buf_num = 0;  // as the Arduino core sets them with PSRAM: sending from dynamic buffers
+  cfg.dynamic_tx_buf_num = 32;
+  cfg.tx_buf_type = 1;
+  cfg.cache_tx_buf_num = 4;
+  cfg.static_rx_buf_num = 4;
+  cfg.dynamic_rx_buf_num = 32;
+  cfg.nvs_enable = 0;  // nothing of ours is kept by the driver
+  esp_err_t err = esp_wifi_init(&cfg);
+  if (err == ESP_OK)
+    err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  if (err == ESP_OK)
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+  if (err == ESP_OK)
+    err = esp_wifi_start();
+  if (err != ESP_OK) {
+    Serial.printf("[link] Wi-Fi not started (0x%x)\n", (unsigned)err);
+    esp_wifi_deinit();
+    return false;
+  }
+  esp_wifi_set_ps(WIFI_PS_NONE);  // the radio listens all the time while a link is on
+  wifiOn = true;
+  return true;
+}
+
+static void wifiDown() {
+  if (!wifiOn)
+    return;
+  esp_wifi_stop();
+  esp_wifi_deinit();
+  wifiOn = false;
 }
 
 // ---- the core's transport interface (core/link_esp.c) ------------------------------------------------------------------------
@@ -300,21 +316,27 @@ extern "C" int linkxport_start(void) {
     rxRing = (uint8_t (*)[RECORD_SIZE])heap_caps_calloc(RX_QUEUE, RECORD_SIZE, MALLOC_CAP_SPIRAM);
   if (!txRing)
     txRing = (uint8_t (*)[RECORD_SIZE])heap_caps_calloc(TX_QUEUE, RECORD_SIZE, MALLOC_CAP_SPIRAM);
+  peers.ring = txRing;
+  peers.ringSize = TX_QUEUE;
   if (mode == LINK_ESPNOW) {
     const unsigned freeBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                    largestBefore = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    const bool started = WiFi.mode(WIFI_STA);
+    const bool started = wifiUp();
     wifi_mode_t wifiMode = WIFI_MODE_NULL;
     esp_wifi_get_mode(&wifiMode);
     Serial.printf("[link] Wi-Fi %s (mode %d), internal heap %u free / %u largest before, %u after\n",
                   started ? "started" : "FAILED to start", (int)wifiMode, freeBefore, largestBefore,
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    if (!started)
+      return 0;
     esp_wifi_set_channel(FIRST_CHANNEL, WIFI_SECOND_CHAN_NONE);
     channel = FIRST_CHANNEL;
     if (esp_now_init() != ESP_OK) {
       Serial.println("[link] ESP-NOW init failed");
+      wifiDown();
       return 0;
     }
+    espNowUp = true;
     esp_now_register_recv_cb(onReceive);
     esp_now_register_send_cb(onSent);
     esp_now_peer_info_t broadcast = {};
@@ -335,19 +357,32 @@ extern "C" void linkxport_send(const uint8_t *record) {
   if (mode == LINK_ESPNOW) {
     if (!txRing)
       return;
-    if (txWrite - txRead >=
-        TX_QUEUE - RECORDS_PER_FRAME) {  // the peer has been gone for long: do not grow without bound
+    if (!linkPeersQueue(peers, record)) {  // the others have been gone for long: do not grow without bound
       txDropped++;
       return;
     }
-    memcpy(txRing[txWrite % TX_QUEUE], record, RECORD_SIZE);
-    txWrite++;
     pumpSendQueue();
   } else {
     uint8_t frame[2 + RECORD_SIZE] = {0xA5, 0x5A};
     memcpy(frame + 2, record, RECORD_SIZE);
     Serial.write(frame, sizeof frame);
   }
+}
+
+// Several records that belong together (a frame of the 4U's NFC chip, fouru_link.cpp): they leave in one radio frame.
+extern "C" void linkxport_send_many(const uint8_t *records, int count) {
+  if (mode != LINK_ESPNOW) {
+    for (int i = 0; i < count; i++)
+      linkxport_send(records + i * RECORD_SIZE);
+    return;
+  }
+  recordsOut += (uint32_t)count;
+  if (!txRing)
+    return;
+  for (int i = 0; i < count; i++)
+    if (!linkPeersQueue(peers, records + i * RECORD_SIZE))
+      txDropped++;
+  pumpSendQueue();
 }
 
 extern "C" int linkxport_avail(void) {

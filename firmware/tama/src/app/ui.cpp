@@ -1,8 +1,9 @@
 #include "ui.h"
+#include <board_replay.h>
 
 #include "display.h"
 #ifdef TAMA_BOARD_LCD154
-#include "../ui/ui_fonts_lcd154.h"  // made at the LCD's own size (tools/ui_font_lcd154.py): the 2.16's letters halved were blurry
+#include <board_ui_fonts_lcd154.h>  // made at the LCD's own size (tools/ui_font_lcd154.py): the 2.16's letters halved were blurry
 constexpr int FONT_PX = 2;           // canvas pixels for one of the font's: the panel's halving makes one LCD pixel of them again
 #else
 #include "../ui/ui_fonts.h"
@@ -10,6 +11,7 @@ constexpr int FONT_PX = 1;
 #endif
 #include <board_loading.h>
 #include <board_menu_look.h>
+#include <board_serial.h>
 
 #ifdef TAMA_BOARD_DEVKIT
 constexpr int ROWS_PER_PUSH = 9;  // whole 3-row blocks for DevkitPanel's 3x shrink; 480 x 9 still fits the band buffer
@@ -22,7 +24,7 @@ static uint16_t *target = nullptr;
 // ---- the 1.54's larger menus --------------------------------------------------------------------------------------------------------
 // The menus are laid out on a sheet of 384 x 384 in the middle of the panel, over the game's picture. On the 1.54's small screen that was
 // tiny (the owner, 16 December), so there the sheet is the whole screen: every position and size is made a quarter larger on its way into
-// the canvas (384 -> 480), on even places so that an edge is a whole LCD pixel. The letters are made at that size (ui_fonts_lcd154.h).
+// the canvas (384 -> 480), on even places so that an edge is a whole LCD pixel. The letters are made at that size (board_ui_fonts_lcd154.h).
 // Everywhere else the two are the same and nothing happens here.
 #ifdef TAMA_BOARD_LCD154
 static bool enlarged = true;  // not for the loading screen, which has its own places on the panel
@@ -87,6 +89,8 @@ uint16_t *uiCanvasAlloc() {
   // Whole if there is a piece of memory for it; else the tallest strip that leaves the lists some room (their names, a picture).
   constexpr int HEIGHTS[] = {UI_H, 240, 160, 96, 64, 32, 16};
   constexpr size_t LEAVE_FREE = 120000;
+  displayFreePictureCopy();
+  boardReplayMakeRoom(900 * 1024);  // this canvas, a second one over it, the pictures beside a list
   for (const int rows : HEIGHTS) {
     const size_t bytes = (size_t)UI_W * rows * 2;
     if (rows < UI_H && rows > 16 && heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < bytes + LEAVE_FREE)
@@ -158,12 +162,18 @@ UiDrawScope::~UiDrawScope() {
   drawDepth--;
 }
 
-static void pushRows(const uint16_t *canvas, int y0, int h) {
+// Rows [y0, y0 + h), on the 2.16 only the columns from x0 on, w wide. There they go out at the pace of the panel's refresh (display.h); a
+// screen drawn in strips does not at each of them.
+static void pushRows(const uint16_t *canvas, int y0, int h, int x0 = 0, int w = UI_W) {
+#ifdef PANEL_BY_COLUMNS
+  displayPush(canvas + (ptrdiff_t)y0 * UI_W + x0, UI_W, x0, y0, w, h, replaying);
+#else
   for (int y = y0; y < y0 + h; y += ROWS_PER_PUSH) {
     const int rows = min(ROWS_PER_PUSH, y0 + h - y);
     memcpy(displayBand, canvas + (size_t)y * UI_W, (size_t)rows * UI_W * 2);
     gfx->draw16bitRGBBitmap(0, y, displayBand, UI_W, rows);
   }
+#endif
 }
 
 // Rows [y0, y0+h) strip by strip: the screen drawn again into each, then `each` (the push, or the dump).
@@ -190,16 +200,24 @@ static void eachStrip(uint16_t *canvas, int rows, int y0, int h, Each each) {
   target = canvas;
 }
 
-void uiPush(const uint16_t *canvas, int y0, int h) {
+static void push(const uint16_t *canvas, int y0, int h, int x0, int w) {
   if (replaying)
     return;  // a drawing function that pushes by itself, being run again for a strip: the strip is pushed by who runs it
   placeRows(y0, h);
   const int rows = stripRows(canvas);
   if (!rows || rows >= UI_H) {
-    pushRows(canvas, y0, h);
+    pushRows(canvas, y0, h, x0, w);
     return;
   }
-  eachStrip((uint16_t *)canvas, rows, y0, h, [](const uint16_t *moved, int top, int n) { pushRows(moved, top, n); });
+  eachStrip((uint16_t *)canvas, rows, y0, h, [=](const uint16_t *moved, int top, int n) { pushRows(moved, top, n, x0, w); });
+}
+
+void uiPush(const uint16_t *canvas, int y0, int h) {
+  push(canvas, y0, h, 0, UI_W);
+}
+
+void uiPushSheet(const uint16_t *canvas, int y0, int h, int x0, int x1) {
+  push(canvas, y0, h, x0, x1 - x0);
 }
 
 void uiRedrawRows(int y0, int y1) {
@@ -257,16 +275,14 @@ void menuHoldRedraw() {
   }
 }
 
+static bool dumpTaken;  // the PC still reads
 static void dumpBytes(const uint8_t *q, size_t bytes) {
-  for (size_t o = 0; o < bytes; o += 64) {
-    while (Serial.availableForWrite() < 64)
-      delay(1);
-    Serial.write(q + o, min<size_t>(64, bytes - o));
-  }
+  dumpTaken = dumpTaken && boardSerialSend(q, bytes);
 }
 
 void uiDumpCanvas(const uint16_t *canvas) {
   Serial.print("[ui]#");
+  dumpTaken = true;
   const int rows = stripRows(canvas);
   if (!rows || rows >= UI_H) {
     dumpBytes((const uint8_t *)canvas, (size_t)UI_W * UI_H * 2);
@@ -350,23 +366,24 @@ void uiPicture(int x, int y, int w, int h, const std::function<uint16_t(int, int
 }
 #endif
 
+// `n` pixels of a row from (x, y) on, two at a time; what lies outside the clip is left out.
+static void fillSpan(int x, int y, int n, uint16_t colour) {
+  const int x0 = max(x, clipLeft), x1 = min(x + n, clipRight);
+  if (x1 <= x0 || y < clipTop || y >= clipBottom)
+    return;
+  uint16_t *p = target + y * UI_W + x0, *const end = p + (x1 - x0);
+  if ((uintptr_t)p & 2)
+    *p++ = colour;
+  for (const uint32_t two = colour | (uint32_t)colour << 16; p + 1 < end; p += 2)
+    *(uint32_t *)p = two;
+  if (p < end)
+    *p = colour;
+}
+
 void uiFillRect(int x, int y, int w, int h, uint16_t colour) {
   placeRect(x, y, w, h);
-  if (x < clipLeft) {
-    w -= clipLeft - x;
-    x = clipLeft;
-  }
-  if (y < clipTop) {
-    h -= clipTop - y;
-    y = clipTop;
-  }
-  w = min(w, clipRight - x);
-  h = min(h, clipBottom - y);
-  for (int j = 0; j < h; j++) {
-    uint16_t *row = target + (y + j) * UI_W + x;
-    for (int i = 0; i < w; i++)
-      row[i] = colour;
-  }
+  for (int j = max(y, clipTop); j < min(y + h, clipBottom); j++)
+    fillSpan(x, j, w, colour);
 }
 
 // ---- shapes ---------------------------------------------------------------------------------------------------------------
@@ -421,6 +438,19 @@ static int roundCoverage(int i, int j, int w, int h, int radius) {
 
 void uiFillRound(int x, int y, int w, int h, int radius, uint16_t colour, int alpha) {
   placeRound(x, y, w, h, radius);
+  const uint8_t *corner = alpha >= 16 && radius > 0 && radius <= CORNER_TABLE_MAX_RADIUS && 2 * radius <= w && 2 * radius <= h ? cornerTable(radius) : nullptr;
+  if (corner) {  // a menu's bar: whole rows, only the corners a pixel at a time
+    for (int j = max(0, clipTop - y); j < min(h, clipBottom - y); j++) {
+      const int cj = j < radius ? j : j >= h - radius ? h - 1 - j : -1;
+      const int side = cj < 0 ? 0 : radius;
+      fillSpan(x + side, y + j, w - 2 * side, colour);
+      for (int i = 0; i < side; i++) {
+        blendPixel(x + i, y + j, colour, corner[cj * radius + i]);
+        blendPixel(x + w - 1 - i, y + j, colour, corner[cj * radius + i]);
+      }
+    }
+    return;
+  }
   const float x0 = x, y0 = y, x1 = x + w, y1 = y + h;
   const int j0 = max(0, clipTop - y), j1 = min(h, clipBottom - y);
   for (int j = j0; j < j1; j++) {
@@ -453,6 +483,27 @@ void uiStrokeRound(int x, int y, int w, int h, int radius, int thickness, uint16
       const int coverage = outer - inner;
       if (coverage > 0)
         blendPixel(x + i, y + j, colour, coverage * alpha / 16);
+    }
+  }
+}
+
+// A tick box: the outline, and the tick in it when it is on.
+void uiTickBox(int x, int y, int size, bool ticked, uint16_t colour) {
+  uiStrokeRound(x, y, size, size, 5, 2, colour);
+  if (!ticked)
+    return;
+  int w = size, h = size, radius = 5;
+  placeRound(x, y, w, h, radius);
+  const float ax = w * 0.24f, ay = h * 0.52f, bx = w * 0.43f, by = h * 0.71f, cx = w * 0.77f, cy = h * 0.30f, thick = w * 0.065f;
+  auto from = [](float px, float py, float x0, float y0, float x1, float y1) {  // how far a point is from a line's nearest part
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float t = constrain(((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy), 0.0f, 1.0f);
+    return hypotf(px - x0 - t * dx, py - y0 - t * dy);
+  };
+  for (int j = max(0, clipTop - y); j < min(h, clipBottom - y); j++) {
+    for (int i = 0; i < w; i++) {
+      const float away = min(from(i + 0.5f, j + 0.5f, ax, ay, bx, by), from(i + 0.5f, j + 0.5f, bx, by, cx, cy));
+      blendPixel(x + i, y + j, colour, (int)(constrain(thick + 0.5f - away, 0.0f, 1.0f) * 16));
     }
   }
 }
@@ -651,12 +702,16 @@ static void drawNotice(uint16_t *canvas, const char *title, const char *head, co
   char cut[96];
   menuLookFit(UI_FONT_HEAD, title, ROOM, cut, sizeof cut);
   uiText(UI_FONT_HEAD, MENU_LEFT, MENU_TITLE_Y, cut, danger ? MENU_DANGER : MENU_TEXT);
-  if (head && head[0]) {
-    menuLookFit(UI_FONT_BODY, head, ROOM, cut, sizeof cut);
-    uiText(UI_FONT_BODY, MENU_LEFT, MENU_LOADING_LINE_Y, cut, MENU_TEXT);
+  int linesY = MENU_LOADING_LINE_Y;  // under the white lines, or in their place
+  for (const char *at = head; at && at[0]; linesY += 36) {
+    const char *end = strchr(at, '\n');
+    char line[96];
+    snprintf(line, sizeof line, "%.*s", end ? (int)(end - at) : (int)strlen(at), at);
+    menuLookFit(UI_FONT_BODY, line, ROOM, cut, sizeof cut);
+    uiText(UI_FONT_BODY, MENU_LEFT, linesY, cut, MENU_TEXT);
+    at = end ? end + 1 : nullptr;
   }
   const char *const lines[2] = {line1, line2};
-  const int linesY = MENU_LOADING_LINE_Y + (head && head[0] ? 36 : 0);  // under the white line, or in its place
   for (int i = 0; i < 2; i++) {
     if (lines[i] && lines[i][0]) {
       menuLookFit(UI_FONT_SMALL, lines[i], ROOM, cut, sizeof cut);

@@ -33,4 +33,8 @@ void touchGetCalibration(float affine[6]);         // the one in use
 void touchUseCalibration(const float affine[6]);   // use it now
 void touchSaveCalibration(const float affine[6]);  // use it now and keep it across restarts
 void touchForgetCalibration();                     // back to the factory orientation
+void touchTurn();                                  // the picture has been turned round (boardSaveRotation), and with it where a finger is on it
 void touchPrintCalibration();
+// The map that takes four raw points to where they are on the screen, as near as one map can. False: they lie in a line. `worst`: how far,
+// in screen pixels, the farthest of them still is from its place (a finger that missed its cross).
+bool touchFitCalibration(const int raw[4][2], const int screen[4][2], float affine[6], float *worst);

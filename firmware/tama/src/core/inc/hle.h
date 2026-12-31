@@ -371,11 +371,15 @@ static inline int hle_fill_in_buffer(int isH, uint32_t base, uint32_t y0, uint32
     return y0 >= 0x1C && y1 < 0x1C + 72 && x1 < 128;
 }
 
+/* The counts here are one cycle an instruction. With the chip's own timing on (tm_chip) the routines take half as long again, measured with the
+ * iD L's own drawing code in place of these under that timing (Lovely Stage, 7 December: the same number of loop rounds a second either way). */
+static inline uint32_t hle_time(uint32_t cyc) { return tm_flat ? cyc + cyc / 2 : cyc; }
+
 static inline __attribute__((always_inline)) void hle_ret(Emu *e, uint32_t cyc)
 {
     e->pc = fr32(e, e->sp);
     e->sp += 4;
-    hle_charge(e, cyc);     /* a stall, not one jump: the sound timer must still fire mid-redraw (a key beep hung on ~110 ms, 2026-10-19; same fix as Plus Color) */
+    hle_charge(e, hle_time(cyc));     /* a stall, not one jump: the sound timer must still fire mid-redraw (a key beep hung on ~110 ms, 2026-10-19; same fix as Plus Color) */
 }
 
 #define LCDC 0x600000u
@@ -423,7 +427,7 @@ static int IRAM_ATTR hle_job_pause(Emu *e, int phase, uint32_t y, uint32_t idx, 
     hle_job.active = 1; hle_job.phase = phase; hle_job.pc = e->pc; hle_job.sp = e->sp;
     hle_job.r6 = e->r[6]; hle_job.r7 = e->r[7]; hle_job.r8 = e->r[8]; hle_job.r9 = e->r[9];
     hle_job.y = y; hle_job.idx = idx; hle_job.count = count;
-    hle_charge(e, cyc);
+    hle_charge(e, hle_time(cyc));
     e->hle_stalled = 1;                 /* the CPU stands at the entry because it waits, not because it loops (core/idle.h) */
     return 1;
 }
@@ -760,7 +764,7 @@ static inline int hle_pc_in_range(const Emu *e)
     if (hlepc_is_hexa(e)) return e->pc == HLEPC_PICK_H || e->pc == HLEPC_FLUSH_H;
     return e->pc == HLEPC_PICK_A || e->pc == HLEPC_FLUSH_A || e->pc == HLEPC_PICK_B || e->pc == HLEPC_FLUSH_B;
 }
-static int IRAM_ATTR hle_try(Emu *e)
+static __attribute__((noinline)) int hle_try(Emu *e)
 {
     return e->hle == 3 ? mix_try(e) : e->hle == 2 ? hle_try_pc(e) : hle_try_idl(e);
 }

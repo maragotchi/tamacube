@@ -24,9 +24,30 @@ have a program of their own, because one program with every core had too little 
 (`firmware/tama/src/flavor.h`); a ROM picked in the app that does not play it restarts into the one that does (`lifecycleHandOver`). `nvs`, `otadata` and `state` have never moved. The apps are found by subtype (ota_0, ota_1, ota_2), not by address.
 
 Switching is `esp_ota_set_boot_partition()` + restart: the Tamagotchi app's game list has a "smart" row (when app1 holds an image and the card has `/smart.bin`) and a
-row for each Pix game (when app2 holds one and the card has `/pix_party.bin` or `/pix_v3.bin`: no ROM, no row, as for every other game), and the Smart's and the Pix's menus have "Game selection", which restarts into that list (NVS `pickgame`,
-with `fromsmart` / `frompix` saying which app is marked "playing" and where C goes back to). Every app saves before it switches. All share
-the library `firmware/libraries/TamaBoard`. With `otadata` erased (the installer does that) the bootloader starts app0.
+row for each Pix game (when app2 holds one and the card has `/pix_party.bin` or `/pix_v3.bin`: no ROM, no row, as for every other game). The Smart's and the Pix's
+"Game selection" shows the same list over their own game, and restarts only once another game is chosen (TamaBoard `board_games`). (The older way, a restart into the
+Tamagotchi app's list, is still there for the serial `X`: NVS `pickgame`, with `fromsmart` / `frompix` saying which app is marked "playing".) Every app saves before it switches.
+With `otadata` erased (the installer does that) the bootloader starts app0.
+
+### What the apps share (`firmware/libraries/TamaBoard`)
+
+| File | Job |
+|---|---|
+| `TamaBoard`, `board_pins.h`, `board_panel.h` | the pins of each board, the shared I2C bus, the power chip, the keys, the sound chip, restarts and power off |
+| `battery_level.h`, `board_rtc`, `board_motion`, `board_touch` | the battery's percentage from its voltage; the clock chip; the motion sensor; the touch chip |
+| `board_menu`, `board_menu_look.h` | the keys of every menu, and how every menu looks |
+| `board_app_menu.h` | the whole menu of the Smart and the Pix: included once by each app's `menu.cpp`, which hands in the rows of its own |
+| `board_ui.h`, `board_ui_code.h` | the drawing toolkit of those two (the Tamagotchi app has its own `ui`) |
+| `board_push.h` | rectangles to the AMOLED panel as fast as its bus goes |
+| `board_picture.h`, `board_frame` | the Smart's and the Pix's picture on the panel, three times its size or stretched, and the border and battery icon round it |
+| `board_games` | the list of games on the card, for the Smart's and the Pix's "Game selection", and the start of the one chosen |
+| `card_pages` | pages of a file read straight from their sectors on the card |
+| `board_loading`, `board_logo` | the loading screen, which stays on the panel through a restart |
+| `board_shake`, `board_shot`, `png_writer` | what counts as a shake, and a screenshot of the Smart or the Pix written a little at a time (the Tamagotchi app uses only the PNG part) |
+| `board_replay`, `replay_core`, `replay_circle` | the Replay mod: the last seconds of the screen, the circle that saves them, and the GIF ([MODS.md](MODS.md)) |
+| `board_files` | the web app's serial commands on the card (the games, the files, upload, rename, delete), for the Smart and the Pix |
+
+`firmware/libraries/SD` is Espressif's own, with changes for cards that are slow to start (each marked in its files).
 
 **ROMs are files on the microSD card** and the game's saves are written back into that file. The apps can still play one ROM from a `rom`
 partition, listed with the card's as "Built-in" with its saves written back into the partition, but since 21 November 2026 the table has

@@ -180,6 +180,7 @@ void io_set(uint32_t a, uint32_t v);
 void io_clear(void);
 void hw_test_yuv(uint16_t *out, int exact);
 void hw_camera_fps(int fps);
+void hw_camera_set(const uint8_t *yuyv, uint32_t line);
 
 // pix_ppu.c
 void ppu_prepare(void);                     // a picture in two steps (pix_ppu.c)

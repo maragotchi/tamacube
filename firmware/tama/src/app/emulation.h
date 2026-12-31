@@ -17,6 +17,9 @@ bool emulationPersistStep();
 void emulationQueueCall(uint32_t function, uint32_t argument);
 bool emulationCallPending();
 
+// A link is moving data, or the game sits in its link code waiting for one to start: writes to the card and the flash can wait.
+bool emulationLinkOpen();
+
 // ---- diagnostics (serial) -------------------------------------------------------------------------------------------------
 void emulationPrintLinkReport();   // 'Q': link, audio and render health
 void emulationPrintIrByteLog();    // 'I': UART IR byte timeline

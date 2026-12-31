@@ -11,6 +11,7 @@
 #ifndef URA_CORE_H
 #define URA_CORE_H
 #include <stdint.h>
+#include "../tamago/con_ir.h"
 
 #define URA_ROM_SIZE   0x80000u
 #define URA_EEPROM     2048
@@ -51,6 +52,9 @@ typedef struct Ura {
     uint8_t  eeprom[URA_EEPROM]; int eeprom_dirty;
     struct { int scl, sda, state, n, bits, out, reading, ack, page; uint8_t byte_out; uint16_t addr; } ee;
 } Ura;
+
+/* The infrared port (con_ir.h): receiver on port B bit 2, LED on port B bit 0. NULL: nobody there, as before there was a link. */
+extern ConIr *ura_ir;
 
 void     ura_init(Ura *u, const uint8_t *rom, uint32_t len);   /* power on (the EEPROM keeps what it holds) */
 void     ura_reset(Ura *u);

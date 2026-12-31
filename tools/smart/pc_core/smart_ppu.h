@@ -106,7 +106,7 @@ static void ppu_draw_page(uint32_t palbank, uint32_t scanline, int priority, uin
         uint32_t tilemap = regs[2], palette_map = regs[3], yscroll = scroll[1];
         if (!tilemap && (ctrl & 0x80)) {                                         /* no line table: a 128 x 128 RGB565 picture in the LCD window. The camera's photos are
                                                                                     stored like this (read back from the LCD panel) and the album shows them so */
-            if (scanline < 128) { uint32_t src = gfxfull + scanline * 128; for (int i = 0; i < 128; i++) { uint16_t d = gfx_read(src + i); ppu_linebuf[96 + i] = (uint16_t)(((d >> 11) << 10) | (((d >> 6) & 31) << 5) | (d & 31)); } }
+            if (scanline - 1 < 128) { uint32_t src = gfxfull + (scanline - 1) * 128; for (int i = 0; i < 128; i++) { uint16_t d = gfx_read(src + i); ppu_linebuf[96 + i] = (uint16_t)(((d >> 11) << 10) | (((d >> 6) & 31) << 5) | (d & 31)); } }
             return;
         }
         uint32_t realline = (scanline + yscroll) & 0xff;
@@ -195,7 +195,8 @@ static void ppu_render(uint8_t *rgb, int W, int H)
     }
 }
 
-/* render only the LCD window (x0.., y0.., w x h) straight to RGB565: the Smart's panel shows 128 x 128 pixels of the 320 x 240 PPU canvas */
+/* render only the LCD window (x0.., y0.., w x h) straight to RGB565: the Smart's panel shows 128 x 128 pixels of the 320 x 240 PPU canvas, from
+ * column 96 and from row 1 (the game leaves row 0 black and draws on rows 1 to 128) */
 static void ppu_render_win(uint16_t *out, int x0, int y0, int w, int h)
 {
     uint32_t palbank = VR(0x703a);

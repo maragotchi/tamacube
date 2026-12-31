@@ -17,6 +17,7 @@ enum {
     MIXF_FB, MIXF_SAMPLE, MIXF_F40, MIXF_F20, MIXF_F10, MIXF_8BPP, MIXF_ODD, MIXF_EVEN, MIXF_SPECIAL,
     MIXF_CLEAR, MIXF_HIT, MIXF_MOD, MIXF_DIVSH, MIXF_DIVIT, MIXF_NONE, MIXF_ROMIMG,
     MIXF_LCD, MIXF_LCDOFF, MIXF_LROW, MIXF_LPIX, MIXF_LFOG, MIXF_LROWSKIP,
+    MIXF_XCALL, MIXF_XROW, MIXF_XROWSKIP, MIXF_XPIX,                     /* a linked game's picture, straight to the panel (mixlink.h) */
     MIXF_N
 };
 /* cycles per path (fitted against the interpreter with the board's m!x timing; see the PC test harness mixrun) */
@@ -26,6 +27,10 @@ static const uint16_t mix_cost[MIXF_N] = {
     [MIXF_FB] = 99, [MIXF_F40] = 6, [MIXF_F20] = 7, [MIXF_F10] = 5, [MIXF_8BPP] = 197, [MIXF_ODD] = 224, [MIXF_EVEN] = 220,
     [MIXF_HIT] = 12, [MIXF_MOD] = 208, [MIXF_DIVIT] = 66, [MIXF_NONE] = 10,
     [MIXF_LCD] = 1773, [MIXF_LROW] = 31, [MIXF_LPIX] = 65, [MIXF_LFOG] = 128,
+    /* mixlink.h, from 12 calls of a play date (the 20th and Gift, 28 December; one whole screen and five boxes of 837 pixels on each
+     * side): with the costs of 0x710's own paths above, a call's total is 0.05% under the interpreter's for the screen and 0 to 0.4%
+     * over for the boxes. The row's and the call's share are counted from their instructions; a row left out never came up. */
+    [MIXF_XCALL] = 600, [MIXF_XROW] = 40, [MIXF_XROWSKIP] = 30, [MIXF_XPIX] = 104,
 };
 /* Fitted 2026-12-12 on 1,028 calls of all six versions (sprite flags also scrambled at random to reach every path): the
  * total matches the interpreter's cycles exactly, one call is off by 0.14% on average and 5% at most. MIXF_COMPOSE is the
@@ -234,7 +239,7 @@ static inline uint16_t mix_fb_read(Emu *e, uint32_t a)
 static inline void mix_fb_write(Emu *e, uint32_t a, uint16_t v)
 {
     const uint32_t o = a - L27_IRAM_BASE;
-    if (o < L27_IRAM_SIZE - 1) { e->l27.iram[o] = (uint8_t)v; e->l27.iram[o + 1] = (uint8_t)(v >> 8); return; }
+    if (o < L27_IRAM_SIZE - 1) { wlog_write(e, e->l27.iram + o, 2); e->l27.iram[o] = (uint8_t)v; e->l27.iram[o + 1] = (uint8_t)(v >> 8); return; }
     mem_write16(e, a, v);
 }
 
@@ -565,14 +570,34 @@ static uint32_t mix_cycles(void)
 #include "mixsave.h"
 #include "mixloop.h"
 #include "mixpic.h"
+#include "mixlink.h"
 
-static inline int mix_pc(const Emu *e) { return e->pc == 0x918 || e->pc == 0x990 || e->pc == 0xa98 || mixs_pc(e) || mixl_pc(e) || mixk_pc(e) || mixp_pc(e); }
+static inline int mix_pc(const Emu *e)
+{
+    return e->pc == 0x918 || e->pc == 0x990 || e->pc == 0xa98 || mixs_pc(e) || mixl_pc(e) || mixk_pc(e) || mixp_pc(e) || mixx_pc(e) || mixw_pc(e);
+}
 
 /* At the entry of one of the three: do it (a slice of it) natively. Returns 0 (interpret) if the code there is not ours.
  * `charge`: slices, and their time passes as a stall; 0: the whole call at once, its cycles left in mixd.feat (the PC test). */
 static int mix_try_ex(Emu *e, int charge)
 {
     if (mixp_pc(e)) return mixp_try(e, charge);     /* the picture helpers (mixpic.h) */
+    if (mixx_pc(e)) {                       /* a linked game's picture, straight to the panel (mixlink.h) */
+        if (!mixx_run(e, charge ? MIX_SLICE_PIX : 0xFFFFFFFFu)) return 0;
+        mix_slice_ran = 1;
+        if (charge) {
+            const uint32_t cyc = mix_cycles();
+            hle_charge(e, e->hle_pct ? (uint32_t)((uint64_t)cyc * e->hle_pct / 100) : cyc);
+            e->hle_stalled = 1;
+        }
+        return 1;
+    }
+    if (mixw_pc(e)) {                       /* a linked game's wait (mixlink.h): all rounds but the last, or nothing */
+        const uint32_t cyc = mixw_run(e);
+        if (!cyc) return 0;
+        if (charge) { hle_charge(e, cyc); e->hle_stalled = 1; }
+        return 1;
+    }
     if (mixs_pc(e)) {                       /* a flash save loop (mixsave.h) */
         if (!mixs_run(e, charge ? MIXS_SLICE : 0xFFFFFFFFu)) return 0;
         if (charge) {
@@ -594,7 +619,7 @@ static int mix_try_ex(Emu *e, int charge)
         return 1;
     }
     if (!mixs.scanned) mixs_scan(e);
-    if (!mixl.scanned) { mixl_scan(e); mixk_scan(e); mixp_scan(e); }
+    if (!mixl.scanned) { mixl_scan(e); mixk_scan(e); mixp_scan(e); mixx_scan(e); mixw_scan(e); }
     const uint32_t y0 = e->r[6] & 0xFF, y1 = e->r[7] & 0xFF, x0 = e->r[8] & 0xFF, x1 = e->r[9] & 0xFF;
     memset(mixd.feat, 0, sizeof mixd.feat);
     if (!(mixjob.active && mixjob.pc == e->pc && mixjob.sp == e->sp && mixjob.y0 == y0 && mixjob.y1 == y1 &&

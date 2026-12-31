@@ -27,9 +27,6 @@ constexpr uint8_t ESP_IMAGE_MAGIC = 0xE9;  // first byte of an app image
 
 // The Smart app's slot, only if an app image is really in it.
 static const esp_partition_t *smartPartition() {
-#ifdef TAMA_BOARD_LCD154
-  return NULL;  // no Smart app for the 1.54: whatever is in the slot is not for its screen
-#endif
   const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
   uint8_t first = 0;
   return p && esp_partition_read(p, 0, &first, 1) == ESP_OK && first == ESP_IMAGE_MAGIC ? p : NULL;
@@ -38,9 +35,6 @@ static const esp_partition_t *smartPartition() {
 // The Pix app's slot (app2), only if an app image is really in it. app2 is the old end of app0 (the table changed on 2026-11-11), so
 // it may still hold the tail of an older, larger Tamagotchi app: the image's description block must be there too, not only its first byte.
 static const esp_partition_t *pixPartition() {
-#ifdef TAMA_BOARD_LCD154
-  return NULL;  // no Pix app for the 1.54 either
-#endif
   const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_2, NULL);
   uint8_t first = 0;
   esp_app_desc_t description;
@@ -209,8 +203,9 @@ static bool saveGame(bool withSnapshot, bool ask = true) {
 
 // What a switch goes to, for the loading screen: the title the card scan gave the file, else its file name.
 static void targetName(const SwitchRequest &request, char *out, size_t bytes) {
-  if (isOtherApp(request.kind)) {
-    strlcpy(out, otherAppName(request.kind), bytes);
+  if (isOtherApp(request.kind)) {  // the Pix app has two games: the one it starts, as that app names it (its game.cpp)
+    const bool party = request.kind == SWITCH_PIX && prefs.getUChar("pxgame", 0) == 0;
+    strlcpy(out, party ? "Pix Party" : otherAppName(request.kind), bytes);
     return;
   }
   if (request.kind == SWITCH_RELOAD) {

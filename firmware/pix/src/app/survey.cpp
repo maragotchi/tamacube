@@ -188,6 +188,7 @@ static void dumpChip(const char *name, uint8_t address, uint8_t from, uint8_t to
 }
 
 static void dump() {
+#ifdef PMU_I2C_ADDRESS  // (the 1.54 has no power chip)
   dumpChip("power chip status", PMU_I2C_ADDRESS, 0x00, 0x02);
   dumpChip("power chip limits and charger switch", PMU_I2C_ADDRESS, 0x10, 0x1A);
   dumpChip("power chip measuring", PMU_I2C_ADDRESS, 0x30, 0x30);
@@ -195,6 +196,7 @@ static void dump() {
   dumpChip("power chip charger", PMU_I2C_ADDRESS, 0x61, 0x6A);
   dumpChip("power chip supplies on/off and mode", PMU_I2C_ADDRESS, 0x80, 0x84);
   dumpChip("power chip small supplies on/off and volts", PMU_I2C_ADDRESS, 0x90, 0x9A);
+#endif
   dumpChip("microphone chip", MICROPHONE_CHIP, 0x00, 0x0D);
   dumpChip("microphone chip analogue", MICROPHONE_CHIP, 0x40, 0x4C);
   dumpChip("motion sensor", MOTION_CHIP, 0x00, 0x0A);

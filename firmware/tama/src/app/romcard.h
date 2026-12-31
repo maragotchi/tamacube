@@ -8,6 +8,7 @@
 // is listed with the card's ROMs under FLASH_ROM_PATH and its saves go back into the partition.
 #pragma once
 #include <Arduino.h>
+#include <board_games.h>
 
 struct RomProfile {
   const char *device;  // name of the core's device profile (core/device.c)
@@ -17,10 +18,17 @@ struct RomProfile {
   uint8_t configRow;      // row of GAME_CONFIGS (game.h)
 };
 extern const RomProfile ROM_PROFILES[];
+// The P's exists in two firmware versions, Yumemitchi's and Kiraritchi's (6 January 2013). Eight instruction words tell them apart, and
+// `countdown` is the instruction that counts the hours a Deco Pierce has been away (both from Mr.Blinky's DP-PATCH download).
+struct PsFirmware {
+  uint32_t countdown, checks[8];
+  uint16_t words[8];
+};
+extern const PsFirmware PS_FIRMWARES[2];
 extern const int ROM_PROFILE_COUNT;
 
 struct CardRom {
-  char path[64];
+  char path[BOARD_PATH_BYTES];
   int8_t profile;  // index into ROM_PROFILES
   uint8_t group;   // BoardGroup (TamaBoard's board_games.h): the game list shows a family of two or more games as one row
   uint32_t build;  // a Meets / On image: the word that says which build it is (BOARD_MEETS_BUILD_OFFSET), else 0
@@ -50,10 +58,11 @@ bool cardRawRead(uint8_t *buffer, uint32_t sector);
 bool cardRawWrite(uint8_t *buffer, uint32_t sector);
 
 // Fills cardRoms with the flash ROM (if any) and every recognised .bin in "/" and "/roms". False when the card could not be read.
-// What each file is, is remembered (path, size, time written), so only new or changed files are read. `progress`, if given, is
-// called for every file the scan passes.
+// What each ROM is, is remembered over a restart (path, size, time written), so only new or changed files are read; and while a game runs from
+// the card, the last scan's list is given again as it is, until cardForgetScan. `progress`, if given, is called for every file the scan passes.
 bool cardScan(void (*progress)(int filesSeen, int romsFound) = nullptr);
-void cardForgetScan();  // the next scan reads every file again (a file on the card was written or deleted)
+// The file at `path` was written: the next scan goes through the folders again, and where it is a ROM reads every ROM again. nullptr: any file.
+void cardForgetScan(const char *path = nullptr);
 
 // Prints every file in "/", "/roms" and its folders as "[card]   path size" (serial J), recognised ROM or not.
 void cardPrintFiles();
@@ -81,7 +90,11 @@ uint8_t **romPagedGranule(int g);
 // addresses such granules' pointers lie in (both nullptr when none do). They must not be written through.
 void romSpareBounds(const uint8_t **lo, const uint8_t **hi);
 
-// True when the 4 KB page at `offset` of the stored ROM already holds exactly these bytes (nothing to write).
+bool romOnCard();  // the running ROM is a file on the card, which is mounted for it
+// The 4 KB page at `offset` as it is stored now (the card or the flash); 0xFF past the end of the file. False: it could not be read.
+bool romReadStored(size_t offset, uint8_t *out);
+// True when the 4 KB page at `offset` of the stored ROM already holds exactly these bytes (nothing to write). The bytes a mod has put
+// into the page do not count, here and in romWritePage (card_mods.h).
 bool romPageMatches(size_t offset, const uint8_t *data);
 // Writes one 4 KB page of the ROM image back to where it came from (the file on the card, or the flash). On the card: false when the
 // card did not give the page back afterwards; the caller keeps the page marked as changed.

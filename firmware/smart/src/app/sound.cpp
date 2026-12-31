@@ -3,6 +3,7 @@
 #include <ESP_I2S.h>
 #include <Preferences.h>
 #include <TamaBoard.h>
+#include <board_serial.h>
 
 #include "../core/smart_if.h"
 #include "pacer.h"
@@ -17,15 +18,20 @@ constexpr const char *VOLUME_KEY = "smvol";
 constexpr int BEEP_SAMPLES = SOUND_RATE / 8, BEEP_HALF_PERIOD = SOUND_RATE / 1332 / 2, BEEP_LEVEL = 16000;  // like the game's own menu sound
 constexpr int BLOCK_SAMPLES = 256;
 constexpr int INPUT_SAMPLES = 16384;
-constexpr int OVERLAP_SAMPLES = 256, STEP_SAMPLES = 3 * BLOCK_SAMPLES, WINDOW_SAMPLES = STEP_SAMPLES + OVERLAP_SAMPLES;
+constexpr int OVERLAP_SAMPLES = 256, STEP_SAMPLES = 2 * BLOCK_SAMPLES, WINDOW_SAMPLES = STEP_SAMPLES + OVERLAP_SAMPLES;
 constexpr int SEARCH_SAMPLES = 128;  // how far a window may move to fit: a period of the lowest tones
-constexpr int MIN_STEP = STEP_SAMPLES * 2 / 5;  // the most stretching: the sound lasts 2.5 times as long (the pacer's lowest speed)
+constexpr int MIN_STEP = STEP_SAMPLES * 2 / 5;  // the most stretching: the sound lasts 2.5 times as long
 constexpr int MIN_FILL = MIN_STEP + WINDOW_SAMPLES + SEARCH_SAMPLES + STEP_SAMPLES / 10;  // what a window needs
-constexpr int TARGET_FILL = 6000;  // about 136 ms: what silence builds the buffer up to. A busy scene runs at about 0.65x, and a short sound must get through that at its true length
-constexpr int LOW_FILL = MIN_FILL + 2 * STEP_SAMPLES;  // below this a sound has outrun the buffer: it is stretched, more the closer it gets to MIN_FILL
+// What silence builds the buffer up to. It is also how long after the picture a sound is heard, so it is short, and longer only where it
+// has to be: each time a sound had to be slowed down it grows (a slow card, a busy board), and it shrinks again in the silences after.
+constexpr int TARGET_FILL = 3200, TARGET_MOST = 6400;  // about 73 and 145 ms
+constexpr int TARGET_RAISE = 300;
+constexpr int PAUSE_SPARE = STEP_SAMPLES + 512;  // so much more than the target is taken out of a pause; the 512: the game runs 10 ms at a time
+constexpr int SOUND_SPARE = 4000;  // and so much more out of a sound, a little at a time: only when no pause comes for a long time
+constexpr int LOW_FILL = MIN_FILL + STEP_SAMPLES / 2;  // below this a sound has outrun the buffer: it is stretched, more the closer it gets to MIN_FILL
 constexpr int STALL_FILL = WINDOW_SAMPLES + SEARCH_SAMPLES + 8;  // less than one window to play: nothing to stretch
 constexpr int SILENCE_LEVEL = 16;
-constexpr int LONG_PAUSE_WINDOWS = 14;  // about 250 ms of silence
+constexpr int LONG_PAUSE_WINDOWS = 22;  // about 250 ms of silence
 
 static I2SClass i2s;
 static volatile bool muted = false;
@@ -60,6 +66,16 @@ void soundNextVolume() {
   Serial.printf("[smart] volume %s (codec %d)\n", VOLUME_NAMES[volumeLevel], codecNow);
 }
 
+static volatile uint32_t playedWindows = 0, stretchedWindows = 0, dryWindows = 0, lowestFill = UINT32_MAX;
+
+SoundStats soundStats() {
+  const uint32_t lowest = lowestFill;
+  const SoundStats s = {playedWindows, stretchedWindows, dryWindows, lowest == UINT32_MAX ? 0 : lowest * 1000 / SOUND_RATE};
+  playedWindows = stretchedWindows = dryWindows = 0;
+  lowestFill = UINT32_MAX;
+  return s;
+}
+
 static void addBeep(int16_t *out, int samples) {
   static int phase = 0;
   for (int i = 0; i < samples && beepLeft > 0; i++, beepLeft = beepLeft - 1)
@@ -88,24 +104,20 @@ void soundCapturePoll() {
   if (!captureBuffer || captureUsed < captureWanted)
     return;
   Serial.printf("[pcm] samples %u ms %u speed %.3f#", (unsigned)captureUsed, (unsigned)(captureT1 - captureT0),
-                pacerSpeedFactor());
-  const uint8_t *bytes = (const uint8_t *)captureBuffer;
-  for (uint32_t o = 0; o < captureUsed * 2; o += 64) {
-    while (Serial.availableForWrite() < 64)
-      delay(1);
-    Serial.write(bytes + o, 64);
-  }
+                pacerSpeed());
+  boardSerialSend((const uint8_t *)captureBuffer, (size_t)captureUsed * 2);
   Serial.println();
   free(captureBuffer);
   captureBuffer = NULL;
 }
 
-// The game's sound comes at SOUND_RATE of emulated time, in bursts, and more slowly than the codec plays it while the emulation runs
-// behind real time. The time lost is taken out of the pauses between sounds: the read position waits there while the buffer fills,
-// and a sound then plays at its true length from the buffer. Only a sound that outruns the buffer is stretched, by overlapping windows
-// of it (the emptier the buffer, the less the read position moves per window), which keeps its pitch.
+// The game's sound comes at SOUND_RATE of emulated time, in bursts, and stops while the game waits for the card. The time lost is taken
+// out of the pauses between sounds: the read position waits there while the buffer fills, and a sound then plays at its true length from
+// the buffer. Only a sound that outruns the buffer is stretched, by overlapping windows of it (the emptier the buffer, the less the read
+// position moves per window), which keeps its pitch.
 static int16_t *input, *tail, *window;  // PSRAM: internal RAM is full
 static int inputStart = 0, inputEnd = 0;
+static int targetFill = TARGET_FILL;
 
 // Where in the input the next window fits best on what was played last.
 static int bestStart(int nominal) {
@@ -149,25 +161,33 @@ static void stretchNext(int16_t *out) {
   const int fill = inputEnd - inputStart;
   static bool tailSilent = true;
   const int next = inputStart + STEP_SAMPLES;
-  const bool catchUp = fill > TARGET_FILL + 1500;
+  static int quietWindows = 0;
+  const bool catchUp = fill > targetFill + (quietWindows >= LONG_PAUSE_WINDOWS ? PAUSE_SPARE : SOUND_SPARE);
   if (fill < STALL_FILL) {  // the emulation is stalled: fade out what was playing and wait
+    if (!tailSilent)
+      dryWindows = dryWindows + 1;
     fadeOutTail(out);
     tailSilent = true;
     return;
   }
-  static int quietWindows = 0;
   if (silent(next, next + WINDOW_SAMPLES + (catchUp ? STEP_SAMPLES : 0))) {
     quietWindows++;
+    if (targetFill > TARGET_FILL)
+      targetFill--;
     // A rest inside a melody plays at its length, or the rhythm limps: only a real pause, or an emptying buffer, waits.
-    if (fill >= TARGET_FILL || (quietWindows < LONG_PAUSE_WINDOWS && fill >= LOW_FILL))
+    if (fill >= targetFill || (quietWindows < LONG_PAUSE_WINDOWS && fill >= LOW_FILL))
       inputStart += catchUp ? 2 * STEP_SAMPLES : STEP_SAMPLES;
     fadeOutTail(out);
     tailSilent = true;
     return;
   }
   quietWindows = 0;
+  playedWindows = playedWindows + 1;
+  lowestFill = min((uint32_t)lowestFill, (uint32_t)fill);
   int start = next;
   if (fill < LOW_FILL) {
+    stretchedWindows = stretchedWindows + 1;
+    targetFill = min(targetFill + TARGET_RAISE, TARGET_MOST);
     // below MIN_FILL it moves as far as the buffer allows: a brief heavy stretch is heard less than a gap
     const int moved = fill < MIN_FILL ? fill - STALL_FILL : MIN_STEP + (STEP_SAMPLES - MIN_STEP) * (fill - MIN_FILL) / (LOW_FILL - MIN_FILL);
     start = bestStart(inputStart + moved);

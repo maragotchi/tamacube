@@ -1,23 +1,10 @@
 # Features
 
-## Plus Color petting
+## Mods
 
-The Plus Color ROM has no touch support; this is an overlay (`src/app/petting.cpp`) that borrows the game's own renderer. Plus Color only; the touch
-chip is asleep for every other game and while the handheld's screen is off.
-
-* **Rub** the Tamagotchi in the room (three direction changes within 1.4 s): hearts float up from the finger.
-* **Tap** (under 0.45 s, barely moving) or **hold** (0.6 s) a finger on the room: the game is paused and the scene starts.
-  1. The Tamagotchi snaps to the middle in its "!" pose with the game's red "!" mark, and the three-note chirp the game plays when it notices you.
-  2. The game's 48x48 approach frame, then its 80x64 close-up, which plays its two faces once and rests.
-  3. Stroking left and right (22 px per direction change) toggles the faces (never faster than every 0.52 s) and bobs the picture one game pixel;
-     hearts spawn at the finger and a two-note trill plays every 0.84 s while the finger moves.
-  4. After 20 strokes the win fanfare from the "+300 G" screen plays with a burst of hearts, and the Tamagotchi returns to the room. 7 seconds without
-     touch, or any key, also ends it.
-
-How it is drawn: the pet is an entry in the game's picture list (a table of 16-byte records in RAM). The scene overwrites the image pointer, position and size of
-that record step by step (frames come from the game's pose table at ROM 0xF6A000: poses, then the 48x48 and the two 80x64 frames of each character), loads
-each image's own palette into the game's colour tables, and calls the game's renderer for the room band (`hlepc_repaint`). Everything is restored afterwards.
-The sounds are pitches and lengths measured from video recordings of the real games.
+Optional extras, off until the player switches one on (*Settings -> Mods*, or the web page's Mods tab). *Tap to pet*: tap the screen and the Tamagotchi comes up
+to the glass to be stroked (Plus Color, Hexagontchi, Tama-Go, Friends, Meets / On / Some). *Ezgotchi*: 9,999 Gotchi Points at a time, in every game that has
+Gotchi Points. How they work, where each game keeps its points and how to add another mod: [`MODS.md`](MODS.md).
 
 ## Tama-Go and its figures
 
@@ -42,7 +29,8 @@ shows the battery whenever the game's screen does not.
 
 ## Switching games
 
-*Menu -> Game selection* lists every ROM on the card. Choosing one saves the running game (snapshot + changed pages), restarts, restores the other game's
+*Menu -> Game selection* lists every ROM on the card, in every app. Several files of one game share a row that opens a list of its own, where two that would read the
+same show their file names too, on a second line if there is no room for both. Choosing one saves the running game (snapshot + changed pages), restarts, restores the other game's
 snapshot and presses the handheld's reset button, so the firmware shows its own Load / Reset menu. Choosing the running game again reloads it from reset.
 
 ## Power
@@ -58,9 +46,13 @@ Two boards exchange the games' infrared traffic (time-stamped pulse records) ove
 milliseconds of the other's ("elastic clock"), and the radio is only on from the first IR activity until 45 s after the last exchange. See
 `src/app/link.h` for the protocol.
 
+A Tamagotchi P's can play with two friends: three boards on the Link screen find each other and every frame goes to both others
+(`src/app/link_peers.h`). Each friend has to be a pet of its own; copies of one saved game share an ID and the host cannot tell them apart.
+Three friends (four boards) are built the same way and run on the PC, but have not been tried on boards.
+
 ## First-run setup, screen direction and touch
 
-**Touch is switched off for now** (`TOUCH_FEATURE = false` in `src/app/app.h`): no petting, no taps in the menus, no calibration step, and the chip is put to sleep at boot. The description below is what comes back when the flag is set to true. The Smart app still uses the screen as its input.
+**Touch is switched off for now** (`TOUCH_FEATURE = false` in `src/app/app.h`): no taps in the menus and no calibration step, and the chip sleeps until a game uses it (*Tap to pet*, the 4U's touch spots, the Angelgotchi's knock). The description below is what comes back when the flag is set to true. The Smart app still uses the screen as its input.
 
 On a board with no stored touch calibration (and no "setup done" flag) the app starts a setup wizard before it loads any ROM
 (`src/app/setup_wizard.cpp`), on the menus' sheet, each step saying it can be changed later in Settings: 1. *Screen direction* — "Is this the
@@ -80,6 +72,6 @@ The Shake page calibrates the shake screenshot: three hard shakes, a dot filling
 held between 2.0 and 4.5 g, kept in NVS `shakepeak` (tenths of a g). Without it the limit is 2.5 g. Leaving the page before three keeps the
 old limit (`shake.cpp` shakeCalibrate*).
 
-On every list of rows in every app the word over B is "select", whatever the row does. In every menu of every app, holding C for "back" shows "hold: back" in a box on the key hints' own line (level with "down" and "select") that fills from the left over the 1.2 s hold and empties
+On every list of rows in every app the word over B is "select", whatever the row does. In every menu of every app, holding C for "back" shows "hold: back" in a box on the key hints' own line (level with "down" and "select") that fills from the left over the 0.6 s hold and empties
 slowly after an early let-go; it shows only after C has been down 150 ms, so a tap for "up" never shows it (TamaBoard `board_menu.cpp`
 keeps the level, `board_menu_look.h` draws it, each app's `ui.cpp` `menuHoldRedraw` redraws that corner).

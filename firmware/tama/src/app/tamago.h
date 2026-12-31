@@ -20,6 +20,11 @@ bool tamagoLooksLikeRom(File &f, size_t size);
 bool tamagoIsFriendsRom(File &f, size_t size);  // ... and it is the Friends one
 const char *tamagoRomDevice(File &f, size_t size);  // "tamago", "friends", "uratama" or "v3" (the ROM profile's device)
 bool tamagoIsUratama();                            // the loaded game is the Uratama (its own core, no figures or test mode)
+bool tamagoCanPet();                             // the loaded game has the petting scene (tamago/tamago_petting.h): the Tama-Go and the Friends
+// For Ezgotchi (mods.cpp): the loaded game's program, and its RAM as the toy counts it, from address 0. nullptr: none, or it is not running (the
+// factory test, or the toy's own start screen: the game as it was left waits in its .sav).
+const uint8_t *tamagoRom(uint32_t *bytes);
+uint8_t *tamagoRam(uint32_t *bytes);
 bool tamagoHasFigures();                         // the loaded game takes figures (the Tama-Go does, the Friends does not)
 // Reads the ROM into memory (PSRAM). The file may be closed afterwards.
 bool tamagoRomLoad(File &f, size_t size);
@@ -48,7 +53,6 @@ uint16_t tamagoColour(int shade, uint8_t theme);
 uint16_t tamagoColour(int shade);     // the panel colour of a shade
 // The Uratama's own face behind its dots (384 x 384 RGB565, uratama/ura_face.h), nullptr for the Tama-Go / Friends.
 const uint16_t *tamagoFace();
-void tamagoDrawDimmed(uint16_t *canvas480);  // the picture dimmed, for behind a menu
 void tamagoCopyPicture(uint16_t *image128);  // 128 x 128 RGB565, for the screenshot command
 
 // ---- the ten icons, as on the toy: 0-4 in a row above the picture, 5-9 below it (in the 384 x 384 square: 48 px each, 76 px apart) ----

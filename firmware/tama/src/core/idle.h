@@ -14,6 +14,7 @@
 #define IDLE_H
 
 #include "emu.h"
+#include "wlog.h"
 
 #define IDLE_KEYPORT 0x300380u
 #define IDLE_KEYPORT_MIX 0x300302u        /* the m!x (S1C33L27): its keys are P1 bits 2-4, read a byte at a time */
@@ -23,12 +24,12 @@ static inline uint32_t idle_keys(Emu *e) { return e->l27.on ? mem_read8(e, IDLE_
 #define IDLE_OTHER_VISITS 16      /* visits with other registers before a candidate is given up (the maze's inner loop has 8 rounds) */
 
 typedef struct IdleDet {
-    uint32_t cand_pc, cand_hash, key;
+    uint32_t cand_pc, key;
     uint32_t cand_regs;                   /* the registers' part of the state at the first visit (idle_regs) */
     uint8_t  other;                       /* how often the candidate came up again with other registers (an inner loop, or busy code) */
     uint64_t cand_cyc;
     uint8_t  armed, seen, mode;
-    uint8_t  wait, ticks_armed, misses;   /* misses: candidates in a row that were not idle (each costs two 64 KB hashes) */
+    uint8_t  wait, ticks_armed, misses;   /* misses: candidates in a row that were not idle */
     uint32_t visits, hits, ticks_idle;
     uint8_t  watch_n;                     /* the m!x: hardware bytes the loop reads, and what they held (see idle_visit) */
     uint32_t watch[16], watch_val[16];
@@ -68,29 +69,9 @@ static inline uint32_t idle_regs(Emu *e)
     return h;
 }
 
-static inline uint32_t idle_hash(Emu *e)
-{
-    uint32_t h = 2166136261u;
-    const uint32_t *p = (const uint32_t *)e->a0ram;
-    for (int i = 0; i < 0x8000 / 4; i++) h = (h ^ p[i]) * 16777619u;
-    p = (const uint32_t *)e->dstram;
-    for (int i = 0; i < 0x1000 / 4; i++) h = (h ^ p[i]) * 16777619u;
-    p = (const uint32_t *)e->ivram;
-    for (int i = 0; i < 0x3000 / 4; i++) h = (h ^ p[i]) * 16777619u;
-    if (e->l27.on) {                          /* the m!x: its chip's own RAM too (2026-12-13) */
-        p = (const uint32_t *)e->l27.iram;
-        for (int i = 0; i < (int)(sizeof e->l27.iram / 4); i++) h = (h ^ p[i]) * 16777619u;
-    }
-    for (int i = 0; i < 16; i++) h = (h ^ e->r[i]) * 16777619u;
-    h = (h ^ e->sp) * 16777619u; h = (h ^ e->alr) * 16777619u; h = (h ^ e->ahr) * 16777619u;
-    h = (h ^ (uint32_t)(e->f_n | (e->f_z << 1) | (e->f_v << 2) | (e->f_c << 3) | (e->f_ie << 4) | (e->il << 8))) * 16777619u;
-    h = (h ^ (uint32_t)(e->lcd_writes + e->io_writes)) * 16777619u;
-    return h;
-}
-
 static inline void idle_disarm(Emu *e, IdleDet *d, int wait)
 {
-    d->armed = 0; d->seen = 0; d->wait = (uint8_t)wait; e->io_rd_on = 0; d->again = 0;
+    d->armed = 0; d->seen = 0; d->wait = (uint8_t)wait; e->io_rd_on = 0; d->again = 0; wlog.on = 0;
 }
 
 /* pc reached the candidate point */
@@ -98,12 +79,12 @@ static inline void idle_visit(Emu *e, IdleDet *d)
 {
     if (e->hle_stalled) return;               /* waiting out a native renderer's time: pc stands still but this is not a loop */
     if (e->pending_irq && e->f_ie) {
-        if (d->again) { d->seen = 0; d->ticks_armed = 0; e->io_rd_on = 0; return; }   /* the handler first, then this loop again */
+        if (d->again) { d->seen = 0; d->ticks_armed = 0; e->io_rd_on = 0; wlog.on = 0; return; }   /* the handler first, then this loop again */
         idle_disarm(e, d, 0); return;
     }
     if (!d->seen) {
         d->visits++;
-        d->cand_hash = idle_hash(e); d->cand_regs = idle_regs(e); d->cand_cyc = e->cycles; d->seen = 1; d->other = 0;
+        wlog_start(); d->cand_regs = idle_regs(e); d->cand_cyc = e->cycles; d->seen = 1; d->other = 0;
         e->io_rd_n = 0; e->io_rd_on = 1;
         return;
     }
@@ -111,7 +92,7 @@ static inline void idle_visit(Emu *e, IdleDet *d)
      * maze game: eight rounds of an item test in every round of its main loop, 58 % of its instructions). There the same place comes
      * up again within the round with other registers, and comparing that visit called the loop "not idle": the game then ran free for
      * the back-off below, 1 to 7 ms at a time, and the board could not keep up (0.6 of real time, 30 November). Only a visit with the
-     * first visit's registers can be the same state, so the others are let go by; they cost no hash. IDLE_OTHER_VISITS of them in a
+     * first visit's registers can be the same state, so the others are let go by; IDLE_OTHER_VISITS of them in a
      * row and the place is busy code, not an inner loop of an idle one: the miss it always was, without waiting for the ticks to
      * run out (the 4U's menus lost a little idling to that wait). */
     if (idle_regs(e) != d->cand_regs) {
@@ -121,18 +102,18 @@ static inline void idle_visit(Emu *e, IdleDet *d)
         }
         return;
     }
-    uint32_t h = idle_hash(e);
+    const int same = wlog_same(e);            /* is the RAM as it was? */
     d->visits++;
     int quiet = e->f_ie && (e->io_rd_n == 0 || (e->io_rd_n == 1 && e->io_rd[0] == idle_keyport(e)) || (e->l27.on && idle_watch_ok(e)));
-    if (h == d->cand_hash && quiet) {
+    if (same && quiet) {
         d->hits++;
         d->mode = 1; d->key = idle_keys(e); d->misses = 0;
         idle_disarm(e, d, 0);
         d->watch_n = 0;
         if (e->l27.on)
             for (uint32_t i = 0; i < e->io_rd_n && i < 16; i++) { d->watch[i] = e->io_rd[i]; d->watch_val[i] = idle_watch_read(e, e->io_rd[i]); d->watch_n++; }
-    } else {                                  /* not idle: back off before sampling again, longer each time. A long busy loop (the iD L
-                                               * 15th's 64 KB flash rewrites) otherwise had the hashes take most of the time: a freeze of seconds */
+    } else {                                  /* not idle: back off before sampling again, longer each time.
+                                               * (each try has the game's writes to its RAM noted, which slows them) */
         if (d->misses < 4) d->misses++;      /* up to 128 ticks: wait is a byte */
         idle_disarm(e, d, 8 << d->misses);
     }

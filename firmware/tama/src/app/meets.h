@@ -22,6 +22,10 @@ bool meetsPersistStep();
 bool meetsConsole(int command);
 // The 128x128 picture as the firmware drew it (for the 'L' capture).
 void meetsCopyPicture(uint16_t *image128);
+// For Ezgotchi (mods.cpp): where in the SRAM the Gotchi Points are, and the most there can be. False: they can't be told yet.
+bool meetsFindPoints(uint32_t *at, uint32_t *most);
+uint32_t meetsPoints(uint32_t at);
+void meetsSetPoints(uint32_t at, uint32_t value);
 // The game is about to be left (another game, power off): its clock chip's record is stored as it is now (meets/meets_clockkeep.h).
 void meetsSaveClock();
 #else  // the Tamagotchi app: the Meets / On has its own app (flavor.h); a Meets ROM never gets as far as these
@@ -31,4 +35,7 @@ static inline bool meetsPersistStep() { return false; }
 static inline bool meetsConsole(int) { return false; }
 static inline void meetsCopyPicture(uint16_t *) {}
 static inline void meetsSaveClock() {}
+static inline bool meetsFindPoints(uint32_t *, uint32_t *) { return false; }
+static inline uint32_t meetsPoints(uint32_t) { return 0; }
+static inline void meetsSetPoints(uint32_t, uint32_t) {}
 #endif

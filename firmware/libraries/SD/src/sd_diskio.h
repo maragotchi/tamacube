@@ -24,6 +24,7 @@
 
 extern int sdStartFail;       // Tamacube: see sd_diskio.cpp
 extern bool sdStartTolerant;
+extern uint32_t sdReadFails;
 uint8_t sdcard_init(uint8_t cs, SPIClass *spi, int hz);
 uint8_t sdcard_uninit(uint8_t pdrv);
 

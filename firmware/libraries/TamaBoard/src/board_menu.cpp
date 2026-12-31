@@ -56,13 +56,28 @@ void menuScreenWake() {
 
 void menuKeysBeginWith(MenuKeys *k, uint8_t keys) {
   k->previous = keys;  // the key that got us here may still be held: no edge until it is released and pressed again
-  k->upArmed = false;
+  k->upArmed = k->upOnRelease = false;
   k->downSince = k->downRepeatedAt = k->upSince = 0;
   menuHoldReset();  // a new screen: no box
   menuScreenWake();
 }
 
+// ---- how long the menus take to answer (testing: serial 't') ----
+static bool timing = false;
+static uint32_t answeringSinceUs = 0;  // 0: nothing being answered
+
+void menuTimingFrom() {
+  answeringSinceUs = timing ? (micros() | 1) : 0;
+}
+
+static void menuTimingAnswered() {
+  if (answeringSinceUs)
+    Serial.printf("[menu] answered in %.1f ms\n", (micros() - answeringSinceUs) / 1000.0f);
+  answeringSinceUs = 0;
+}
+
 uint8_t menuKeysPollWith(MenuKeys *k, uint8_t keys) {
+  menuTimingAnswered();
   const uint8_t pressed = keys & (uint8_t)~k->previous, released = k->previous & (uint8_t)~keys;
   k->previous = keys;
   const uint32_t ms = millis();
@@ -89,9 +104,12 @@ uint8_t menuKeysPollWith(MenuKeys *k, uint8_t keys) {
   if (pressed & MENU_KEY_C) {
     k->upArmed = true;
     k->upSince = ms;
-  } else if (k->upArmed && (released & MENU_KEY_C)) {  // let go in time: one row up
+    if (!k->upOnRelease)
+      events |= MENU_UP;
+  } else if (k->upArmed && (released & MENU_KEY_C)) {  // let go in time: no "back"
     k->upArmed = false;
-    events |= MENU_UP;
+    if (k->upOnRelease)
+      events |= MENU_UP;
   } else if (k->upArmed && ms - k->upSince >= MENU_BACK_HOLD_MS) {  // still held: back, and the release that follows means nothing
     k->upArmed = false;
     events |= MENU_BACK;
@@ -111,6 +129,8 @@ uint8_t menuKeysPollWith(MenuKeys *k, uint8_t keys) {
   }
   if (menuScreenLevel == MENU_SCREEN_DARK && !keys)  // (dark means no key for a minute: there are no events on such a pass)
     menuScreenRest();
+  if (events)
+    menuTimingFrom();
   return events;
 }
 
@@ -133,6 +153,11 @@ bool menuSerialKey(int ch) {
   }
   if (ch == 'C') {
     menuSerialInject(MENU_KEY_C, MENU_BACK_HOLD_MS + 200);
+    return true;
+  }
+  if (ch == 't') {
+    timing = !timing;
+    Serial.printf("[menu] timing %s\n", timing ? "on" : "off");
     return true;
   }
   return false;

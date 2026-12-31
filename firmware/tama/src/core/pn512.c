@@ -22,6 +22,7 @@ enum {
 #define R_CONTROL   0x0C
 #define R_BITFRAME  0x0D
 #define R_MODE      0x11
+#define R_RXMODE    0x13
 #define R_TXCONTROL 0x14
 #define R_CRCMSB    0x21
 #define R_CRCLSB    0x22
@@ -136,17 +137,24 @@ static uint16_t crc16_iso(uint8_t preset_sel, const uint8_t *p, int len)
     return crc;
 }
 
-/* The Type 2 touch spot answers WUPA only, leaving REQA for phone downloads. */
+/* The Type 2 touch spot answers WUPA only, leaving REQA for phone downloads.
+ * Two kinds of event take more than their number from the record. The money bag (8) has its amount in bytes 8 and 9: with none the bubble
+ * showed a broken digit and the points stayed as they were. The message (7) shows the shop's own text, from byte 0x0A on (two lines of 12
+ * letters and one of 8); this spot has none, and an empty box stood there, so it no longer comes up by itself (25 December). */
 static void spot_record(Emu *e, uint8_t *c)
 {
-    static const uint8_t evt[8] = {1, 2, 3, 4, 7, 8, 9, 10};
+    static const uint8_t evt[7] = {1, 2, 3, 4, 8, 9, 10}, hundreds[4] = {1, 2, 3, 5};
     unsigned sum = 0;
     memset(c, 0, 0x30);
     c[0] = 0x00; c[1] = 0x80;
     c[2] = 0x00; c[3] = 0x01;                 /* spot id 1 */
     c[4] = (e->touch_type > 0) ? (uint8_t)e->touch_type
          : e->nfc_probe_at     ? 1
-                               : evt[prng_byte(&e->nfc) & 7];
+                               : evt[prng_byte(&e->nfc) % 7];
+    if (c[4] == 8) {
+        unsigned points = 100u * hundreds[prng_byte(&e->nfc) & 3];
+        c[8] = (uint8_t)(points >> 8); c[9] = (uint8_t)points;
+    }
     for (int i = 0; i < 0x2E; i++) sum += c[i];
     c[0x2E] = (uint8_t)(sum >> 8);
     c[0x2F] = (uint8_t)sum;
@@ -233,10 +241,16 @@ void pn512_probe_set(Emu *e, int on)
             e->core_id ? 'B' : 'A', on ? "ENTERS" : "leaves");
 }
 
-static void rf_out(Emu *e, const uint8_t *frame, int len)
+/* The device's radio to another device's 4U (app/fouru_link.cpp; core/fourulink.h). It takes the frames one toy sends another:
+ * those go out after quiet air (held: 1). What the reader sends with its own field on, to a touch spot or a card, stays here. */
+void (*pn512_air_tx)(const uint8_t *frame, int len);
+int  (*pn512_air_rx)(uint8_t *out, int max);          /* a whole frame from the other toy, or 0 */
+
+static void rf_out(Emu *e, const uint8_t *frame, int len, int held)
 {
     if (e->nfc_peer)       pn512_rf_deliver(e->nfc_peer, frame, len);
     else if (e->nfc_vpeer) nfcpeer_rf_in(e, frame, len);
+    else if (pn512_air_tx) { if (held) pn512_air_tx(frame, len); }
     else if (e->link)      link_nfc_tx(e->link, frame, len);
     /* The local touch spot also hears addressed tag commands. */
     touchtag_hear(e, frame, len);
@@ -245,8 +259,17 @@ static void rf_out(Emu *e, const uint8_t *frame, int len)
 /* Poll peer-process frames at the chip's tick cadence. */
 static void rf_net_poll(Emu *e)
 {
-    if (!e->link || e->nfc_peer || e->nfc_vpeer) return;
+    if (e->nfc_peer || e->nfc_vpeer) return;
     uint8_t frame[PN512_FIFO_N + 2];
+    if (pn512_air_rx) {
+        /* With RxCRCEn set (the games' toy-to-toy mode: RxMode A1) the chip checks the frame's checksum itself and keeps it out of
+         * its 64-byte FIFO. The game counts on that: after the first 8 bytes of a 64-byte frame it only reads on once the FIFO
+         * holds no more than the 56 that are left, and with the two checksum bytes in there as well it waited for ever. */
+        int len = pn512_air_rx(frame, (int)sizeof frame);
+        if (len > 0) pn512_rf_deliver_ex(e, frame, len, !(e->nfc.reg[R_RXMODE] & 0x80));
+        return;
+    }
+    if (!e->link) return;
     int len = link_nfc_rx(e->link, frame, (int)sizeof frame);
     if (len > 0) pn512_rf_deliver(e, frame, len);
 }
@@ -269,7 +292,7 @@ static void rf_send(Emu *e, int lastbits)
         int len = n->fifo_n;
         memcpy(frame, n->fifo, (size_t)len);
         n->fifo_n = 0;
-        rf_out(e, frame, len);
+        rf_out(e, frame, len, 0);
     }
     n->reg[R_COMIRQ] |= IRQ_TX;
 }
@@ -435,9 +458,13 @@ static void reg_write(Emu *e, uint8_t a, uint8_t v)
                 n->pend_n = n->fifo_n;
                 memcpy(n->pend, n->fifo, (size_t)n->fifo_n);
                 n->fifo_n = 0;
-                /* Responses use TADT; initial probes wait for randomized quiet air. */
+                /* Responses use TADT; initial probes wait for randomized quiet air.
+                 * A response: something was heard in the last 100 ms (a searching toy calls every 100 ms and hears nothing).
+                 * It was 5 ms, from the end of the frame: with the game's own bus timing (the device's setting) reading 26 bytes
+                 * out of the chip already takes longer, the acknowledgement of a message's last frame then waited 1 to 3 ms,
+                 * and the game, which resets the chip 0.6 ms after asking for it, never sent it: PLAY and PHOTO failed. */
                 if (n->rx_done_at &&
-                    e->cycles - n->rx_done_at < (uint64_t)(mhz * 1e-6 * 5000.0))
+                    e->cycles - n->rx_done_at < (uint64_t)(mhz * 1e-6 * 100000.0))
                     n->pend_at = e->cycles + (uint64_t)(mhz * 1e-6 * 150.0);
                 else
                     n->pend_at = e->cycles + (uint64_t)(mhz * 1e-6
@@ -557,7 +584,7 @@ void pn512_ca_tick(Emu *e)
         fprintf(stderr, "%s\n", n->pend_n > 24 ? " ..." : "");
     }
     n->rf_sent++;
-    rf_out(e, n->pend, n->pend_n);
+    rf_out(e, n->pend, n->pend_n, 1);
     n->pend_n = 0;
     n->reg[R_COMIRQ] |= IRQ_TX;               /* rx_wait stays: awaiting reply */
 }

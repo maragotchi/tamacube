@@ -272,7 +272,12 @@ static void IRAM_ATTR nfc_pump(Emu *e)
 
 /* Silent ring of UART IR bytes for link debugging (serial 'I'): k 0 = sent, 1 = delivered to the game, 2 = arrived while the receiver was off (dropped), 3 = IR_TRIG armed */
 struct IrbEv { double t; uint8_t k, b, pad[2]; uint32_t w; };
-static struct IrbEv irb_static[512]; struct IrbEv *irb = irb_static; unsigned irb_mask = 511, irb_n;   /* the sketch swaps in a bigger ring from PSRAM */
+#ifdef ESP_PLATFORM
+#define IRB_STATIC 16u                                /* the app swaps in a big one from the PSRAM; 8 KB inside the chip were only in the way */
+#else
+#define IRB_STATIC 512u
+#endif
+static struct IrbEv irb_static[IRB_STATIC]; struct IrbEv *irb = irb_static; unsigned irb_mask = IRB_STATIC - 1, irb_n;
 double ir_data_emu = -100.0;                          /* emulated time of the last data-phase frame header (c0 04 / c0 05) seen in either direction: the sketch relaxes the link timing for it */
 static inline void irb_put(Emu *e, uint8_t k, uint8_t b)
 {
@@ -396,6 +401,29 @@ static void IRAM_ATTR ir_rx_poll(Emu *e)
     ir_raise(e, 4);
 }
 
+/* The A/D converter: it measures the battery. The games start a conversion and halt until its interrupt has come. One takes 20 clocks of the
+ * converter, each 256 of the CPU's (300520). They used to be done at once, before the halt, and a 4U that had switched everything else off was
+ * never woken again: after a link nobody answered it stood on LINK FAILED for good (25 December). What is left of a conversion is counted in
+ * l27.adc_acc, which only the m!x uses otherwise (Emu keeps its size: that is what tells saved states apart). */
+#define ADC_CYCLES 5120u
+
+static void IRAM_ATTR adc_tick(Emu *e, uint32_t cycles)
+{
+    if (e->l27.adc_acc > cycles) { e->l27.adc_acc -= cycles; return; }
+    e->l27.adc_acc = 0;
+    IOB(0x300540) = 0x50; IOB(0x300541) = 0x03;       /* a healthy battery; the games call 0x2E3 and less a low one */
+    IOB(0x300548) = 0x50; IOB(0x300549) = 0x03;
+    IOB(0x300287) |= 2;
+}
+
+/* Cycles until the conversion that runs is done, `cap` when none does. */
+static uint64_t IRAM_ATTR adc_until_done(const Emu *e, uint64_t cap)
+{
+    if (!e->l27.adc_acc || e->l27.on) return cap;
+    const uint64_t since = e->cycles - e->last_tick, left = e->l27.adc_acc > since ? e->l27.adc_acc - since : 1;
+    return left < cap ? left : cap;
+}
+
 void IRAM_ATTR periph_write8(Emu *e, uint32_t a, uint8_t v)
 {
     if (e->l27.on) { l27_write8(e, a, v); return; }
@@ -423,16 +451,7 @@ void IRAM_ATTR periph_write8(Emu *e, uint32_t a, uint8_t v)
         if (v & 1) { e->ioram[a - e->dev.io_base] &= (uint8_t)~1u; e->rtcirq_clears++; }
         return;
     }
-    /* Battery conversions complete immediately with a healthy reading. */
-    if (a == 0x300544 && (v & 0x06)) {
-        e->ioram[a - e->dev.io_base] = v;                /* ISR clears the start bits */
-        /* 0x2E3 or lower reports a low battery. */
-        IOB(0x300540) = 0x50; IOB(0x300541) = 0x03;
-        IOB(0x300548) = 0x50; IOB(0x300549) = 0x03;
-        IOB(0x300287) |= 2;
-        itc_scan(e);
-        return;
-    }
+    if (a == 0x300544) e->l27.adc_acc = (v & 0x06) == 0x06 ? ADC_CYCLES : 0;   /* A/D converter: bit 2 on, bit 1 start; its ISR clears both */
     /* GPIO-IR sends one mark per burst of TX-bit carrier edges. */
     if (e->dev.ir_gpio && a == 0x300380) {
         uint8_t old = e->irg_port_latch;
@@ -770,7 +789,17 @@ uint64_t periph_next_irq_cycles(Emu *e, int skip_x, uint64_t cap)
         uint64_t at = left > 0 ? (uint64_t)left : 0;
         if (at < cap) cap = at;
     }
-    return cap;
+    return adc_until_done(e, cap);
+}
+
+/* For a state that was saved while a 4U stood still for good (see ADC_CYCLES): halted for the converter's interrupt, which had come before the
+ * halt, with nothing else switched on that could end it. It gets the one wake-up it missed and goes on. Returns whether that was so. */
+int periph_free_halt(Emu *e)
+{
+    if (!e->halted || e->l27.on || e->l27.adc_acc || IOB(0x300277) != 2 || IOB(0x300270) || (IOB(0x300544) & 0x06)) return 0;
+    if (periph_next_irq_cycles(e, -1, ~0ull) != ~0ull) return 0;
+    e->halted = 0;
+    return 1;
 }
 
 /* Cycles until the next thing that could end a busy-wait: a 16-bit timer compare, a replayed IR
@@ -802,7 +831,7 @@ uint32_t IRAM_ATTR periph_idle_cycles(Emu *e, uint32_t cap)
         } else if (e->link && link_rx_pending(e->link, e->core_id)) best = 1;
         if (e->irg_tx_burst && best > 256) best = 256;
     }
-    return (uint32_t)best;
+    return (uint32_t)adc_until_done(e, best);
 }
 
 static void IRAM_ATTR itc_consider(Emu *e, uint32_t vec, uint8_t lvl)
@@ -817,6 +846,9 @@ static void IRAM_ATTR itc_scan(Emu *e)
 {
     static const uint8_t vec_b[6] = {30, 34, 38, 42, 46, 50};
     e->pending_irq = 0; e->pending_level = 0; e->wake_req = false;
+    /* This runs at every tick, and nearly always no enabled cause (0x300270-277) has its flag (0x300280-287) set: looked at as words first. */
+#define IOW(a) (*(const mem32 *)&IOB(a))
+    if (!((IOW(0x300270) & IOW(0x300280)) | (IOW(0x300274) & IOW(0x300284)) | (uint32_t)(IOB(0x3002A6) & IOB(0x3002A9) & 0x10u))) return;
     /* Port interrupts 0-3 map to vectors 16-19. */
     {
         uint8_t act = IOB(0x300270) & IOB(0x300280) & 0x0F;
@@ -923,30 +955,56 @@ int IRAM_ATTR periph_speed_step(int cur, int dir)
 uint64_t (*rtc_wall_us)(void);
 static uint64_t rtc_wall_last; static unsigned rtc_wall_n;
 
-static void IRAM_ATTR rtc_tick(Emu *e, uint32_t cycles)
+/* The seconds that `cycles` last. The board's CPU divides doubles in software, about a microsecond each time, and a tick has one of a few
+ * lengths: they are kept, for the clock frequency they were worked out with. */
+static double tick_secs(Emu *e, uint32_t cycles)
 {
-    double hz = e->cmu.mclk_hz > 0 ? e->cmu.mclk_hz : e->dev.osc3_hz;
-    double secs = (double)cycles / hz;
-    double was = e->emu_secs;
+    static double kept[2][64];
+    static uint64_t kept_for;
+    uint64_t now;
+    memcpy(&now, &e->cmu.mclk_hz, sizeof now);
+    if (now != kept_for) { kept_for = now; memset(kept, 0, sizeof kept); }
+    double *k = cycles - 1024u < 64u ? &kept[0][cycles - 1024u] : cycles - 256u < 64u ? &kept[1][cycles - 256u] : NULL;   /* the usual tick, and the IR link's */
+    if (k && *(const mem32 *)((const char *)k + 4)) return *k;      /* (the upper half: 0 only in 0.0) */
+    const double secs = (double)cycles / (e->cmu.mclk_hz > 0 ? e->cmu.mclk_hz : e->dev.osc3_hz);
+    if (k) *k = secs;
+    return secs;
+}
+
+/* Emulated time and the calendar go on by one tick of `secs`. */
+static inline void rtc_pass(Emu *e, double secs)
+{
+#ifndef ARDUINO
+    const double was = e->emu_secs;
+#endif
     e->emu_secs += secs;
+#ifndef ARDUINO
     if ((double)(long long)was != (double)(long long)e->emu_secs) fflush(stderr);
+#endif
     if (e->rtc_mult > 1) secs *= e->rtc_mult;   /* --rtc-mult: accelerate game time */
     double cal = secs;                           /* seconds the calendar should advance by this call */
     if (rtc_wall_us) {
+        if (++rtc_wall_n & 15) return;           /* the real clock is read every 16th tick; its delta covers everything in between */
         cal = 0;
-        if ((++rtc_wall_n & 15) == 0) {          /* the real clock is read every 16th tick; its delta covers everything in between */
-            uint64_t w = rtc_wall_us();
-            if (rtc_wall_last && w > rtc_wall_last) { double d = (double)(w - rtc_wall_last) * 1e-6; cal = d > 86400.0 ? 86400.0 : d; if (e->rtc_mult > 1) cal *= e->rtc_mult; }
-            rtc_wall_last = w;
-        }
+        uint64_t w = rtc_wall_us();
+        if (rtc_wall_last && w > rtc_wall_last) { double d = (double)(w - rtc_wall_last) * 1e-6; cal = d > 86400.0 ? 86400.0 : d; if (e->rtc_mult > 1) cal *= e->rtc_mult; }
+        rtc_wall_last = w;
     }
     if (!(IOB(0x301908) & 2) && !(IOB(0x30190C) & 1)) {     /* running, not held */
         e->rtc_sec_frac += cal;
         while (e->rtc_sec_frac >= 1.0) { e->rtc_sec_frac -= 1.0; rtc_count_second(e); }
     }
-    /* cyclic interrupt: RTCT[1:0] @0x301904 D[3:2]: 0=1/64s 1=1s 2=1min 3=1h */
-    static const double period[4] = {1.0 / 64, 1.0, 60.0, 3600.0};
-    double p = period[(IOB(0x301904) >> 2) & 3];
+}
+
+/* cyclic interrupt: RTCT[1:0] @0x301904 D[3:2]: 0=1/64s 1=1s 2=1min 3=1h */
+static const double rtc_irq_period[4] = {1.0 / 64, 1.0, 60.0, 3600.0};
+
+static void IRAM_ATTR rtc_tick(Emu *e, uint32_t cycles)
+{
+    double secs = tick_secs(e, cycles);
+    rtc_pass(e, secs);
+    if (e->rtc_mult > 1) secs *= e->rtc_mult;
+    double p = rtc_irq_period[(IOB(0x301904) >> 2) & 3];
     e->rtc_irq_frac += secs;
     if (e->rtc_irq_frac >= p) {
         e->rtc_irq_frac -= p;
@@ -956,11 +1014,20 @@ static void IRAM_ATTR rtc_tick(Emu *e, uint32_t cycles)
     }
 }
 
+/* Session state, register activity, or peer-detect IRQ can open the link. */
+static int IRAM_ATTR autolink_wanted(Emu *e)
+{
+    if (e->dev.nfc_pn512) return e->nfc.cmds > 0;           /* Keep an active NFC link reachable between bursts. */
+    return (periph_ir_session_state(e) == 2) || (IOB(0x300277) & 0x08u) ||
+           (e->ir_active_at > 0.0 && e->emu_secs - e->ir_active_at < 5.0);
+}
+
+/* The same question from the app, which turns the radio off when nobody needs it any more. */
+int periph_link_wanted(Emu *e) { return autolink_wanted(e); }
+
 static void IRAM_ATTR autolink_tick(Emu *e)
 {
     Link *l = &e->auto_link_storage;
-    /* Session state, register activity, or peer-detect IRQ can open the link. */
-    int in_ir;
     /* A standby GPIO-IR receiver only reveals itself by polling inside the
      * profile's connect-driver PC range. */
     if (e->dev.ir_code_lo &&
@@ -968,15 +1035,7 @@ static void IRAM_ATTR autolink_tick(Emu *e)
         e->ir_active_at = e->emu_secs;
         irg_code_at = e->emu_secs;
     }
-    if (e->dev.nfc_pn512) {
-        /* Keep an active NFC link reachable between bursts. */
-        in_ir = (e->nfc.cmds > 0);
-    } else {
-        in_ir = (periph_ir_session_state(e) == 2) || (IOB(0x300277) & 0x08u) ||
-                (e->ir_active_at > 0.0 && e->emu_secs - e->ir_active_at < 5.0);
-    }
-
-    if (!in_ir) {
+    if (!autolink_wanted(e)) {
         /* Keep established links open across menu pauses. */
         if ((l->listening || l->joining) && !l->net) {
             link_close(l);
@@ -1028,10 +1087,10 @@ static uint64_t IRAM_ATTR irg_us2cyc(Emu *e, double us)
 
 static void IRAM_ATTR irg_tick(Emu *e)
 {
-    double mclk = e->cmu.mclk_hz > 0 ? e->cmu.mclk_hz : e->dev.osc3_hz;
     /* Close a TX burst after carrier toggling stops. */
     if (e->irg_tx_burst &&
         e->cycles - e->irg_tx_last_edge > irg_us2cyc(e, IRG_CLOSE_US)) {
+        double mclk = e->cmu.mclk_hz > 0 ? e->cmu.mclk_hz : e->dev.osc3_hz;
         uint64_t markc = e->irg_tx_last_edge - e->irg_tx_start;
         uint64_t gapc  = e->irg_tx_prev_end
                        ? e->irg_tx_start - e->irg_tx_prev_end : UINT64_MAX;
@@ -1102,6 +1161,78 @@ static void IRAM_ATTR irg_tick(Emu *e)
     }
 }
 
+/* The 16-bit timers that run go on by `cycles`. */
+static void IRAM_ATTR t16_pass(Emu *e, uint32_t cycles)
+{
+    for (int x = 0; x < 6; x++) {
+        uint32_t ctl = 0x300780 + (uint32_t)x * 8 + 6;
+        uint8_t c = IOB(ctl);
+        if (!(c & 1)) continue;                           /* PRUN */
+        /* Timer clocks use MCLK-derived prescalers. */
+        T16 *t = &e->t16[x];
+        uint8_t ck = IOB(0x3007E0 + (uint32_t)x * 2);
+        if (!(ck & 8)) continue;                          /* prescaler off */
+        t->accum += cycles;
+        uint32_t div = presc_div[ck & 7] << t16_extra_shift[x];
+        uint32_t clocks = t->accum / div;
+        t->accum -= clocks * div;
+        if (clocks) t16_run(e, x, clocks > 65536 ? 65536 : clocks);
+    }
+}
+
+/* Cycles until the first compare event of a 16-bit timer that runs (at most `cap`): a tick that ends before it sets no flag. */
+static uint32_t IRAM_ATTR t16_until_event(Emu *e, uint32_t cap)
+{
+    for (int x = 0; x < 6; x++) {
+        const uint32_t base = 0x300780 + (uint32_t)x * 8;
+        const uint8_t ck = IOB(0x3007E0 + (uint32_t)x * 2);
+        if (!(IOB(base + 6) & 1) || !(ck & 8)) continue;
+        const uint32_t cra = (uint32_t)(IOB(base) | (IOB(base + 1) << 8)), crb = (uint32_t)(IOB(base + 2) | (IOB(base + 3) << 8));
+        const T16 *t = &e->t16[x];
+        const uint32_t c = t->counter;
+        uint32_t clocks = crb > c ? crb - c : 1;          /* (as in t16_run) */
+        if (cra && !t->a_fired) { const uint32_t a = cra > c ? cra - c : 1; if (a < clocks) clocks = a; }
+        const uint32_t cycles = clocks * (presc_div[ck & 7] << t16_extra_shift[x]) - t->accum;   /* (accum is always less than one clock) */
+        if (cycles < cap) cap = cycles;
+    }
+    return cap;
+}
+
+/* While the CPU stands still (halted, waiting out a native routine's time, in a loop known to do nothing) most ticks find nothing to do:
+ * they were half of the board's work in a room where nothing moves, 13,000 of the P's 18,000 a second. This lets up to `max` of them pass
+ * in one go, as long as no timer compare, no clock interrupt and nothing on the air comes up, and leaves exactly what as many calls of
+ * periph_tick would have left. Only right after a tick, before the CPU has run. Returns how many passed; 0: the next one needs periph_tick. */
+uint32_t IRAM_ATTR periph_quiet_ticks(Emu *e, uint32_t tick, uint32_t max)
+{
+    if (e->cycles != e->last_tick || e->l27.on || e->link || e->ir_log || e->rtc_mult > 1) return 0;
+    if (e->ir_tx_ready_at || e->irg_tx_burst || e->irg_rx_have || e->l27.adc_acc) return 0;
+    if (e->dev.nfc_pn512) {
+        const Pn512 *n = &e->nfc;
+        if (n->txq_r != n->txq_w || n->pend_n || n->tag_out_n || n->air_r < n->air_n) return 0;
+        if (e->nfc_probe_at || e->nfc_probe_until || e->nfc_vpeer) return 0;
+    } else if (IOB(IR_STAT) & 0x01u) return 0;            /* a received byte nobody has read yet */
+    if (e->auto_link) {
+        const Link *l = &e->auto_link_storage;
+        if (l->listening || l->joining || autolink_wanted(e)) return 0;
+        if (e->dev.ir_code_lo && e->pc >= e->dev.ir_code_lo && e->pc < e->dev.ir_code_hi) return 0;
+    }
+    uint32_t n = (t16_until_event(e, 0x10000000u) - 1) / tick;
+    if (n > max) n = max;
+    if (!n) return 0;
+    const double secs = tick_secs(e, tick), p = rtc_irq_period[(IOB(0x301904) >> 2) & 3];
+    uint32_t k = 0;
+    for (; k < n; k++) {
+        const double f = e->rtc_irq_frac + secs;
+        if (f >= p) break;                                /* the clock's interrupt: in a tick of its own */
+        e->rtc_irq_frac = f;
+        rtc_pass(e, secs);
+    }
+    if (!k) return 0;
+    e->cycles += k * tick; e->last_tick = e->cycles;
+    t16_pass(e, k * tick);
+    return k;
+}
+
 /* Cycles a halted chip may be moved on before its next peripheral tick: `tick` for all but the m!x (see l27_halt_cycles). */
 uint32_t IRAM_ATTR periph_halt_cycles(Emu *e, uint32_t tick)
 {
@@ -1131,20 +1262,8 @@ void IRAM_ATTR periph_tick(Emu *e, uint32_t cycles)
         irg_tick(e);
     else if (!e->dev.nfc_pn512)
         ir_rx_poll(e);
-    for (int x = 0; x < 6; x++) {
-        uint32_t ctl = 0x300780 + (uint32_t)x * 8 + 6;
-        uint8_t c = IOB(ctl);
-        if (!(c & 1)) continue;                           /* PRUN */
-        /* Timer clocks use MCLK-derived prescalers. */
-        T16 *t = &e->t16[x];
-        uint8_t ck = IOB(0x3007E0 + (uint32_t)x * 2);
-        if (!(ck & 8)) continue;                          /* prescaler off */
-        t->accum += cycles;
-        uint32_t div = presc_div[ck & 7] << t16_extra_shift[x];
-        uint32_t clocks = t->accum / div;
-        t->accum -= clocks * div;
-        if (clocks) t16_run(e, x, clocks > 65536 ? 65536 : clocks);
-    }
+    if (e->l27.adc_acc) adc_tick(e, cycles);
+    t16_pass(e, cycles);
     itc_scan(e);
 }
 

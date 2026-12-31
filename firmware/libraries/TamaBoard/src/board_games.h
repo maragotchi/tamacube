@@ -33,13 +33,19 @@ enum BoardGroup : uint8_t {
   BOARD_GROUP_COUNT
 };
 
+// The longest path of a game on the card, with its closing zero: a longer one is left out of every app's list (the web page knows the same
+// number, webapp/js/rom-names.js). It was 64 until 30 December 2026: "/roms/TMGC Meets Pastel (fw_tg18_jp_v055_2019-03-10)_english.bin" is 64
+// characters, and such a game was left out without a word.
+constexpr size_t BOARD_PATH_BYTES = 128;
+constexpr size_t BOARD_BESIDE_BYTES = BOARD_PATH_BYTES + 32;  // ... and of a file that belongs to it: its saves (".sav2.old2"), its picture ("/previews/")
+
 struct BoardGame {
   char name[24];    // the version's name inside its family's folder: "15th", "Fairy", "Pix Party"; the file's name where the version has none
   char full[24];    // ... and on a row of its own: "iD L 15th", "ON Fairy"
   char file[20];    // the ROM file's name without ".bin" (16 characters at most; a tamaemu save's ends in ".sav"); empty for an app
-  char tag[12];     // the handheld's name as the Tamagotchi app titles it
+  char tag[16];     // the handheld's name as the Tamagotchi app titles it ("Connection v3" is the longest)
   char build[8];    // a Meets / On image: its firmware version, "v046"; else empty
-  char path[64];    // a ROM's path on the card ("/flash/Built-in.bin": the one in the chip's own flash); for a Pix game its file
+  char path[BOARD_PATH_BYTES];    // a ROM's path on the card ("/flash/Built-in.bin": the one in the chip's own flash); for a Pix game its file
   BoardApp app;
   uint8_t group;    // BoardGroup
   uint8_t folder;   // the card folder it is in (boardFolderOf), 0: the card's top folder or /roms itself
@@ -47,7 +53,8 @@ struct BoardGame {
   uint8_t order;    // its place among its family's versions (boardGamesSort); BOARD_ORDER_LAST where the version has no name
 };
 
-constexpr int BOARD_GAMES_MAX = 34;  // the Tamagotchi app's limit: 32 ROMs and the two apps
+constexpr int BOARD_ROMS_MAX = 64;                   // ROMs listed from a card, the same in every app (the Tamagotchi app's CARD_ROM_MAX)
+constexpr int BOARD_GAMES_MAX = BOARD_ROMS_MAX + 3;  // ... with the Smart and the Pix app's two games
 constexpr uint32_t BOARD_MEETS_BUILD_OFFSET = 0x368;  // a Meets / On image: a word that differs in every build and survives patching
 constexpr uint8_t BOARD_PIX_PARTY = 1, BOARD_PIX_V3 = 2;  // bits: which of the Pix app's game files the card holds
 constexpr uint8_t BOARD_SMART_ROM = 4;  // and, in the same byte: the card holds the Smart's ROM (/smart.bin)
@@ -59,8 +66,11 @@ constexpr uint8_t BOARD_PIX_AS_LEFT = 0xFF;  // the Pix app starts the game it p
 uint8_t boardGameGroup(const char *title, const char *path, const uint8_t head[4], uint32_t build = 0);
 // Fills in everything the list says about a ROM of that group.
 void boardGameFill(BoardGame *g, const char *title, const char *path, uint8_t group, uint32_t build);
-// Which of the Pix app's game files and the Smart's ROM are on the card (BOARD_PIX_* bits, BOARD_SMART_ROM). The card must be mounted as SD.
+// Which of the Pix app's game files and the Smart's ROM are on the card (BOARD_PIX_* bits, BOARD_SMART_ROM): as the last boardScanCard saw
+// them, so call it right after one. The card must be mounted as SD.
 uint8_t boardPixFiles();
+// The bit of the ROM at `path` where it is one of those, 0 for any other file. The Tamagotchi app plays none of them: a scan leaves them closed.
+uint8_t boardAppRom(const char *path);
 // Appends the Smart and the Pix app's games where those apps are installed and `pixFiles` (boardPixFiles) says the card has the ROM:
 // one row per Pix file, the Smart's row for /smart.bin. An app without its ROM has no row, like any other game (the owner, 30 November).
 void boardGamesAddApps(BoardGame *out, int *count, int max, uint8_t pixFiles);
@@ -86,6 +96,14 @@ void boardGamesRowText(const BoardGame *games, int n, int16_t row, uint8_t open,
 // `progress`, if given, is called after every .bin file on the card is looked at (the Smart and Pix apps' loading bar).
 int boardGamesList(BoardGame *out, int max, void (*progress)(int filesSeen, int gamesFound) = nullptr);
 
+// The ROMs alone, as the web page is told of them (board_files.h): what each is, and the folder of /roms it belongs in (null: none). Without the
+// Smart's and the Pix's games: the page knows those by their files' names. Under the same rules as boardGamesList. Returns how many.
+struct BoardRom {
+  char path[BOARD_PATH_BYTES];
+  const char *title, *device, *folder;  // "iD L E", "idl", "iD L"
+};
+int boardRomsFound(BoardRom *out, int max);
+
 // ---- the card's own folders ----------------------------------------------------------------------------------------------------
 // The owner, 18 November: "let the user choose their folder structure". Every folder in /roms (and in its folders, three deep) is a
 // row of the list, opened like a family: what is on the card is what is shown, the families above only sort the ROMs left loose in
@@ -106,11 +124,17 @@ constexpr uint8_t BOARD_VIEW_FOLDER = 0x40;
 // The length of that ending in `name`: 4, 8, or 0 for any other file.
 size_t boardRomEnding(const char *name);
 
+// A file as its folder lists it. Nothing has been opened for it: that is the slow part (24 ms through the SD library), so whoever knows the
+// file from before leaves it closed. `written`: the date and time the card has for it, good for telling a file that was changed.
+struct BoardFile {
+  const char *path, *name;
+  uint32_t size, written;
+};
 // Calls `onFile` for every file in the card's top folder, in /roms and in /roms's folders (BOARD_FOLDER_DEPTH deep), noting each
 // folder of /roms as it goes (the folders noted before are forgotten). `onFile` returns false to stop. The card must be mounted as SD.
-// `onlyEnding` (".bin"): only files whose names end so are opened and given to `onFile` (opening is the slow part); nullptr: all.
-// With ".bin" the tamaemu saves (boardRomEnding) are given too.
-void boardScanCard(bool (*onFile)(File &f, void *context), void *context, const char *onlyEnding = nullptr);
+// `onlyEnding` (".bin"): only files whose names end so; nullptr: all. With ".bin" the tamaemu saves (boardRomEnding) are given too.
+// False: the card did not give every folder, so files may be missing.
+bool boardScanCard(bool (*onFile)(const BoardFile &f, void *context), void *context, const char *onlyEnding = nullptr);
 #define BOARD_SD_MOUNT "/sd"  // where SD.begin mounts the card (its default): the scan reads folders through it
 // The card folder `path` is in: 1.. as boardScanCard noted them; 0 for the top folder, /roms, or a folder that is not noted.
 uint8_t boardFolderOf(const char *path);
@@ -140,8 +164,9 @@ void boardPreviewPathOf(const char *romPath, char *out, size_t size);
 void boardPreviewPath(const BoardGame &g, char *out, size_t size);
 // Stores `image` (w x h RGB565, scaled to BOARD_PREVIEW_SIZE square) as `romPath`'s picture. The card must be mounted as SD.
 bool boardPreviewSave(const char *romPath, const uint16_t *image, int w, int h);
-// Reads game `g`'s picture into `image` (BOARD_PREVIEW_SIZE square). False: it has none yet. The card must be mounted as SD.
-bool boardPreviewLoad(const BoardGame &g, uint16_t *image);
+// Reads game `g`'s picture into `image` (BOARD_PREVIEW_SIZE square). False: it has none yet, or `stop` (asked every few milliseconds) said to
+// give up: `image` is then half written. The card must be mounted as SD.
+bool boardPreviewLoad(const BoardGame &g, uint16_t *image, bool (*stop)() = nullptr);
 // False when the last boardScanCard saw no picture for `g`: the list shows the empty frame without opening a file. True when it
 // saw one, or cannot tell (no scan yet, or it stopped early).
 bool boardPreviewMaybe(const BoardGame &g);

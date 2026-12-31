@@ -4,14 +4,16 @@
 
 #include "app.h"
 #include "devkit_panel.h"
-#include "lcd154_panel.h"
 
 #ifdef TAMA_BOARD_DEVKIT
 typedef DevkitPanel PanelGfx;  // the breadboard test unit's TFT, behind the same calls
 #elif defined(TAMA_BOARD_LCD154)
+#include <board_lcd154.h>
 typedef Lcd154Panel PanelGfx;  // the 1.54's LCD, halving what the app draws
 #else
-typedef Arduino_CO5300 PanelGfx;
+#include <board_panel.h>
+typedef BoardPanel PanelGfx;
+#define PANEL_BY_COLUMNS  // the 2.16's: all that is sent goes in the direction of its own refresh, the game's picture at its pace (board_pace.h)
 #endif
 extern PanelGfx *gfx;
 extern uint16_t *displayBand;  // internal DMA-capable band buffer; the menus borrow it as their push buffer
@@ -20,6 +22,18 @@ void displayApplyRotation();   // sends the stored screen direction to the panel
 bool displayBegin();           // panel init, rotated 180 degrees, black
 bool displayAllocBand();       // the internal DMA band buffer (allocated early: DMA RAM fragments)
 bool displayAllocFrameCopy();  // the "previous frame" copy in PSRAM (allocated after the ROM, which needs most of PSRAM)
+
+// What is not the game's picture, to the panel, for who may draw just now (see displayPushStart). x, y, w and h even: the CO5300 takes no others.
+constexpr int DISPLAY_BAND_PIXELS = LCD_PX * BAND_DST;
+#ifdef PANEL_BY_COLUMNS
+// w x h of `pixels`, `stride` from one row to the next. `atOnce`: without waiting for the panel's refresh to be out of the way, for something
+// small in the frame. It goes through displayBand: `pixels` lie elsewhere.
+void displayPush(const uint16_t *pixels, int stride, int x, int y, int w, int h, bool atOnce);
+constexpr int DISPLAY_BAND_ROOM = DISPLAY_BAND_PIXELS / 2;  // displayPushBand needs the other half
+#else
+constexpr int DISPLAY_BAND_ROOM = DISPLAY_BAND_PIXELS;
+#endif
+void displayPushBand(int x, int y, int w, int h);  // from the start of displayBand, DISPLAY_BAND_ROOM pixels at the most
 
 // Is the handheld's own screen showing? (Stay-awake draws it even when the game turned its display off.)
 // In "Timer" screen mode a screen the game lights by itself (no key press, no sound) is kept dark, see below.
@@ -58,7 +72,7 @@ uint8_t displayBrightnessFull();  // the panel brightness for the Brightness set
 bool displayMonoScreenTick();
 
 // The handheld's colour word -> the panel's, honouring the LCD controller's inversion and BGR flags.
-inline uint16_t lcdToPanelColour(uint16_t p, bool inverted, bool bgr) {
+__attribute__((always_inline)) inline uint16_t lcdToPanelColour(uint16_t p, bool inverted, bool bgr) {
   if (inverted)
     p = ~p;
   if (bgr)
@@ -71,8 +85,10 @@ inline uint16_t lcdToPanelColour(uint16_t p, bool inverted, bool bgr) {
 void displayShowWebSession(bool on);
 bool displayWebSession();
 
-// Draws the picture (only the bands that changed, unless `force`), then lets the overlay paint on each band.
+// Draws the picture (only the bands that changed, unless `force`), then lets the overlay paint on each band. A colour game's picture is looked at
+// again only when E->lcd.ramwr_bytes says that something was written to it.
 void renderLcd(bool force);
+void displayFreePictureCopy();    // 307 KB of PSRAM, where the drawing keeps them: a menu needs them more, and the next picture takes them again
 
 // The same, on the other core: returns at once and the game can go on running while the picture goes out (a whole picture takes the
 // panel about 23 ms, and in a game that redraws all the time that was a fifth to a quarter of this core's time, with the sound held
@@ -82,6 +98,10 @@ void displayPushStart(bool force);
 bool displayPushBusy();
 // Microseconds the pushes took since the last call, and the longest of them.
 uint32_t displayPushTakeUs(uint32_t *longest);
+// A line for the statistics, about the time since the last one: the pictures sent, by how many microseconds the latest column of one was behind its
+// turn (board_pace.h; each millisecond is a seam in 6 of 100), on average and at most, the copies of the game's picture made and how long one took,
+// and those copied half painted.
+void displayPrintPictures(uint32_t halfPainted = 0);
 
 // One screen-sized message in white on black: for card and ROM problems.
 void displayMessage(const char *line1, const char *line2);

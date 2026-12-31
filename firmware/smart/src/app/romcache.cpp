@@ -3,13 +3,16 @@
 #include <SD.h>
 #include <SPI.h>
 #include <TamaBoard.h>
+#include <card_pages.h>
 #include <esp_heap_caps.h>
 #include <Preferences.h>
 #include <esp_partition.h>
 #include <esp_rom_crc.h>
+#include <esp_timer.h>
 #include <miniz.h>
 
 #include "../core/smart_flash.h"
+#include "../core/smart_if.h"
 #include "cardslot.h"
 
 extern Preferences prefs;  // smart.ino
@@ -26,6 +29,19 @@ constexpr int POOL_MAX_PAGES = 1700;  // cached pages: about 6.6 MB of PSRAM
 constexpr size_t PSRAM_KEPT_FREE = 1200000;
 constexpr uint32_t CARD_CLOCK_HZ = 20000000;
 constexpr int SAVE_BATCH = 40;
+constexpr int SAVES_FIRST = 4092, SAVES_LAST = 4093;  // the only pages the game ever writes: its whole save
+// Read in the background (romCachePreloadStep), first things first: the program with the tables every screen uses, then the pictures and
+// sounds many screens share (which ones: every screen was run on the PC and the pages it read were noted), then what lies behind a page
+// the game had to wait for, because a character's or a room's pictures lie together.
+struct PageRange {
+  uint16_t first, last;
+};
+constexpr PageRange PRELOAD[] = {{0, 345}, {1742, 1865}, {494, 600}, {4092, 4095}, {371, 371}, {625, 726}};
+constexpr int PRELOAD_RANGES = sizeof PRELOAD / sizeof PRELOAD[0], READ_AHEAD_PAGES = 12;
+// Once the pool is full (some 950 pages) a page can only have the buffer of another one. SPARE_KEPT pages are kept that nobody is using, and
+// reading ahead leaves the last SPARE_FOR_PICTURES of them alone: a new picture needs some 20 pages at once.
+constexpr int SPARE_KEPT = 96, SPARE_FOR_PICTURES = 48;
+constexpr int SPARE_WAIT_MS = 40;  // how long the picture's task waits for one
 
 extern "C" {
 uint16_t **fl_tbl;  // page -> its cached copy (null = not loaded); internal RAM, every ROM read goes through it
@@ -51,8 +67,21 @@ static uint32_t imageBase(File &f) {
 
 static uint16_t **pool;     // PSRAM, like the unpacker's buffers: rarely used, and the translated code needs the internal RAM
 static uint16_t *poolPage;
-static int poolCount = 0, evictNext = 0;
-static uint32_t loads = 0, evicts = 0, loadMs = 0;
+static int poolCount = 0;
+static volatile bool poolFull = false;
+constexpr uint16_t NO_BUFFER = 0xFFFF;
+static uint16_t *bufferOf;  // page -> its place in the pool
+// Spare pages: in the pool, but not in fl_tbl, so nobody is reading them. They were read ahead and not asked for yet, or put aside
+// (romCacheKeepSpare). Whoever asks for one has it back at once; the one that has been spare the longest goes when a buffer is needed.
+// The list goes in a ring through the pool's places, from SPARE_ENDS (which is no place) to the longest spare and on to the latest.
+constexpr uint16_t SPARE_ENDS = POOL_MAX_PAGES;
+static uint16_t *spareNext, *sparePrev;
+static volatile int spareCount = 0;
+static uint8_t *readAhead;  // pages that lie behind one the game asked for
+static volatile bool aheadWanted = false, preloading = false, preloadOff = false;
+static uint32_t noPageForPicture = 0;
+static uint32_t loads = 0, evicts = 0, loadMs = 0, loadedAhead = 0, longestLoadUs = 0;
+static uint64_t loadUs = 0;
 
 // What the card (or the flash save area) holds for each page, as a checksum: the game erases its save pages and writes the same bytes
 // back on every waking and after play, and saving those unchanged pages was most of the card's writes. PSRAM.
@@ -83,7 +112,9 @@ void romCacheUnlock() {
 }
 
 RomCacheStats romCacheStats() {
-  return {poolCount, loads, evicts, loadMs};
+  const RomCacheStats stats = {poolCount, loads, evicts, loadMs, loadedAhead, spareCount, longestLoadUs, noPageForPicture};
+  longestLoadUs = 0;
+  return stats;
 }
 
 // ---- the ROM in the chip's flash (tools/smartpack.py writes this layout) ------------------------------------------------------
@@ -139,6 +170,20 @@ static uint8_t cardProbe() {
   return r;
 }
 
+// The game's saves go into the file where it lies, so the map of its pages stays true (card_pages.h).
+static CardPages cardPages;
+
+static bool readPageThroughFile(uint32_t page, void *out) {
+  return romFile.seek(romBase + page * (uint32_t)PAGE_BYTES) && romFile.read((uint8_t *)out, PAGE_BYTES) == PAGE_BYTES;
+}
+
+static void mapRomFile() {
+  const int64_t t0 = esp_timer_get_time();
+  const int found = cardPages.begin(ROM_PATH, romBase, PAGE_BYTES, PAGE_COUNT);
+  Serial.printf("[card] %d of %d ROM pages found on the card in %u ms (clusters of %u bytes): these are read straight from it\n", found, PAGE_COUNT,
+                (unsigned)((esp_timer_get_time() - t0) / 1000), (unsigned)cardPages.clusterBytes());
+}
+
 // The card stopped answering (it happened once while a photo was saved): start it again and reopen the ROM. With the card lock held.
 // Every restart prints a [card] line: the internal RAM it had, which step failed, and whether the card itself still answers.
 static bool cardRemount(const char *why) {
@@ -157,6 +202,8 @@ static bool cardRemount(const char *why) {
   if (mounted)
     romFile = SD.open(ROM_PATH, "r+");  // one handle for reading pages and saving them: a second, opened per save, cost internal RAM
   const bool ok = mounted && romFile;
+  if (ok)
+    mapRomFile();  // it may be another card, or a copy in another place
   const int probe = mounted ? -1 : cardProbe();
   Serial.printf("[card] restart (%s): %s in %u ms; internal free %u, largest block %u before; mount %s, file %s", why,
                 ok ? "fine" : "FAILED", (unsigned)(millis() - t0), freeBefore, largestBefore, mounted ? "ok" : "failed",
@@ -316,29 +363,89 @@ static bool flashSavePage(uint32_t page, const uint8_t *data) {
   return true;
 }
 
-// A buffer for a page: a new one while PSRAM lasts, else the next clean one in line.
-static uint16_t *takeBuffer(uint32_t page, bool mayEvict) {
+static void addSpare(uint16_t at) {
+  const uint16_t last = sparePrev[SPARE_ENDS];
+  spareNext[last] = at;
+  sparePrev[at] = last;
+  spareNext[at] = SPARE_ENDS;
+  sparePrev[SPARE_ENDS] = at;
+  spareCount = spareCount + 1;
+}
+static void removeSpare(uint16_t at) {
+  spareNext[sparePrev[at]] = spareNext[at];
+  sparePrev[spareNext[at]] = sparePrev[at];
+  spareCount = spareCount - 1;
+}
+
+// Puts pages in use aside, until there are enough spare ones for what comes next: every page in turn, but not one that waits to be
+// saved. Only the game's task may do this, between two runs of the game: then nobody has the page in hand but perhaps the picture's
+// task, which is done with its row long before the page's turn to go comes. A page the game still uses is back at its first touch.
+void romCacheKeepSpare() {
+  static int next = 0;
+  if (!poolFull || spareCount >= SPARE_KEPT || xSemaphoreTake(cardMutex, 0) != pdTRUE)
+    return;
+  for (int looked = 0; looked < poolCount && spareCount < SPARE_KEPT; looked++) {
+    next = next + 1 < poolCount ? next + 1 : 0;
+    const uint16_t page = poolPage[next];
+    if (bufferOf[page] == next && fl_tbl[page] && !fl_dirty[page]) {
+      fl_tbl[page] = NULL;
+      addSpare((uint16_t)next);
+    }
+  }
+  romCacheUnlock();
+}
+
+// A buffer for a page: a new one while PSRAM lasts, else that of a spare page, as long as `leave` of them remain. NULL: none to be had.
+// `at`: its place in the pool.
+//
+// Until 24 December 2026 the picture's task was refused one when the pool was full, because it might have taken a page the game was
+// reading. It drew an erased page for every picture that was not in memory yet: white and black boxes on a date.
+static uint16_t *takeBuffer(uint32_t page, int leave, uint16_t *at) {
   if (poolCount < POOL_MAX_PAGES && heap_caps_get_free_size(MALLOC_CAP_SPIRAM) > PSRAM_KEPT_FREE) {
     uint16_t *b = (uint16_t *)heap_caps_malloc(PAGE_BYTES, MALLOC_CAP_SPIRAM);
     if (b) {
       pool[poolCount] = b;
       poolPage[poolCount] = page;
-      poolCount++;
+      *at = (uint16_t)poolCount++;
       return b;
     }
   }
-  if (!poolCount || !mayEvict)
+  poolFull = true;
+  if (spareCount <= leave)
     return NULL;
-  for (int guard = 0; guard < poolCount && fl_dirty[poolPage[evictNext]];
-       guard++) {  // dirty pages (the save area) stay until written
-    evictNext = (evictNext + 1) % poolCount;
-  }
-  uint16_t *b = pool[evictNext];
-  fl_tbl[poolPage[evictNext]] = NULL;
-  poolPage[evictNext] = page;
-  evictNext = (evictNext + 1) % poolCount;
+  const uint16_t place = spareNext[SPARE_ENDS], gone = poolPage[place];
+  removeSpare(place);
+  if (bufferOf[gone] == place)
+    bufferOf[gone] = NO_BUFFER;
+  poolPage[place] = page;
+  *at = place;
   evicts++;
+  return pool[place];
+}
+
+// The game's own reads always get a buffer: with no spare page (it has asked for a hundred in one go) that of a page in use.
+static uint16_t *takeBufferForGame(uint32_t page, uint16_t *at) {
+  static int next = 0;
+  uint16_t *b = takeBuffer(page, 0, at);
+  for (int looked = 0; !b && looked < poolCount; looked++) {
+    next = next + 1 < poolCount ? next + 1 : 0;
+    const uint16_t held = poolPage[next];
+    if (bufferOf[held] != next || fl_dirty[held])
+      continue;
+    fl_tbl[held] = NULL;
+    addSpare((uint16_t)next);
+    b = takeBuffer(page, 0, at);
+  }
   return b;
+}
+
+// A page in the pool that is spare: in use from now on.
+static uint16_t *takeSpare(uint32_t page) {
+  const uint16_t at = bufferOf[page];
+  if (at == NO_BUFFER)
+    return NULL;
+  removeSpare(at);
+  return fl_tbl[page] = pool[at];
 }
 
 // Called by the core when it touches a page that is not cached.
@@ -347,10 +454,25 @@ extern "C" uint16_t *fl_load(uint32_t page) {
   const bool isRenderer = xTaskGetCurrentTaskHandle() == rendererTask;
   romCacheLock();
   uint16_t *b = fl_tbl[page];
+  if (!b)
+    b = takeSpare(page);
   if (!b) {
-    b = takeBuffer(page, !isRenderer);
+    uint16_t at = 0;
+    b = isRenderer ? takeBuffer(page, 0, &at) : takeBufferForGame(page, &at);
+    for (int waited = 0; !b && isRenderer && waited < SPARE_WAIT_MS; waited++) {  // the game's task puts some aside after its next run
+      romCacheUnlock();
+      vTaskDelay(1);
+      romCacheLock();
+      if (fl_tbl[page] || takeSpare(page)) {  // (the game read this very page in the meantime)
+        b = fl_tbl[page];
+        romCacheUnlock();
+        return b;
+      }
+      b = takeBuffer(page, 0, &at);
+    }
     if (b) {
-      const uint32_t t0 = millis(), offset = page * (uint32_t)PAGE_BYTES;
+      const int64_t t0 = esp_timer_get_time();
+      const uint32_t offset = page * (uint32_t)PAGE_BYTES;
       bool known = true;  // the buffer holds what is stored
       if (pack) {
         if (!flashReadPage(page, (uint8_t *)b)) {
@@ -360,7 +482,9 @@ extern "C" uint16_t *fl_load(uint32_t page) {
         }
       } else if (romBase + offset < romSize) {
         const size_t want = min<uint32_t>(PAGE_BYTES, romSize - romBase - offset);
-        size_t got = romFile.seek(romBase + offset) ? romFile.read((uint8_t *)b, want) : 0;
+        size_t got = cardPages.read(page, b) ? want : 0;
+        if (!got)
+          got = romFile.seek(romBase + offset) ? romFile.read((uint8_t *)b, want) : 0;
         for (int tries = 0; got < want && tries < 3 && !cardFailed; tries++) {  // a page read as 0xff would run as code: never
           Serial.printf("[smart] card read failed at page %u: restarting the card\n", (unsigned)page);
           got = cardRemount("page read failed") && romFile.seek(romBase + offset) ? romFile.read((uint8_t *)b, want) : 0;
@@ -376,11 +500,21 @@ extern "C" uint16_t *fl_load(uint32_t page) {
         memset(b, 0xff, PAGE_BYTES);
       }
       noteStored(page, b, known);
+      const uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
       loads++;
-      loadMs += millis() - t0;
+      loadUs += us;
+      loadMs = (uint32_t)(loadUs / 1000);
+      longestLoadUs = max(longestLoadUs, us);
+      bufferOf[page] = at;
       fl_tbl[page] = b;
+      if (page > PRELOAD[0].last) {
+        memset(readAhead + page + 1, 1, min<int>(READ_AHEAD_PAGES, PAGE_COUNT - 1 - page));
+        aheadWanted = true;
+      }
     }
   }
+  if (!b)
+    noPageForPicture++;
   romCacheUnlock();
   if (!b) {  // no buffer to be had: an erased page
     if (!erasedPage) {
@@ -393,6 +527,71 @@ extern "C" uint16_t *fl_load(uint32_t page) {
   return b;
 }
 
+// The next page worth having. -1: none. `full`: there was no room for the last one.
+static int nextToPreload(bool full) {
+  static int range = 0, at = PRELOAD[0].first, ahead = 0;
+  if (full)
+    range = PRELOAD_RANGES;
+  while (range < PRELOAD_RANGES) {
+    if (at > PRELOAD[range].last) {
+      if (++range < PRELOAD_RANGES)
+        at = PRELOAD[range].first;
+    } else if (bufferOf[at] == NO_BUFFER) {
+      return at;
+    } else {
+      at++;
+    }
+  }
+  if (!aheadWanted)
+    return -1;
+  for (int n = 0; n < PAGE_COUNT; n++, ahead = (ahead + 1) % PAGE_COUNT) {
+    if (!readAhead[ahead])
+      continue;
+    readAhead[ahead] = 0;
+    if (bufferOf[ahead] == NO_BUFFER)
+      return ahead;
+  }
+  aheadWanted = false;
+  return -1;
+}
+
+// One page read in the background, so that the game rarely has to wait for the card: a page at a time, because the game waits for this one
+// when it needs the card itself. Never while the game sleeps: the chip may nap at any moment, and not in the middle of a read.
+bool romCachePreloadStep() {
+  static bool noRoom = false;
+  if (pack || preloadOff || cardFailed || !cardPages.pagesFound())
+    return false;
+  preloading = true;
+  bool more = false;
+  if (!sm_halted()) {
+    romCacheLock();
+    const int page = nextToPreload(noRoom);
+    uint16_t at = 0;
+    if (page >= 0 && cardPages.has(page)) {
+      uint16_t *b = takeBuffer(page, SPARE_FOR_PICTURES, &at);
+      noRoom = !b;
+      if (b) {
+        more = cardPages.read(page, b);
+        if (more) {
+          noteStored(page, b, true);
+          bufferOf[page] = at;
+          loadedAhead++;
+        }
+        preloadOff = !more;  // the card did not answer: the game's own reads deal with that
+        addSpare(at);
+      }
+    } else {
+      more = page >= 0;  // (its sectors do not lie together: read when the game asks)
+    }
+    romCacheUnlock();
+  }
+  preloading = false;
+  return more;
+}
+bool romCachePreloading() {
+  return preloading;
+}
+
 bool romCacheDirty() {
   if (!fl_any_dirty)
     return false;
@@ -402,6 +601,22 @@ bool romCacheDirty() {
   }
   fl_any_dirty = 0;
   return false;
+}
+
+uint32_t romCacheSavesCrc() {
+  uint8_t *page = (uint8_t *)heap_caps_malloc(PAGE_BYTES, MALLOC_CAP_SPIRAM);
+  uint32_t crc = 0;
+  romCacheLock();
+  for (int p = SAVES_FIRST; p <= SAVES_LAST; p++) {
+    if (!page || !romFile || !readPageThroughFile(p, page)) {
+      crc = 0;
+      break;
+    }
+    crc = esp_rom_crc32_le(crc, page, PAGE_BYTES);
+  }
+  romCacheUnlock();
+  free(page);
+  return crc;
 }
 
 bool romCacheFormatCard() {
@@ -420,8 +635,12 @@ bool romCacheSaveStep() {
   for (int p = 0; p < PAGE_COUNT; p++) {
     if (!fl_dirty[p] || !fl_tbl[p])
       continue;
+    romCacheLock();  // before the mark goes: without it the page's buffer could be given to another page
+    if (!fl_dirty[p] || !fl_tbl[p]) {  // whoever saves at the same time (a game being left does it at once) had it while this one waited
+      romCacheUnlock();
+      continue;
+    }
     fl_dirty[p] = 0;  // cleared before the copy: a write that lands while the page is being saved marks it again
-    romCacheLock();
     const uint16_t *data = fl_tbl[p];
     if (saveCopy) {
       memcpy(saveCopy, fl_tbl[p], PAGE_BYTES);
@@ -452,15 +671,14 @@ bool romCacheSaveStep() {
       savedCrc[p] = crc;
       savedCrcKnown[p] = ok;  // a failed write may have left anything on the card
     }
+    if (!ok)
+      fl_dirty[p] = fl_any_dirty = 1;
     romCacheUnlock();
-    if (ok) {
+    if (ok)
       Serial.printf("[smart] saved page %d\n", p);
-      return true;
-    }
-    fl_dirty[p] = 1;
-    fl_any_dirty = 1;
-    Serial.println("[smart] SAVE WRITE FAILED");
-    return false;
+    else
+      Serial.println("[smart] SAVE WRITE FAILED");
+    return ok;
   }
   return false;
 }
@@ -514,6 +732,41 @@ void romCacheStress(int rounds, int perRound) {
                 cardFailed ? "FAILED" : "fine");
 }
 
+// Diagnostics (serial 'B'): the same pages read through the file system and straight from the card, timed and compared. Only reads.
+void romCacheCompareReads(int count) {
+  uint8_t *a = (uint8_t *)heap_caps_malloc(PAGE_BYTES, MALLOC_CAP_SPIRAM), *b = (uint8_t *)heap_caps_malloc(PAGE_BYTES, MALLOC_CAP_SPIRAM);
+  uint32_t usFile = 0, usDirect = 0, longestFile = 0, longestDirect = 0;
+  int done = 0, wrong = 0;
+  if (a && b && !pack) {
+    for (int i = 0; i < count; i++) {
+      const uint32_t page = (uint32_t)(i * 1237 + 11) % PAGE_COUNT;  // all over the file
+      if (!cardPages.has(page))
+        continue;
+      romCacheLock();
+      const int64_t t0 = esp_timer_get_time();
+      const bool okFile = readPageThroughFile(page, a);
+      const int64_t t1 = esp_timer_get_time();
+      const bool okDirect = cardPages.read(page, b);
+      const int64_t t2 = esp_timer_get_time();
+      romCacheUnlock();
+      done++;
+      wrong += !okFile || !okDirect || memcmp(a, b, PAGE_BYTES);
+      usFile += (uint32_t)(t1 - t0);
+      usDirect += (uint32_t)(t2 - t1);
+      longestFile = max(longestFile, (uint32_t)(t1 - t0));
+      longestDirect = max(longestDirect, (uint32_t)(t2 - t1));
+      delay(1);
+    }
+  }
+  free(a);
+  free(b);
+  if (done)
+    Serial.printf("[card] %d pages, %d wrong: through the file %u us each (longest %u), straight from the card %u us (longest %u)\n", done, wrong,
+                  (unsigned)(usFile / done), (unsigned)longestFile, (unsigned)(usDirect / done), (unsigned)longestDirect);
+  else
+    Serial.println("[card] nothing to compare: the ROM is not read straight from the card");
+}
+
 void romCacheSaveAll() {
   for (int i = 0; i < SAVE_BATCH; i++) {
     if (!romCacheSaveStep())
@@ -527,6 +780,12 @@ RomStatus romCacheBegin() {
   fl_tbl = (uint16_t **)heap_caps_calloc(PAGE_COUNT, sizeof(uint16_t *), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   pool = (uint16_t **)heap_caps_malloc(POOL_MAX_PAGES * sizeof(uint16_t *), MALLOC_CAP_SPIRAM);
   poolPage = (uint16_t *)heap_caps_malloc(POOL_MAX_PAGES * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+  bufferOf = (uint16_t *)heap_caps_malloc(PAGE_COUNT * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+  memset(bufferOf, 0xFF, PAGE_COUNT * sizeof(uint16_t));
+  spareNext = (uint16_t *)heap_caps_malloc((SPARE_ENDS + 1) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+  sparePrev = (uint16_t *)heap_caps_malloc((SPARE_ENDS + 1) * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+  spareNext[SPARE_ENDS] = sparePrev[SPARE_ENDS] = SPARE_ENDS;
+  readAhead = (uint8_t *)heap_caps_calloc(PAGE_COUNT, 1, MALLOC_CAP_SPIRAM);
   fl_dirty = (uint8_t *)heap_caps_calloc(PAGE_COUNT, 1, MALLOC_CAP_SPIRAM);
   savedCrc = (uint32_t *)heap_caps_calloc(PAGE_COUNT, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
   savedCrcKnown = (uint8_t *)heap_caps_calloc(PAGE_COUNT, 1, MALLOC_CAP_SPIRAM);
@@ -560,6 +819,7 @@ RomStatus romCacheBegin() {
   romSize = romFile.size();
   romBase = imageBase(romFile);
   Serial.printf("[smart] %s: %u bytes\n", ROM_PATH, (unsigned)romSize);
+  mapRomFile();
   if (!prefs.getBool(ON_CARD_KEY, false))
     prefs.putBool(ON_CARD_KEY, true);
   return RomStatus::Ready;

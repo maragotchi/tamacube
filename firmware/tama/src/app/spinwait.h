@@ -11,8 +11,8 @@
 // Finds the polling loops of the game that was just loaded.
 void spinwaitInit();
 
-// Called once per tick. `linkFast`: an IR link is moving data, whose loops are handled by core/linkff.h instead.
-void spinwaitSkip(bool linkFast);
+// Called once per tick. `linkFast`: an IR link is moving data, whose loops are handled by core/linkff.h instead. False: the CPU is in none of them.
+bool spinwaitSkip(bool linkFast);
 
 // Serial test switch.
 void spinwaitToggle();

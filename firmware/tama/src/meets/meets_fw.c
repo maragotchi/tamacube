@@ -177,6 +177,17 @@ static void find_loops(MeetsCore *c, MeetsFw *f)
     static const uint32_t FN[13] = {0, 0xe5933140u, 0xe3130a02u, 0x120000ffu, 0x01a00800u, 0x01a00820u, 0, 0xe582016cu, 0xe3c330f0u, 0xe38330a1u, 0, 0xe5823140u, 0xe12fff1eu};
     uint32_t at[4] = {0, 0, 0, 0}, fn = 0; int hits[4] = {0, 0, 0, 0};
     uint32_t settle[4] = {0, 0, 0, 0}; int settle_hits = 0;
+    /* The infrared link's buffer helpers (2026-12-27; the same code in all 20 game files looked at, once each): a message is a chain of parts
+     * {next, ?, data, ?, offset (16 bits at +0xE), length (16 bits at +0x10)}. "Length of the chain" walks it, "byte at an index" walks it
+     * again and calls a third function for the part: the link's interrupt handler calls both for every byte it sends, about 160 of its
+     * 250 instructions a byte, more than the device can interpret at the line's pace. */
+    static const uint32_t IRLEN[13] = {0xe2503000u, 0x0a000008u, 0xe3a00000u, 0xe1d321b0u, 0xe5933000u, 0xe0800002u, 0xe1a00800u, 0xe3530000u, 0xe1a00820u, 0x1afffff8u,
+                                       0xe12fff1eu, 0xe1a00003u, 0xe12fff1eu};
+    static const uint32_t IRBYTE[22] = {0xe92d4070u, 0xe2505000u, 0x11a04001u, 0x1a000007u, 0xea00000du, 0xe1d531b0u, 0xe5955000u, 0xe0444003u, 0xe1a04804u, 0xe3550000u,
+                                        0xe1a04824u, 0x0a000006u, 0xe1a01004u, 0xe1a00005u, 0 /* bl part */, 0xe3500000u, 0xbafffff3u, 0xe8bd4070u, 0xe12fff1eu, 0xe3e00000u,
+                                        0xe8bd4070u, 0xe12fff1eu};
+    static const uint32_t IRPART[8] = {0xe1d031b0u, 0xe1530001u, 0x85903008u, 0x81d020beu, 0x80831001u, 0x87d10002u, 0x93e00000u, 0xe12fff1eu};
+    uint32_t ir_at[2] = {0, 0}; int ir_hits[2] = {0, 0};
     for (uint32_t blk = 0; blk < FLASH_SCAN_SIZE; blk += MEETS_GRAN_SIZE) {
         const uint8_t *m = c->rom[blk >> MEETS_GRAN_SHIFT];
         if (!m || m == c->rom_ff) continue;
@@ -186,6 +197,14 @@ static void find_loops(MeetsCore *c, MeetsFw *f)
             const uint32_t w = gran_w(m, o), a = MEETS_ROM_BASE + blk + o;
             if (w == CMP[0] && o + sizeof CMP <= MEETS_GRAN_SIZE && !memcmp(m + o, CMP, sizeof CMP)) { if (cmp_hits < 2) cmp_at[cmp_hits] = a; cmp_hits++; }
             else if (w == BLANK[0] && o + sizeof BLANK <= MEETS_GRAN_SIZE && !memcmp(m + o, BLANK, sizeof BLANK)) { blank_at = a; blank_hits++; }
+            else if (w == IRLEN[0] && o + sizeof IRLEN <= MEETS_GRAN_SIZE && !memcmp(m + o, IRLEN, sizeof IRLEN)) { ir_at[0] = a; ir_hits[0]++; }
+            else if (w == IRBYTE[0] && o + sizeof IRBYTE <= MEETS_GRAN_SIZE && !memcmp(m + o, IRBYTE, 14 * 4) && !memcmp(m + o + 15 * 4, IRBYTE + 15, 7 * 4)
+                     && (gran_w(m, o + 14 * 4) >> 24) == 0xEBu) {
+                const uint32_t bl = gran_w(m, o + 14 * 4), part = a + 14 * 4 + 8 + ((bl & 0x00FFFFFFu) ^ 0x00800000u) * 4u - 0x02000000u;   /* where its bl goes */
+                int ok = (part >> 24) == 0x20 && !(part & 3) && (part & 0xFFFFFFu) < FLASH_SCAN_SIZE;
+                for (int i = 0; ok && i < 8; i++) ok = meets_rd32(c, part + 4u * (uint32_t)i) == IRPART[i];
+                if (ok) { ir_at[1] = a; ir_hits[1]++; }
+            }
             else if (w == FILL[0] && o + sizeof FILL <= MEETS_GRAN_SIZE && !memcmp(m + o, FILL, sizeof FILL)) { at[1] = a + 8; hits[1]++; }
             else if (w == DELAY[0] && o + sizeof DELAY <= MEETS_GRAN_SIZE && !memcmp(m + o, DELAY, sizeof DELAY)) { at[2] = a; hits[2]++; }
             else if (w == 0xe2533001u && o >= 4 && o + 8 <= MEETS_GRAN_SIZE && gran_w(m, o + 4) == 0x1afffffdu && (gran_w(m, o - 4) & 0xFFFFF000u) == 0xe59f3000u) {
@@ -212,6 +231,7 @@ static void find_loops(MeetsCore *c, MeetsFw *f)
     if (cmp_hits == 1 || cmp_hits == 2) { f->lp_cmp[0] = cmp_at[0]; f->lp_cmp[1] = cmp_at[1]; }
     if (blank_hits == 1) f->lp_blank = blank_at;
     if (settle_hits <= 4) memcpy(f->lp_settle, settle, sizeof settle);
+    if (ir_hits[0] == 1 && ir_hits[1] == 1) { f->ir_len = ir_at[0]; f->ir_byte = ir_at[1]; }
 }
 
 /* The save code's loops, in the routines the firmware copies to SRAM (2026-11-23; done at the toy's pace by meets_core.c native_loop). A
@@ -271,14 +291,24 @@ void meets_fw_scan_flash(MeetsCore *c)
  * key. The interrupt code is copied to SRAM at start-up:
  *   ldr r2,=base; ldrb r3,[r2,#k]; adds r3,#1; lsls r3,#24; lsrs r3,#24; strb r3,[r2,#k]; ldrb r3,[r2,#k]; cmp r3,#limit; bhi ...;
  *   b ...; movs r2,#2; ldr r3,=state; strb r2,[r3]
- * The counter is base + k. The menu's "Always on" keeps it low while the toy's backlight is lit (meets.cpp). Counts only if found once. */
+ * The counter is base + k. The menu's "Always on" keeps it low while the toy's backlight is lit (meets.cpp). Counts only if found once.
+ * The two Japanese builds of 2018 (v030, v031) look first and count after it (2026-12-25):
+ *   ldr r3,=base; ldrb r3,[r3,#k]; cmp r3,#limit; bls next; movs r2,#2; ldr r3,=state; strb r2,[r3]; b ...;
+ *   next: ldr r2,=base; ldrb r3,[r2,#k]; adds r3,#1; lsls r3,#24; lsrs r3,#24; strb r3,[r2,#k] */
 static void find_idle_timer(MeetsCore *c, MeetsFw *f)
 {
     uint32_t at = 0; int hits = 0;
     for (uint32_t a = MEETS_SRAM_BASE; a + 32 <= MEETS_SRAM_BASE + MEETS_SRAM_SIZE; a += 2) {
         const uint8_t *m = c->sram + (a - MEETS_SRAM_BASE);
-        uint16_t h[13];
-        for (int i = 0; i < 13; i++) h[i] = (uint16_t)(m[2 * i] | m[2 * i + 1] << 8);
+        uint16_t h[14];
+        for (int i = 0; i < 14; i++) h[i] = (uint16_t)(m[2 * i] | m[2 * i + 1] << 8);
+        if ((h[0] & 0xFF00u) == 0x4B00u && (h[1] & 0xF83Fu) == 0x781Bu && (h[2] & 0xFF00u) == 0x2B00u && h[3] == 0xD903u && h[4] == 0x2202u &&
+            (h[5] & 0xFF00u) == 0x4B00u && h[6] == 0x701Au && (h[8] & 0xFF00u) == 0x4A00u) {
+            const uint32_t k = (h[1] >> 6) & 31u, base = literal(c, a);
+            if (h[9] == (0x7813u | k << 6) && h[10] == 0x3301u && h[11] == 0x061Bu && h[12] == 0x0E1Bu && h[13] == (0x7013u | k << 6) &&
+                literal(c, a + 16) == base && in_sram(base + k)) { at = base + k; f->idle_limit = (uint8_t)(h[2] & 0xFFu); hits++; }
+            continue;
+        }
         if ((h[0] & 0xFF00u) != 0x4A00u) continue;                                    /* ldr r2,[pc,#imm] */
         if ((h[1] & 0xF83Fu) != 0x7813u || h[2] != 0x3301u || h[3] != 0x061Bu || h[4] != 0x0E1Bu) continue;   /* ldrb r3,[r2,#k]; adds; lsls; lsrs */
         const uint32_t k = (h[1] >> 6) & 31u;
@@ -308,11 +338,12 @@ void meets_fw_scan_sram(MeetsCore *c)
     /* the compositor fill_pal calls: the first RAM address it loads is the object table */
     const uint32_t h1 = (uint32_t)meets_rd8(c, p + FP_G_CALL) | (uint32_t)meets_rd8(c, p + FP_G_CALL + 1) << 8;
     const uint32_t h2 = (uint32_t)meets_rd8(c, p + FP_G_CALL + 2) | (uint32_t)meets_rd8(c, p + FP_G_CALL + 3) << 8;
-    uint32_t objt = 0; int g_direct = 0;
+    uint32_t objt = 0, comp_at = 0; int g_direct = 0;
     if ((h1 >> 11) == 30 && (h2 >> 11) == 31) {
         int32_t off = (int32_t)(((h1 & 0x7FFu) << 12) | ((h2 & 0x7FFu) << 1));
         if (off & 0x400000) off -= 0x800000;
         const uint32_t comp = p + FP_G_CALL + 4 + (uint32_t)off;
+        comp_at = comp;
         /* (where in the compositor differs between the builds: 0x3e in the early ones, 0x238 in the later) */
         for (uint32_t a = comp; a + 4 <= g && a < comp + 0x400u; a += 2)
             if (meets_rd8(c, a) == 0x98u && meets_rd8(c, a + 1) == 0x5Au && meets_rd8(c, a + 2) == 0xC0u && meets_rd8(c, a + 3) == 0x43u) g_direct++;
@@ -330,7 +361,7 @@ void meets_fw_scan_sram(MeetsCore *c)
         if (literal(c, g + 0x42u) != pr + count || pg != pr + 0x200u || pb != pr + 0x400u || !g_direct) return;
     }
     f->direct = (uint8_t)direct;
-    f->fill_g = g; f->fill_pal = p; f->fbptr = fb; f->objt = objt;
+    f->fill_g = g; f->fill_pal = p; f->fbptr = fb; f->objt = objt; f->comp = comp_at;
     f->pal_r = pr; f->pal_g = pg; f->pal_b = pb; f->pal_lo = lo; f->layout = count == 4;
     /* The third caller of the compositor (meets_hle_fill_b) stands 0x200 after fill_pal in all twelve builds, the same code but for the
      * offset it adds to its buffer (0x4c, and 0x48 in the builds whose object records are 4 bytes shorter): 76 halfwords, checked by their

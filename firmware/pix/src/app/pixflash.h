@@ -56,7 +56,6 @@ void pixFlashRestartCard(const char *why);  // diagnostics: a card restart, as a
 
 // The whole card over USB (tools/cardcopy.py; pix.ino has the serial letters and the hold that keeps the toy still meanwhile).
 bool pixFlashCardThere();                              // false: the cache never started, nothing below may be called
-void pixFlashCardList();                               // serial l: every file and folder
 void pixFlashCardSend(const char *path, bool crcOnly); // serial O / o: a file to the PC, or only its size and checksum
 void pixFlashCardEject();                              // serial E: lets go of the card so that it can be taken out
 bool pixFlashCardMount();                              // serial m: starts the card in the slot; true if the game's image is open again
@@ -64,5 +63,7 @@ bool pixFlashCardMount();                              // serial m: starts the c
 struct PixFlashStats {
   int slots, cached, resident;
   uint32_t loads, loadMs, evictions, writes, skipped, remounts;
+  const char *remountWhy;  // the last restart of the card: why, when (millis) and how long it took
+  uint32_t remountAtMs, remountTookMs;
 };
 PixFlashStats pixFlashStats();

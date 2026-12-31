@@ -78,37 +78,40 @@ static void restoreHostPointers(Emu *e, const HostPointers *k) {
 
 // ---- compression: [u16 zeros][u16 literal length][literals] repeated ----------------------------------------------------
 
-static size_t zrleEncode(const uint8_t *in, size_t n, uint8_t *out, size_t capacity) {
-  size_t i = 0, o = 0;
-  while (i < n) {
+// Packs a piece of `in` from *i on: at least `piece` bytes of it, or up to its end. The packed bytes go to out + *o. False: no room left.
+static bool zrleEncodePiece(const uint8_t *in, size_t n, size_t *i, size_t piece, uint8_t *out, size_t *o, size_t capacity) {
+  const size_t until = min(n, *i + piece);
+  while (*i < until) {
     size_t zeros = 0;
-    while (i + zeros < n && in[i + zeros] == 0 && zeros < 0xFFFF)
+    const size_t mostZeros = min<size_t>(n - *i, 0xFFFF);
+    while (zeros < mostZeros && in[*i + zeros] == 0)
       zeros++;
-    i += zeros;
+    *i += zeros;
     size_t literal = 0;  // a literal run ends when 8 zeros in a row are seen
-    while (i + literal < n && literal < 0xFFFF) {
-      if (in[i + literal] == 0) {
-        size_t run = 0;
-        while (i + literal + run < n && in[i + literal + run] == 0 && run < 8)
-          run++;
-        if (run >= 8)
-          break;
-        literal += run;
-      } else {
+    const size_t mostLiterals = min<size_t>(min<size_t>(n - *i, 0xFFFF), piece);
+    while (literal < mostLiterals) {
+      if (in[*i + literal]) {
         literal++;
+        continue;
       }
+      size_t run = 0;
+      while (*i + literal + run < n && in[*i + literal + run] == 0 && run < 8)
+        run++;
+      if (run >= 8)
+        break;
+      literal += run;
     }
-    if (o + 4 + literal > capacity)
-      return 0;
-    out[o++] = zeros;
-    out[o++] = zeros >> 8;
-    out[o++] = literal;
-    out[o++] = literal >> 8;
-    memcpy(out + o, in + i, literal);
-    o += literal;
-    i += literal;
+    if (*o + 4 + literal > capacity)
+      return false;
+    out[(*o)++] = zeros;
+    out[(*o)++] = zeros >> 8;
+    out[(*o)++] = literal;
+    out[(*o)++] = literal >> 8;
+    memcpy(out + *o, in + *i, literal);
+    *o += literal;
+    *i += literal;
   }
-  return o;
+  return true;
 }
 
 static bool zrleDecode(const uint8_t *in, size_t n, uint8_t *out, size_t outSize) {
@@ -362,6 +365,9 @@ bool snapshotLoad() {
     restoreHostPointers(E, &keep);
     if (!ok)
       memset(E, 0, sizeof(Emu));
+    cpu_blocks_drop();  // the code in the RAM is another now
+    if (ok && periph_free_halt(E))
+      Serial.println("[state] it was saved standing still for good (a 4U, 0.9.11 and before): woken");
   }
   free(buf);
   return ok;
@@ -371,12 +377,15 @@ bool snapshotLoad() {
 
 struct WriteJob {
   bool active;
+  uint8_t *copy;  // the state as it was when the save began, until all of it is packed
+  size_t packed;  // how much of it is
   uint8_t *data;  // compressed state
   size_t length, eraseTotal, erased, written;
   int slot;
   SnapshotHeader header;
 };
 static WriteJob job;
+constexpr size_t PACK_PIECE_BYTES = 8 * 1024;  // in one step; the whole state (150 KB) in one took the game 180-200 ms (24 December)
 
 void snapshotBegin() {
   if (job.active)
@@ -405,30 +414,44 @@ void snapshotBegin() {
   c->tracef = NULL;
   c->lcd.logf = NULL;
   memset(c->pc_hook_name, 0, sizeof c->pc_hook_name);
-  const size_t n = zrleEncode(copy, sizeof(Emu), out, capacity);
-  free(copy);
-  if (!n) {
-    free(out);
-    Serial.println("[state] snapshot too large, skipped");
-    return;
-  }
   memcpy(job.header.magic, "TAMA", 4);
   job.header.seq = seq + 1;
   job.header.emuSize = sizeof(Emu);
-  job.header.length = n;
-  job.header.crc = esp_rom_crc32_le(0, out, n);
+  job.copy = copy;
+  job.packed = 0;
   job.data = out;
-  job.length = n;
+  job.length = 0;
   job.slot = target;
   job.erased = 0;
   job.written = 0;
-  job.eraseTotal = (sizeof(SnapshotHeader) + n + FLASH_SECTOR - 1) & ~(FLASH_SECTOR - 1);
   job.active = true;
+}
+
+static void packStep() {
+  const bool fits = zrleEncodePiece(job.copy, sizeof(Emu), &job.packed, PACK_PIECE_BYTES, job.data, &job.length, SLOT_SIZE - sizeof(SnapshotHeader));
+  if (fits && job.packed < sizeof(Emu))
+    return;
+  free(job.copy);
+  job.copy = NULL;
+  if (!fits) {
+    free(job.data);
+    job.data = NULL;
+    job.active = false;
+    Serial.println("[state] snapshot too large, skipped");
+    return;
+  }
+  job.header.length = job.length;
+  job.header.crc = esp_rom_crc32_le(0, job.data, job.length);
+  job.eraseTotal = (sizeof(SnapshotHeader) + job.length + FLASH_SECTOR - 1) & ~(FLASH_SECTOR - 1);
 }
 
 void snapshotStep() {
   if (!job.active)
     return;
+  if (job.copy) {
+    packStep();
+    return;
+  }
   const size_t base = slotOffset(job.slot);
   if (job.erased < job.eraseTotal) {
     esp_partition_erase_range(statePartition, base + job.erased, FLASH_SECTOR);
@@ -453,12 +476,21 @@ void snapshotStep() {
 bool snapshotBusy() {
   return job.active;
 }
+bool snapshotMayWait() {
+  return !job.copy && (!job.erased || placeSlots > 1);
+}
 
 void snapshotWipe() {
   esp_partition_erase_range(statePartition, placeBase, placeSlots * SLOT_SIZE);
 }
 
 void snapshotSaveBlocking(uint32_t timeoutMs) {
+  if (job.active) {  // one that waited for a quiet moment has the game as it was then: this save is of now
+    free(job.copy);
+    free(job.data);
+    job.copy = job.data = NULL;
+    job.active = false;
+  }
   snapshotBegin();
   const uint32_t t0 = millis();
   while (job.active && millis() - t0 < timeoutMs)

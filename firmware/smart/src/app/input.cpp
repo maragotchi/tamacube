@@ -1,24 +1,27 @@
 #include "input.h"
 
 #include <TamaBoard.h>
+#include <board_replay.h>
 
 #include "../core/smart_if.h"
+#include "motion.h"
 #include "screen.h"
 
 constexpr unsigned ZONE_BOTTOM_RIGHT = 1, ZONE_TOP_RIGHT = 2, ZONE_TOP_LEFT = 4, ZONE_BOTTOM_LEFT = 8;
-constexpr uint32_t BUTTON_TAP_MS = 150;     // the shortest the game sees the button for, however quick the tap on C
+constexpr uint32_t KEY_BOUNCE_MS = 40;      // C up for less than this: the same press still
+constexpr uint32_t WAKE_ONCE_MS = 1000;    // A or C wakes the game once in this long: a second press of the button would already do something
 constexpr uint32_t TOUCH_RELEASE_MS = 50;   // a touch ends when the chip has reported none for this long
 constexpr uint32_t SIMULATED_TRACE_MS = 400;  // what the game sees is printed until this long after a simulated press
 
-// The game counts steps, not time. Its menu icons open after 13 steps in one zone, but its number spinners (the date and time) add one
-// at once and repeat after 8: so a quick tap is kept up only until the game responds (its response counter moves), 16 steps at most.
-// A swipe is 3..12 steps in one zone and then another.
-constexpr uint32_t GAME_TAP_STEPS = 16, GAME_SWIPE_STEPS = 5;
-constexpr int GAME_RESPONSES = 0x0603;  // RAM word the game counts up when it acts on a touch (its touch sound): +1 at once on a spinner, at step 13 on an icon
-constexpr int SWIPE_PX = 40;         // the finger moved this far on the panel: a swipe, wherever on the picture it started
-constexpr int STILL_PX = 12;         // moved less than this: not on its way to being a swipe
-constexpr uint32_t HOLD_MS = 250;    // a still finger after this long is a hold: the game sees it until it lets go
-constexpr uint32_t DRAG_MS = 1000;   // a slow drag that never gets as far as a swipe becomes a hold too
+// What a finger may do before it is known what it is doing.
+constexpr int STILL_PX = 8, HELD_PX = 12;  // moved less than this after STILL_MS, HOLD_MS: not on its way to being a swipe
+constexpr int STROKE_PX = 40;       // moved this far (3 mm): a swipe, wherever on the picture it started
+constexpr uint32_t STILL_MS = 100;  // a finger that has not moved by now will not swipe: a tap, though it is still down
+constexpr uint32_t HOLD_MS = 250;   // ... and by now it is held: the game sees the zone under it until it lets go
+constexpr uint32_t DRAG_MS = 1000;  // a slow drag that never gets as far as a swipe becomes a hold too
+constexpr int TAPS_WAITING = 4;     // taps the game has not seen yet: with more than these a finger is faster than the game, which must not go on tapping when it stops
+constexpr int STROKES_WAITING = 1;  // ... and strokes of a finger that rubs
+constexpr int JUMP_PX = 150, JUMP_PX_PER_MS = 12;  // further and faster than a finger moves: another finger is down and the first has lifted
 
 static volatile unsigned currentMask = 0, injectedMask = 0, simulatedKeys = 0;
 static volatile uint32_t injectedUntilMs = 0, simulatedKeysUntilMs = 0, simulatedTouchUntilMs = 0;
@@ -28,11 +31,26 @@ static volatile bool keyA = false, keyB = false, keyC = false;
 static bool keysSwapped = true;
 
 void inputBegin() {
+#ifdef TAMA_BOARD_LCD154
+  keysSwapped = boardRotationFlipped();  // in order along the edge the default way up
+#else
   keysSwapped = !boardRotationFlipped();
+#endif
 }
 
-int inputKeyCPin() {
-  return keysSwapped ? PIN_BTN_A : PIN_BTN_C;
+static bool menuTapped = false;
+static int menuTapX = 0, menuTapY = 0;
+bool inputMenuTap(int *x, int *y) {
+  const bool tapped = menuTapped;
+  menuTapped = false;
+  *x = menuTapX;
+  *y = menuTapY;
+  return tapped;
+}
+
+bool inputKeyDown() {
+  const RawKeys keys = inputKeys();
+  return keys.a || keys.b || keys.c;
 }
 
 void inputInject(unsigned mask, uint32_t ms) {
@@ -73,164 +91,162 @@ RawKeys inputKeys() {
   return keys;
 }
 
-// C is the game's button from the moment it goes down, as on the other devices: held for 2 s it opens the menu, and from then on
-// the game sees no keys. A press that began in the menu stays the menu's. A very short tap is kept up for BUTTON_TAP_MS, or the
-// game, which looks at its keys once a step, could miss it.
-static bool cDown(bool c, uint32_t now) {
-  static bool wasDown = false, ignore = false;
-  static uint32_t downSince = 0;
-  if (c && !wasDown) {
-    downSince = now;
-    ignore = screenMenuOpen();  // this press belongs to the menu
-  }
-  wasDown = c;
-  if (ignore)
-    return false;
-  return c || now - downSince < BUTTON_TAP_MS;
+// The game's screen is off: asleep, or on its way there or back.
+static bool gameDark() {
+  return sm_sleeping() || (sm_peek(0x494) & 0xffff) == 0x9000;
 }
 
-// A and B are the bottom corners of the touch screen to the game. A press that began in the menu stays the menu's, as C's does:
-// closing the menu with B (its Back row, or the Smart picked in the game list) must not tap the game's bottom right corner.
-struct MenuKey {
+// B is the game's button, in the middle as on the toy: it is pressed the moment B goes down, once, however long B stays down (sm_button).
+// Held for 1.5 s, B opens the menu (C does too, as in the other apps), and from then on the game sees no keys. A press that began in the
+// menu stays the menu's.
+static void pressButton(bool b, uint32_t now) {
+  static bool wasDown = false;
+  static uint32_t lastDown = 0;
+  if (b && !wasDown && now - lastDown >= KEY_BOUNCE_MS && !screenMenuOpen()) {
+    sm_button();
+    if (now < simulatedKeysUntilMs)
+      Serial.println("[input] button");
+  }
+  wasDown = b;
+  if (b)
+    lastDown = now;
+}
+
+// A tap as the game is shown it, in the order it reads its touch (once a step, 29 ms or less): the zone, then the zone with the word that this is
+// a tap, then no touch. The first is left out when the game has seen the finger already. Taps wait their turn, so none is lost however
+// quick they are or how close together.
+static void playTap(unsigned zone) {
+  const uint8_t reads[] = {(uint8_t)(zone | SM_TOUCH_NEW), (uint8_t)(zone | SM_TOUCH_TAP), 0};
+  if (sm_touch_left() <= TAPS_WAITING * (int)sizeof reads)
+    sm_touch_play(reads, sizeof reads);
+}
+
+// A and C are the bottom left and right corners of the touch screen to the game, and a key is never a swipe: it is a tap from the moment it
+// goes down. A press that began in the menu or opened it stays the menu's, as B's does. With the game's screen off the press only wakes it.
+struct ZoneKey {
+  const unsigned zone;
   bool wasDown = false, ignore = false;
-  bool step(bool down) {
-    if (down && !wasDown)
+  uint32_t downSince = 0;
+  unsigned step(bool down, uint32_t now) {
+    if (down && !wasDown) {
       ignore = screenMenuOpen();
+      downSince = now;
+      if (!ignore && gameDark()) {
+        ignore = true;
+        static uint32_t wokenAt = 0;  // of both keys
+        if (!wokenAt || now - wokenAt >= WAKE_ONCE_MS) {
+          wokenAt = now | 1;
+          sm_button();
+        }
+      }
+    } else if (!down && wasDown && !ignore && !screenMenuOpen()) {
+      playTap(zone);
+    }
+    if (screenMenuOpen())
+      ignore = true;  // held until the menu came up: letting go there is no tap
     wasDown = down;
-    return down && !ignore;
+    if (!down || ignore)
+      return 0;
+    return zone | SM_TOUCH_TAP | (now - downSince >= HOLD_MS ? SM_TOUCH_HOLD : 0);
   }
 };
 
-static unsigned zoneAt(int x, int y) {
-  const bool right = x >= LCD_WIDTH / 2, bottom = y >= LCD_HEIGHT / 2;
+static unsigned zoneOf(bool right, bool bottom) {
   return right ? (bottom ? ZONE_BOTTOM_RIGHT : ZONE_TOP_RIGHT) : (bottom ? ZONE_BOTTOM_LEFT : ZONE_TOP_LEFT);
 }
-
-// What the game is shown after a tap or a swipe, timed in the game's steps; a 0 is a moment of no touch.
-static unsigned played[3];
-static int playedSteps = 0, playedStep = 0;
-static uint32_t playedStepCycles = 0, playedSince = 0;
-static bool untilResponse = false;  // a tap: ends as soon as the game responds
-static uint16_t responsesAtDown = 0;
-
-static void play(unsigned a, unsigned b, unsigned c, int n, uint32_t stepCycles) {
-  played[0] = a;
-  played[1] = b;
-  played[2] = c;
-  playedSteps = n;
-  playedStep = 0;
-  playedStepCycles = stepCycles;
-  playedSince = (uint32_t)sm_cycles();
-  untilResponse = false;
+static unsigned zoneAt(int x, int y) {
+  return zoneOf(x >= LCD_WIDTH / 2, y >= LCD_HEIGHT / 2);
 }
 
-static bool isPlaying() {
-  return playedStep < playedSteps;
-}
+// The finger. The game only knows zones, and tells a tap from a swipe by waiting: its menu icons open when a zone has been held for 12
+// steps, a swipe is a zone and then the one beside it. Here the finger itself is seen, every 10 ms, so what it does is known much sooner
+// and the game is told (smart_touch.h). It sees the zone from the moment the finger comes down.
+struct Finger {
+  enum State { Up, Deciding, Holding, Stroking, Ignored } state = Up;
+  int x0 = 0, y0 = 0;                // where it came down; stroking: the furthest it has got the way it is going
+  int lastX = 0, lastY = 0;
+  uint32_t downSince = 0, lastReport = 0;
+  bool right = false, bottom = false;  // stroking: the side it is on (and going to), and ...
+  bool across = false;                 // ... whether the last stroke went across or up / down
 
-static unsigned playing() {
-  if (playedStep >= playedSteps)
-    return 0;
-  if (untilResponse && (uint16_t)sm_peek(GAME_RESPONSES) != responsesAtDown) {
-    playedStep = playedSteps;
-    return 0;
+  void down(int x, int y, uint32_t now) {
+    x0 = x;
+    y0 = y;
+    downSince = now;
+    state = screenInPicture(x, y) && !screenMenuOpen() ? Deciding : Ignored;  // touches that start on the frame round the picture don't count
+    if (screenMenuOpen()) {
+      menuTapped = true;
+      menuTapX = x;
+      menuTapY = y;
+    }
   }
-  const uint32_t cycles = (uint32_t)sm_cycles();
-  if (cycles - playedSince >= playedStepCycles) {
-    playedSince = cycles;
-    if (++playedStep >= playedSteps)
+  void up() {
+    if (state == Deciding && !screenMenuOpen())
+      playTap(zoneAt(x0, y0));
+    state = Up;
+  }
+  bool jumped(int x, int y, uint32_t now) const {
+    const int far = max(abs(x - lastX), abs(y - lastY));
+    return far >= JUMP_PX && far >= JUMP_PX_PER_MS * (int)(now - lastReport);
+  }
+
+  // The way the finger went is what counts, not where: the game wants a swipe to cross from one side of the picture to the other, so it is
+  // shown the side it came from and then the side it went to. The finger that turns back or round a corner makes another stroke, and
+  // the game sees a rub or a circle; where it looks for neither, the core leaves those out.
+  void stroke(int x, int y) {
+    const int dx = x - x0, dy = y - y0;
+    const bool first = state != Stroking;
+    across = abs(dx) > abs(dy);
+    if (first) {
+      right = x0 >= LCD_WIDTH / 2;
+      bottom = y0 >= LCD_HEIGHT / 2;
+    }
+    x0 = x;
+    y0 = y;
+    state = Stroking;
+    bool &side = across ? right : bottom;
+    const bool to = (across ? dx : dy) > 0;
+    if (!first && side == to)
+      return;  // still going the same way
+    side = !to;
+    const uint8_t from = (uint8_t)(zoneOf(right, bottom) | SM_TOUCH_NEW);
+    side = to;
+    const uint8_t more = first ? 0 : SM_TOUCH_MORE, zone = (uint8_t)zoneOf(right, bottom);
+    const uint8_t reads[] = {(uint8_t)(from | more), (uint8_t)(zone | more), (uint8_t)(zone | more), more};
+    if (first || sm_touch_left() <= STROKES_WAITING * (int)sizeof reads)
+      sm_touch_play(reads, sizeof reads);
+  }
+
+  // What the game sees of it now, when nothing is waiting to be played.
+  unsigned step(bool touched, bool fresh, int x, int y, uint32_t now) {
+    if (state != Up && (!touched || (fresh && jumped(x, y, now))))
+      up();
+    if (!touched)
       return 0;
-  }
-  return played[playedStep];
-}
-
-// A swipe goes the way the finger went, from wherever it started: the game wants it to cross from one side of the picture to the other.
-// The game has been seeing the zone the finger came down on; if that is not where the swipe starts, it first sees the finger lift, so
-// it doesn't take that zone and the swipe's start as a swipe the other way.
-static void playSwipe(int x0, int y0, int dx, int dy, unsigned seen) {
-  unsigned from, to;
-  if (abs(dy) >= abs(dx)) {
-    const bool right = x0 >= LCD_WIDTH / 2;
-    const unsigned top = right ? ZONE_TOP_RIGHT : ZONE_TOP_LEFT, bottom = right ? ZONE_BOTTOM_RIGHT : ZONE_BOTTOM_LEFT;
-    from = dy < 0 ? bottom : top;
-    to = dy < 0 ? top : bottom;
-  } else {
-    const bool bottom = y0 >= LCD_HEIGHT / 2;
-    const unsigned left = bottom ? ZONE_BOTTOM_LEFT : ZONE_TOP_LEFT, right = bottom ? ZONE_BOTTOM_RIGHT : ZONE_TOP_RIGHT;
-    from = dx < 0 ? right : left;
-    to = dx < 0 ? left : right;
-  }
-  const uint32_t step = GAME_SWIPE_STEPS * (uint32_t)sm_frame_cycles();
-  if (seen && seen != from)
-    play(0, from, to, 3, step);
-  else
-    play(from, to, 0, 2, step);
-}
-
-// The game sees the zone under the finger from the moment it comes down, so its count towards a tap starts at once. A quick tap is
-// then kept up until the game responds to it; a swipe is played the way the finger went.
-static unsigned touchZones(bool touched, int x, int y, uint32_t now) {
-  enum State { Idle, Deciding, Holding, Finished };  // Finished: the gesture was played, only letting go matters now
-  static State state = Idle;
-  static int x0 = 0, y0 = 0, lastX = 0, lastY = 0;
-  static uint32_t downSince = 0, downCycles = 0;
-  const unsigned shown = playing();
-  if (!touched) {
-    const bool decided = state == Deciding;  // the finger just lifted: the tap or swipe is played from here
-    if (decided) {
-      const int dx = lastX - x0, dy = lastY - y0;
-      if (abs(dx) >= SWIPE_PX || abs(dy) >= SWIPE_PX) {
-        playSwipe(x0, y0, dx, dy, zoneAt(x0, y0));
-      } else {
-        const uint32_t seen = (uint32_t)sm_cycles() - downCycles, tap = GAME_TAP_STEPS * (uint32_t)sm_frame_cycles();
-        if (seen < tap && (uint16_t)sm_peek(GAME_RESPONSES) == responsesAtDown) {
-          play(zoneAt(x0, y0), 0, 0, 1, tap - seen);
-          untilResponse = true;
-        }
-      }
+    if (state == Up)
+      down(x, y, now);
+    lastX = x;
+    lastY = y;
+    if (fresh)
+      lastReport = now;
+    if (state == Stroking && (across ? (x > x0) == right : (y > y0) == bottom)) {  // still going the same way: a turn counts from where it turns
+      x0 = x;
+      y0 = y;
     }
-    state = Idle;
-    // What was just started, not `shown` (read before it was): that 0 for one poll split a tap in two when the game read its touch
-    // just then, and neither half was long enough to open anything (the touch ripple, then no action).
-    return decided ? playing() : shown;
-  }
-  switch (state) {
-    case Idle:
-      if (isPlaying())  // the last gesture is still being played
-        return shown;
-      x0 = lastX = x;
-      y0 = lastY = y;
-      downSince = now;
-      downCycles = (uint32_t)sm_cycles();
-      responsesAtDown = (uint16_t)sm_peek(GAME_RESPONSES);
-      if (!screenInPicture(x, y)) {  // touches that start on the black border don't count
-        state = Finished;
-        return 0;
-      }
-      state = Deciding;
-      return zoneAt(x0, y0);
-    case Deciding: {
-      lastX = x;
-      lastY = y;
-      const int dx = x - x0, dy = y - y0;
-      if (abs(dx) >= SWIPE_PX || abs(dy) >= SWIPE_PX) {
-        playSwipe(x0, y0, dx, dy, zoneAt(x0, y0));
-        state = Finished;
-        return playing();
-      }
-      const bool still = abs(dx) < STILL_PX && abs(dy) < STILL_PX;
-      if (now - downSince >= (still ? HOLD_MS : DRAG_MS))
+    if (state == Deciding || state == Stroking) {
+      const int moved = max(abs(x - x0), abs(y - y0));
+      if (moved >= STROKE_PX)
+        stroke(x, y);
+      else if (state == Deciding && now - downSince >= (moved < HELD_PX ? HOLD_MS : DRAG_MS))
         state = Holding;
-      return zoneAt(x0, y0);
+      else if (state == Deciding)
+        return zoneAt(x0, y0) | (moved < STILL_PX && now - downSince >= STILL_MS ? SM_TOUCH_TAP : 0);
     }
-    case Holding:
-      return screenInPicture(x, y) ? zoneAt(x, y) : 0;
-    default:
-      return shown;
+    return state == Holding && screenInPicture(x, y) ? zoneAt(x, y) | SM_TOUCH_TAP | SM_TOUCH_HOLD : 0;
   }
-}
+};
 
-void inputPoll() {
+void inputPoll(bool touch) {
   const uint32_t now = millis();
   RawKeys keys = boardReadKeys();
   if (keysSwapped) {
@@ -246,18 +262,15 @@ void inputPoll() {
   keyA = keys.a;
   keyB = keys.b;
   keyC = keys.c;
+  pressButton(keys.b, now);
   unsigned mask = 0;
-  if (cDown(keys.c, now))
-    mask |= INPUT_BUTTON;
-  static MenuKey gameA, gameB;
-  if (gameA.step(keys.a))
-    mask |= ZONE_BOTTOM_LEFT;
-  if (gameB.step(keys.b))
-    mask |= ZONE_BOTTOM_RIGHT;
+  static ZoneKey gameA = {ZONE_BOTTOM_LEFT}, gameC = {ZONE_BOTTOM_RIGHT};
+  mask |= gameA.step(keys.a, now) | gameC.step(keys.c, now);
   static int x = 0, y = 0;  // kept: the touch chip reports "no touch" between its reports, and a held finger must not flicker
   static uint32_t touchedAtMs = 0;
   static bool touchedOnce = false;
-  if (touchRead(&x, &y)) {
+  bool fresh = touch && touchRead(&x, &y);
+  if (fresh) {
     touchedAtMs = now;
     touchedOnce = true;
   }
@@ -272,14 +285,20 @@ void inputPoll() {
       tx = simulatedX;
       ty = simulatedY;
     }
-    touched = true;
+    touched = fresh = true;
   } else {
     swipeMs = 0;
   }
-  mask |= touchZones(touched, tx, ty, now);
+  if (boardReplayRecording() && !screenMenuOpen())
+    boardReplayFinger(touched, tx, ty, now);  // a circle backwards; the game sees the first of its strokes, as it always leaves out the rest of a circle
+  else
+    boardReplayNoFinger();
+  static Finger finger;
+  mask |= finger.step(touched, fresh, tx, ty, now);
   if (now < injectedUntilMs)
     mask |= injectedMask;
   if (mask != currentMask && now < max(simulatedKeysUntilMs, simulatedTouchUntilMs) + SIMULATED_TRACE_MS)
     Serial.printf("[input] game sees %02x\n", mask);
   currentMask = mask;
+  motionPoll();
 }

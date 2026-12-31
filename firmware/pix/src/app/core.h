@@ -21,7 +21,7 @@ constexpr uint32_t PIX_SOUND_RATE = 48000;  // PixHost.audio_rate: divides the t
 constexpr uint32_t PIX_CORE_SOUND_RATE = 47574;  // PIX_SOUND_RATE / 1.00895
 constexpr uint32_t PIX_PAGE_BYTES = 4096;
 
-// The toy's buttons as pix_buttons() takes them.
+// The toy's buttons as pix_buttons() takes them. (What its shutter would do now: PIX_PHOTO_*, pix_photo().)
 constexpr unsigned PIX_KEY_A = PIX_BUTTON_A, PIX_KEY_B = PIX_BUTTON_B, PIX_KEY_C = PIX_BUTTON_C, PIX_KEY_SHUTTER = PIX_SHUTTER;
 
 // arm_core.h has no extern "C" of its own. From it: arm_flash_writes() (stores into the flash so far: the toy is writing while this

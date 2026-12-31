@@ -2,11 +2,17 @@
 #define SMART_IF_H
 #include <stddef.h>
 #include <stdint.h>
+#include "smart_touch.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 int sm_boot(double hz);
-void sm_input(unsigned mask);
+int sm_version_known(uint32_t *sum);                 /* after sm_boot(): 1 = English, 2 = Japanese (Mint, Niziu), 0 = another version, so none of the native routines are used */
+extern const char sm_code_kind[];
+void sm_input(unsigned mask);                      /* the touch zones and the button, and what the app knows of the finger (smart_touch.h) */
+void sm_button(void);                              /* the button was pressed: the game gets one short press of it. From any task */
+int sm_touch_play(const uint8_t *reads, int n);    /* what the game's next touch reads (one a step) give, before sm_input()'s zones count again; 0 = no room, nothing taken */
+int sm_touch_left(void);                           /* how many of those are still to come */
 void sm_run(uint64_t target_cycles);
 uint64_t sm_cycles(void);
 uint64_t sm_instr(void);
@@ -15,11 +21,14 @@ void sm_set_audio_rate(double hz);
 const uint8_t *sm_picture(void);
 void sm_picture565(uint16_t *out);
 void sm_set_render_lock(void (*lock)(int take));   /* a lock around renders: the display task and the camera's read-back share the picture chip's line buffer */
-int sm_frame_snap_request(void);                   /* the frame snapshot: the display draws what the game had at a frame interrupt, */
+int sm_frame_snap_request(void);                   /* the frame snapshot: the display draws what the game had when a step of it was done, */
 int sm_frame_snap_ready(void);                     /* not live memory the game may be half-way through rewriting */
 void sm_picture565_snap(uint16_t *out);
 int sm_peek(int a);
-void sm_shake(int on);
+void sm_shake(int on);              /* as if it were being shaken (the PC player's S key) */
+void sm_motion(int x, int y, int z); /* what the device's own motion sensor reads, 4096 = 1 g; from any task, about 50 times a second while the game is awake */
+void sm_motion_stop(void);          /* no more of them: the sensor is off, or there is none */
+int sm_motion_game(void);           /* is a game being played by shaking now? */
 void sm_set_flash_words(uint32_t n);
 void sm_prof(uint32_t *o);
 uint32_t sm_chip_restarts(uint32_t *why);  /* times the game restarted its own chip; why[6]: its sp, the 4 stack words above it, its state word */
@@ -28,6 +37,7 @@ uint32_t sm_pc(void);
 double sm_cpu_hz(void);
 uint64_t sm_frame_cycles(void);   /* emulated cycles per frame: the game takes one step a frame */
 void sm_set_frame_hz(double hz);   /* frames (game steps) a second: 34.6 like the toy, 60 for the menu's "Fast" */
+void sm_set_fast_menus(int on);    /* the game's own menus and changes of screen: the same steps, sooner; everything else keeps its pace */
 int sm_sleeping(void);             /* the game has gone to sleep (screen off); it still checks on the pet twice a second, and wakes for an alert or the button */
 uint64_t sm_cycles_to_tick(void);  /* emulated cycles to that next check */
 double sm_chip_counter(void);
@@ -36,10 +46,6 @@ uint16_t sm_io(int a);
 void sm_chip_set_counter(double v);
 void sm_chip_regs(uint16_t *out);  /* the clock chip's 256 registers: keep them across restarts with its counter (the game checks a marker there) */
 void sm_chip_set_regs(const uint16_t *in);
-double sm_rtc_counter(void);        /* the I2C real-time clock's seconds counter (the game's date): read / set it to keep it across restarts */
-void sm_rtc_set_counter(double v);
-void sm_rtc_regs(uint8_t *out);     /* its 256 registers */
-void sm_rtc_set_regs(const uint8_t *in);
 int sm_iolog_start(unsigned n);     /* diagnostics: log the next n flash-chip commands and DMA transfers ... */
 int sm_iolog_take(char *kind, unsigned *b, uint32_t *x, uint32_t *y, uint32_t *z, uint32_t *pc);   /* ... oldest first (0: none) */
 size_t sm_state_size(void);                          /* the machine's state, to go on after a restart: bytes */

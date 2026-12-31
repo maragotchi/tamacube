@@ -6,11 +6,13 @@
     python tools/dlc_card.py --port COM9 --game 4u --names dlc_names_4u.c "C:/path/to/Tamagotchi 4U"    the same for the 4U and 4U+
     python tools/dlc_card.py --port COM9 --dry-run "C:/path/to/Tamagotchi P's"           only say what it would do
 
-The 4U's files are the record alone, named by a code. --names takes tamaemu's tools/dlc_names_4u.c for English names; without it, or for an
-id it doesn't know, the item is called by its id.
+The 4U's files are the record alone (.bin), named by a code. --names takes tamaemu's tools/dlc_names_4u.c for English names; without it, or
+for an id it doesn't know, the item is called by its id. Its downloads also go round as pictures (.jpg) with the record behind them: the board
+gets the record alone, called by the picture's file name.
 
 A P's folder with a VDP+ pierce in it (a destination and its recipes) becomes one item. Exact duplicates, and what the game has no known
-store for (P's Connection Play recipes and stamp cards, iD L Happy Mail), are left out. A file already copied by an earlier run is not sent again.
+store for (P's Connection Play recipes and stamp cards, iD L Happy Mail), are left out, as are programs made for another model. A file already
+copied by an earlier run is not sent again.
 """
 import argparse
 import json
@@ -18,6 +20,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import time
 import zlib
 
@@ -37,8 +40,10 @@ FOURU_CATEGORY = {(0x81, 0x01, 1): "Meals", (0x81, 0x02, 1): "Meals", (0x81, 0x0
 FOURU_RECORD_NAME = {"\u30ed\u30fc\u30e9\u3063\u3061\u30b3\u30fc\u30c7": "Rolatchi Coordinate", "\u30c6\u30a3\u30fc\u30bf\u30a4\u30e0": "Tea Time",
                      "\u30cf\u30ed\u30a6\u30a3\u30f3\u30ca\u30a4\u30c8": "Halloween Night", "\u30dd\u30c3\u30d7\u30b3\u30fc\u30f3": "Popcorn",
                      "\u306f\u3044\u30c1\u30fc\u30ba\u2605": "Say Cheese", "\u3086\u3081\u306e\u30de\u30a4\u30db\u30fc\u30e0": "Dream My Home"}
-SKIP_FOLDERS = {"vdp_pack"}  # a second copy of packs that are in the folder anyway
 CARD_FOLDER = {"ps": "/dlc", "idl": "/dlc_idl", "id": "/dlc_id", "4u": "/dlc_4u"}
+# The model a download was made for, 16 bits at 0x4C (the board checks the same: firmware dlc.cpp, madeForAnother).
+MODEL = {b"\x2d\xc0": "idl", b"\x8d\xc0": "ps", b"\x01\x01": "4u", b"\x02\x01": "mix"}
+MODEL_NAME = {"idl": "for the iD L", "ps": "for the P's", "4u": "for the 4U", "mix": "for the m!x"}
 PROGRESS_FILE = {"ps": ".dlc_card_done.json", "idl": ".dlc_card_idl_done.json", "id": ".dlc_card_id_done.json", "4u": ".dlc_card_4u_done.json"}
 
 
@@ -125,6 +130,44 @@ def kind_of(r, game):
     return CATEGORY.get((typ, cat))
 
 
+def routines_called(r):
+    """Whose own routines a program calls: 'idl', 'ps' or None for neither, by where its far calls (ext, ext, call) go. A P's program never
+    calls the iD L's; an iD L program may call further up as well; one that calls neither runs on both."""
+    maker = "ps" if r[0x50] == 0x5B and r[0x51] == 0x02 else None  # a Deco Pierce: the P's alone has one
+    for at in range(0x60, len(r) - 5, 2):
+        high, low, call = struct.unpack_from("<3H", r, at)
+        if high >> 13 != 6 or low >> 13 != 6 or call >> 9 != 0x0E:
+            continue
+        to = (at + 4 + ((high >> 3 & 0x3FF) << 22 | (low & 0x1FFF) << 9 | (call & 0xFF) << 1)) & 0xFFFFFFFF
+        if 0x400100 <= to < 0x400C00:
+            return "idl"
+        if 0x400C00 <= to < 0x402000:
+            maker = "ps"
+    return maker
+
+
+def made_for_another(r, game):
+    """'idl', 'ps', '4u' or 'mix' when it is not for this game; None when it is, or its model is not known."""
+    model = MODEL.get(r[0x4C:0x4E])
+    if model is None or game not in ("ps", "idl", "4u"):
+        return None
+    if game == "4u":
+        return model if model != "4u" else None
+    if model in ("4u", "mix"):
+        return model
+    if r[0x4E] != 0x94:
+        return None
+    maker = routines_called(r)
+    return maker if maker and maker != game else None
+
+
+def picture_label(stem):
+    """'fi00011_1-autumn-sports-bonus-item' -> 'Autumn Sports Bonus Item'."""
+    name = re.sub(r"^[a-z]{2}\d{4,}_\d+[- _]*", "", stem, flags=re.I)
+    name = re.sub(r"\s+", " ", re.sub(r"[-_]+", " ", name)).strip() or stem
+    return safe(re.sub(r"(^|[ (])([a-z])", lambda m: m.group(1) + m.group(2).upper(), name))[:46].strip()
+
+
 def safe(name):
     return re.sub(r'[<>:"/\\|?*]', "", name).strip(" .")
 
@@ -138,54 +181,110 @@ def pack_name(folder):
     return safe(name) or safe(folder)
 
 
-def plan(root, game, english=None):
-    """[(local path, card path)], the names file's text, and what was left out."""
-    files, names, seen, taken = [], [], set(), set()
-    extensions = (".bin",) if game == "4u" else (".jpg",)
+def is_destination(r):
+    """Whether a P's record is a place for the door icon: the part of a VDP pierce that brings the rest."""
+    return r[0x4E] == 0x94 and r[0x50] == 0x5B and r[0x51] != 1
+
+
+def is_patch(r):
+    """Whether it is one of the P's English patch files (or of those that restore Japanese): programs run one by one from the door icon."""
+    return re.match(r"DL_iDNA_[ER]P\d+-F[12]\.jpg$", r[0x06:0x34].decode("utf-16-be", "replace").split("\0")[0]) is not None
+
+
+def pierce_packs(root, parts):
+    """{(folder, file name): the pierce's folder on the card, or None for a pierce that is there already} for the parts of VDP pierces, given as
+    (folder, file name, record). A pierce is one destination with its recipes: what is in one folder, or, where a folder holds several of them,
+    the files with one name before their "1-3", "2-3", "3-3"."""
+    destinations, pierces, packs, known, taken = {}, {}, {}, set(), set()
+    for folder, _, record in parts:
+        destinations[folder] = destinations.get(folder, 0) + is_destination(record)
+    for folder, entry, record in parts:
+        own, stem = os.path.basename(os.path.abspath(folder)), safe(entry[:-4])
+        base = re.sub(r"[-_ ]*\d-\d$", "", stem) or stem
+        # (not "Downloads", with one pierce in it)
+        whole = destinations[folder] == 1 and (folder != root or re.search("vdp|pierce", own, re.I) is not None)
+        pierces.setdefault((folder, None if whole else base), (pack_name(own if whole else base), []))[1].append((entry, record))
+    for (folder, _), (name, members) in pierces.items():
+        content = frozenset(record for _, record in members)
+        pack, n = None if content in known else name, 1
+        while pack and pack.lower() in taken:  # two pierces with one name
+            n += 1
+            pack = "%s %d" % (name, n)
+        known.add(content)
+        if pack:
+            taken.add(pack.lower())
+        packs.update(((folder, entry), pack) for entry, _ in members)
+    return packs
+
+
+def plan(root, game, english=None, record_folder=None):
+    """[(local path, card path)], the names file's text, and what was left out. Records taken out of pictures are written to `record_folder`."""
+    files, names, items, seen, taken = [], [], [], set(), set()
+    extensions = (".bin", ".jpg", ".png") if game == "4u" else (".jpg",)
     left_out = {"no known store": 0, "damaged": 0, "duplicate": 0}
     for folder, subfolders, entries in os.walk(root):
-        subfolders[:] = sorted(d for d in subfolders if d not in SKIP_FOLDERS)
-        rel = os.path.relpath(folder, root)
-        top = "" if rel == "." else rel.split(os.sep)[0]
-        for entry in sorted(entries):
+        subfolders.sort(key=str.lower)
+        for entry in sorted(entries, key=str.lower):
             if not entry.lower().endswith(extensions) or entry.startswith("_"):
                 continue
             path = os.path.join(folder, entry)
+            picture = game == "4u" and not entry.lower().endswith(".bin")
             with open(path, "rb") as f:
                 record = extract(f.read())
             if record is None:
-                left_out["damaged"] += 1
+                if not picture:  # (a picture without a download in it is just a picture)
+                    left_out["damaged"] += 1
                 continue
             if game != "ps" and record_id(record).startswith("DecoPierce"):  # VDP+ pierce parts: the P's alone (on the iD L they read as Seeds)
                 left_out["for the P's"] = left_out.get("for the P's", 0) + 1
+                continue
+            other = made_for_another(record, game)
+            if other:
+                left_out[MODEL_NAME[other]] = left_out.get(MODEL_NAME[other], 0) + 1
                 continue
             kind = kind_of(record, game)
             if kind is None:
                 left_out["no known store"] += 1
                 continue
-            if record in seen:
+            if kind == "pierce" and is_patch(record):
+                kind = "Destinations"
+            key = (folder if kind == "pierce" else None, record)  # a pierce is a duplicate only as a whole: two of them may share a recipe
+            if key in seen:
                 left_out["duplicate"] += 1
                 continue
-            seen.add(record)
-            stem = safe(entry[:-4])
-            if game == "4u":
-                stem = safe(fouru_label(record, english, stem))
-            if kind == "pierce":
-                pack = pack_name(top) if top else stem
-                card = "%s/VDP Pierces/%s/%s" % (CARD_FOLDER[game], pack, safe(entry))
-                part = re.search(r"(\d-\d)$", stem)
-                label = "%s %s" % (pack, part.group(1)) if part else pack
-            else:
-                extension = entry[-4:].lower()
-                label = stem
-                n = 1
-                while (kind, label.lower()) in taken:  # two different items with one name: the card can only hold one of a file name
-                    n += 1
-                    label = "%s %d" % (stem, n)
-                taken.add((kind, label.lower()))
-                card = "%s/%s/%s%s" % (CARD_FOLDER[game], kind, label, extension)
-            files.append((path, card))
-            names.append("%08x\t%s\n" % (zlib.crc32(record) & 0xFFFFFFFF, label))
+            seen.add(key)
+            items.append((path, folder, entry, record, kind, picture))
+    packs = pierce_packs(root, [(folder, entry, record) for _, folder, entry, record, kind, _ in items if kind == "pierce"])
+    for path, folder, entry, record, kind, picture in items:
+        if packs.get((folder, entry), "") is None:
+            left_out["duplicate"] += 1
+            continue
+        crc = zlib.crc32(record) & 0xFFFFFFFF
+        stem = safe(entry[:-4])
+        if picture:
+            stem = picture_label(stem)
+            if record_folder:
+                path = os.path.join(record_folder, "%08x.bin" % crc)
+                with open(path, "wb") as f:
+                    f.write(record)
+        elif game == "4u":
+            stem = safe(fouru_label(record, english, stem))
+        if kind == "pierce":
+            pack = packs[folder, entry]
+            card = "%s/VDP Pierces/%s/%s" % (CARD_FOLDER[game], pack, safe(entry))
+            part = re.search(r"(\d-\d)$", stem)
+            label = "%s %s" % (pack, part.group(1)) if part else pack
+        else:
+            extension = ".bin" if picture else entry[-4:].lower()
+            label = stem
+            n = 1
+            while (kind, label.lower()) in taken:  # two different items with one name: the card can only hold one of a file name
+                n += 1
+                label = "%s %d" % (stem, n)
+            taken.add((kind, label.lower()))
+            card = "%s/%s/%s%s" % (CARD_FOLDER[game], kind, label, extension)
+        files.append((path, card))
+        names.append("%08x\t%s\n" % (crc, label))
     return files, "".join(names), left_out
 
 
@@ -198,7 +297,12 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="only say what would be copied")
     args = ap.parse_args()
 
-    files, names, left_out = plan(args.folder, args.game, load_names(args.names) if args.names else None)
+    with tempfile.TemporaryDirectory() as record_folder:
+        copy(args, record_folder)
+
+
+def copy(args, record_folder):
+    files, names, left_out = plan(args.folder, args.game, load_names(args.names) if args.names else None, record_folder)
     counts = {}
     for _, card in files:
         c = card.split("/")[2]

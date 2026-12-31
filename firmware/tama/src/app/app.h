@@ -13,6 +13,9 @@ extern Preferences prefs;  // NVS namespace "tama": per-game settings, last game
 // to sleep at boot. Set to true to bring all of it back (the code is all still here).
 constexpr bool TOUCH_FEATURE = false;
 
+// Stroking the Tamagotchi (petting.cpp, "Tap to pet" in Settings > Mods), off until it is switched on there. The menus and the setup still take no touch.
+constexpr bool PETTING_FEATURE = true;
+
 // Stops with a message on the panel and on the serial port. Never returns.
 [[noreturn]] void fatalScreen(const char *message);
 

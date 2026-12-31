@@ -129,8 +129,8 @@ L_HOOK:
 L_TR:
     FLUSH();
 #ifdef UNSP_TR
-    c->r[U_PC] = lpc & 0xffff; unsp_tr_calls++; tr_fns[d->op](c, d->aux);
-    if (LPC(c) != lpc) { if (c->sirq && (c->enable_irq | c->enable_fiq) IRQ_NOTVER) check_irqs(c); lpc = LPC(c); if (c->cycles >= limit) goto exit_from_c; goto reload; }
+    c->r[U_PC] = lpc & 0xffff; unsp_tr_calls++;
+    if (tr_enter(c, d->op, d->aux)) { ni++; if (c->sirq && (c->enable_irq | c->enable_fiq) IRQ_NOTVER) check_irqs(c); lpc = LPC(c); if (c->cycles >= limit) goto exit_from_c; goto reload; }
 #endif
     goto gen_body;
 L_GEN:

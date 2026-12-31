@@ -8,6 +8,8 @@
  * (each extra call level can spill Xtensa register windows). Anything unusual falls
  * back to the full accessors in mem.c. */
 #define FAST_W_OK(e) (!((e)->ir_log | (e)->btn_log | (e)->rwatch_n) && !(e)->dev.ir_mode_flag)
+/* ... and for cpu_run (run.h), which looks out for the byte at ir_mode_flag itself: no log wants to see each write */
+#define RUN_WRITES_PLAIN(e) (!((e)->ir_log | (e)->btn_log | (e)->rwatch_n) && !wlog.on)
 #define FAST_R_OK(e) (!(e)->watch_hi && !(e)->flash_busy && !(e)->flash_autoselect)
 
 /* Timing model (2026-10-17). Off (tm.on = 0) = the old "every instruction is one cycle".
@@ -25,6 +27,24 @@ static int tm_insn;
 void tm_set(int on, int romf, int rom, int io, int lcd, int other, int irq, int ram, int ramf)
 {
     tm.on = on; tm.romf = romf; tm.rom = rom; tm.io = io; tm.lcd = lcd; tm.other = other; tm.irq = irq; tm.ram = ram; tm.ramf = ramf;
+    cpu_blocks_drop();
+}
+/* What the chip really takes for its bus (S1C33E07 technical manual, SRAM controller, figs. II.3.6.1.1-4): an access on an external chip select
+ * is 3 + CExWAIT bus clocks, and the bus clock is half the CPU clock while bit 0 of 0x301500 is 1. The flash is on #CE10 (its wait count: bits
+ * 24-26 of 0x301504), the LCD port on #CE8 (bits 16-18); the RAM inside the chip has no waits. As these games' firmware sets it: 8 CPU cycles
+ * for each halfword from the flash of an iD, iD L or P's, 10 for a 4U's. tm_chip(e, 1) switches a game that runs at one cycle an instruction
+ * to that, tm_chip(e, 0) back (app/emulation.cpp, "flat out"). */
+void cpu_window_reset(void);
+static int tm_flat;                       /* tm_chip is on: the native renderers' time is scaled too (hle.h) */
+uint32_t tm_halfword = 1;                 /* what one halfword of code from the flash takes under tm_chip, else 1: for skips that count rounds (nfcspin.h) */
+void tm_chip(Emu *e, int on)
+{
+    const uint32_t waits = ioram_r32(e, 0x301504u), clocks = (e->ioram[0x301500u - e->dev.io_base] & 1u) ? 2u : 1u;
+    const int flash = (int)((3u + (waits >> 24 & 7u)) * clocks) - 1, lcd = (int)((3u + (waits >> 16 & 7u)) * clocks) - 1;   /* on top of the 1 that always counts */
+    tm_flat = on != 0;
+    tm_halfword = on ? 1u + (uint32_t)flash : 1u;
+    if (on) tm_set(1, flash, flash, 1, lcd, 1, 10, 0, 0); else tm_set(0, 0, 0, 0, 0, 0, 0, 0, 0);
+    cpu_window_reset();
 }
 static __attribute__((noinline)) uint32_t IRAM_ATTR tm_acc(Emu *e, uint32_t a, int size)   /* one copy: inlined everywhere it cost ~18 KB of internal RAM */
 {
@@ -80,21 +100,21 @@ static inline __attribute__((always_inline)) uint32_t fr32(Emu *e, uint32_t a)
 static inline __attribute__((always_inline)) void fw8(Emu *e, uint32_t a, uint8_t v)
 {
     uint32_t o = a - e->dev.a0ram_base;
-    if (o < e->dev.a0ram_size && FAST_W_OK(e)) { if (tm_insn) e->cycles += tm.ram; e->a0ram[o] = v; return; }
+    if (o < e->dev.a0ram_size && FAST_W_OK(e)) { if (tm_insn) e->cycles += tm.ram; wlog_write(e, e->a0ram + o, 1); e->a0ram[o] = v; return; }
     if (o >= e->dev.a0ram_size) TM_ACC(e, a, 1);
     mem_write8(e, a, v);
 }
 static inline __attribute__((always_inline)) void fw16(Emu *e, uint32_t a, uint16_t v)
 {
     uint32_t o = a - e->dev.a0ram_base;
-    if (o < e->dev.a0ram_size - 1 && FAST_W_OK(e)) { if (tm_insn) e->cycles += tm.ram; e->a0ram[o] = (uint8_t)v; e->a0ram[o + 1] = (uint8_t)(v >> 8); return; }
+    if (o < e->dev.a0ram_size - 1 && FAST_W_OK(e)) { if (tm_insn) e->cycles += tm.ram; wlog_write(e, e->a0ram + o, 2); e->a0ram[o] = (uint8_t)v; e->a0ram[o + 1] = (uint8_t)(v >> 8); return; }
     if (o >= e->dev.a0ram_size) TM_ACC(e, a, 2);
     mem_write16(e, a, v);
 }
 static inline __attribute__((always_inline)) void fw32(Emu *e, uint32_t a, uint32_t v)
 {
     uint32_t o = a - e->dev.a0ram_base;
-    if (o < e->dev.a0ram_size - 3 && FAST_W_OK(e)) { if (tm_insn) e->cycles += tm.ram; uint8_t *p = e->a0ram + o; p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); return; }
+    if (o < e->dev.a0ram_size - 3 && FAST_W_OK(e)) { if (tm_insn) e->cycles += tm.ram; uint8_t *p = e->a0ram + o; wlog_write(e, p, 4); p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); return; }
     if (o >= e->dev.a0ram_size) TM_ACC(e, a, 4);
     mem_write32(e, a, v);
 }
@@ -106,6 +126,7 @@ static inline __attribute__((always_inline)) void fw32(Emu *e, uint32_t a, uint3
  * program waits it out in cpu_step while interrupts are taken as normal (only the level that called the renderer waits). */
 static uint64_t hle_stall; static int hle_stall_il;
 int hle_stall_on = 1;
+uint32_t cpu_tick_cycles = 1024;          /* how long the caller's peripheral tick is at the moment (shorter while an IR link moves data) */
 static inline void hle_charge(Emu *e, uint32_t n)
 {
     if (hle_stall_on) { hle_stall += n; hle_stall_il = e->il; }
@@ -323,7 +344,7 @@ static void IRAM_ATTR trace_ret(Emu *e, uint32_t to)
     e->call_budget--;
 }
 
-static void IRAM_ATTR bad_pc(Emu *e)
+static __attribute__((noinline)) void bad_pc(Emu *e)
 {
     char c = e->core_id ? 'B' : 'A';
     fprintf(stderr, "[cpu%c] BAD PC %08x - fetch outside all mapped memory, cyc=%llu\n",
@@ -395,8 +416,9 @@ static int IRAM_ATTR cond_true(Emu *e, int op)
 
 static void exec_insn(Emu *e, uint16_t hw, uint32_t iaddr, int in_slot);
 
-/* execute exactly one instruction (ext prefixes folded) at e->pc; no irq check */
-static inline __attribute__((always_inline)) void IRAM_ATTR step_one(Emu *e, int in_slot)
+/* execute exactly one instruction (ext prefixes folded) at e->pc; no irq check. Only for the delay slots of the instructions that
+ * exec_insn still runs: all the others, and all else, is cpu_run (run.h). */
+static __attribute__((noinline)) void step_one(Emu *e, int in_slot)
 {
     e->pc &= 0x0FFFFFFFu;   /* 28-bit address bus */
     if (e->hle && !in_slot && e->ext_count == 0 && hle_pc_in_range(e) && hle_try(e)) return;
@@ -425,13 +447,15 @@ static inline __attribute__((always_inline)) void IRAM_ATTR step_one(Emu *e, int
 }
 
 /* run the delay slot of a .d instruction */
-static __attribute__((noinline)) void IRAM_ATTR run_slot(Emu *e)
+static __attribute__((noinline)) void run_slot(Emu *e)
 {
     if (e->stopped) return;
     step_one(e, 1);
 }
 
-static __attribute__((noinline)) void IRAM_ATTR exec_insn(Emu *e, uint16_t hw, uint32_t iaddr, int in_slot)
+/* Every instruction there is, one at a time, as cpu_run has them too. On the board only the rare ones come here (halt, reti, psrset, adc, ...),
+ * so it is not kept in internal RAM. */
+static __attribute__((noinline)) void exec_insn(Emu *e, uint16_t hw, uint32_t iaddr, int in_slot)
 {
     int cls = hw >> 13;
     int rd = hw & 0xF, rs = (hw >> 4) & 0xF;
@@ -729,7 +753,9 @@ static __attribute__((noinline)) void IRAM_ATTR exec_insn(Emu *e, uint16_t hw, u
     (void)in_slot;
 }
 
-void IRAM_ATTR cpu_reset(Emu *e)
+#include "run.h"
+
+void cpu_reset(Emu *e)
 {
     hle_stall = 0; e->hle_stalled = 0; hlepc_job.active = 0; hle_job.active = 0;      /* a pending native-renderer wait belongs to the code that is being reset */
     memset(e->r, 0, sizeof e->r);
@@ -743,14 +769,39 @@ void IRAM_ATTR cpu_reset(Emu *e)
     e->stopped = false;
     if (e->dev.nfc_pn512) pn512_power_on(e);
     if (e->dev.l27) l27_begin(e);
+    cpu_window_reset(); cpu_blocks_drop();
     e->pc = fr32(e, e->ttbr);   /* reset vector */
 }
 
-void IRAM_ATTR cpu_step(Emu *e)
+/* Right after a peripheral tick: for how many more whole ticks will the CPU stand still if no interrupt comes up? It is halted, or a native
+ * routine's time is passing. 0: it has something to do. */
+uint32_t IRAM_ATTR cpu_still_ticks(const Emu *e, uint32_t tick)
 {
-    if (e->stopped) return;
+    if (e->stopped) return 0;
+    if (e->halted) {
+        if (e->pending_irq || e->wake_req) return 0;
+        if (e->halt_hard) return 0xFFFFFFFFu;
+        const uint64_t left = e->wake_at > e->cycles ? e->wake_at - e->cycles - 1 : 0;   /* it wakes by itself */
+        return left > 0xFFFFFFFFu ? 0xFFFFFFFFu / tick : (uint32_t)left / tick;
+    }
+    if (e->pending_irq && e->f_ie && e->pending_level > e->il) return 0;
+    if (!hle_stall || e->il > hle_stall_il) return 0;
+    return hle_stall > 0xFFFFFFFFu ? 0xFFFFFFFFu / tick : (uint32_t)hle_stall / tick;
+}
+
+/* ... and `cycles` of that have passed (periph_quiet_ticks). */
+void IRAM_ATTR cpu_still_passed(Emu *e, uint32_t cycles)
+{
+    if (e->halted) return;
+    hle_stall -= cycles;
+    e->hle_stalled = 1;
+}
+
+/* What only the tools ask for: the address hooks and the trace after a session, and the NFC field held for a test's whole visit. */
+static __attribute__((noinline)) void step_hooks(Emu *e)
+{
     /* Hold the NFC field for the complete touch routine. */
-    if (e->dev.bingo_open_pc && e->auto_touch && !e->halted) {
+    if (e->dev.bingo_open_pc && e->auto_touch) {
         if (e->pc == e->dev.bingo_open_pc && !e->nfc_probe_at) {
             pn512_probe_set(e, 1);
             e->nfc_probe_until = e->cycles +
@@ -762,42 +813,39 @@ void IRAM_ATTR cpu_step(Emu *e)
             pn512_probe_set(e, 0);
         }
     }
-    /* Skip PC-hook work when no hooks are registered. */
-    if (e->n_pc_hook && !e->halted) {
-        for (int i = 0; i < e->n_pc_hook; i++) {
-            if (e->pc != e->pc_hook[i]) continue;
-            /* r4/r5 may hold useful loop state despite being scratch registers. */
-            fprintf(stderr, "[pc%c] %-16s %08x t=%.3fs  r0=%08x r1=%08x r2=%08x r3=%08x"
-                            " r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x r9=%08x"
-                            " sp=%08x ra=%08x\n",
-                    e->core_id ? 'B' : 'A', e->pc_hook_name[i], e->pc, e->emu_secs,
-                    e->r[0], e->r[1], e->r[2], e->r[3],
-                    e->r[4], e->r[5],
-                    e->r[6], e->r[7], e->r[8], e->r[9],
-                    e->sp, fr32(e, e->sp));
-            /* Collapse repeated PCs so wait loops do not erase the earlier path. */
-            if (e->pc_hook_ring[i]) {
-                char c = e->core_id ? 'B' : 'A';
-                uint32_t shown[320];
-                int nshown = 0;
-                fprintf(stderr, "[pt%c] path in, newest first (loops collapsed):\n", c);
-                for (int k = 1; k <= TRACE_RING_N && nshown < 320; k++) {
-                    uint32_t a = e->trace_ring[(e->trace_ring_pos - k) & TRACE_RING_M];
-                    if (!a) continue;
-                    int dup = 0;
-                    for (int j = 0; j < nshown; j++) if (shown[j] == a) { dup = 1; break; }
-                    if (dup) continue;
-                    shown[nshown++] = a;
-                    if ((nshown & 3) == 1) fprintf(stderr, "[pt%c] ", c);
-                    fprintf(stderr, " %08x %-24s", a, disasm_sym_for(a));
-                    if ((nshown & 3) == 0) fprintf(stderr, "\n");
-                }
-                fprintf(stderr, "\n");
+    for (int i = 0; i < e->n_pc_hook; i++) {
+        if (e->pc != e->pc_hook[i]) continue;
+        /* r4/r5 may hold useful loop state despite being scratch registers. */
+        fprintf(stderr, "[pc%c] %-16s %08x t=%.3fs  r0=%08x r1=%08x r2=%08x r3=%08x"
+                        " r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x r9=%08x"
+                        " sp=%08x ra=%08x\n",
+                e->core_id ? 'B' : 'A', e->pc_hook_name[i], e->pc, e->emu_secs,
+                e->r[0], e->r[1], e->r[2], e->r[3],
+                e->r[4], e->r[5],
+                e->r[6], e->r[7], e->r[8], e->r[9],
+                e->sp, fr32(e, e->sp));
+        /* Collapse repeated PCs so wait loops do not erase the earlier path. */
+        if (e->pc_hook_ring[i]) {
+            char c = e->core_id ? 'B' : 'A';
+            uint32_t shown[320];
+            int nshown = 0;
+            fprintf(stderr, "[pt%c] path in, newest first (loops collapsed):\n", c);
+            for (int k = 1; k <= TRACE_RING_N && nshown < 320; k++) {
+                uint32_t a = e->trace_ring[(e->trace_ring_pos - k) & TRACE_RING_M];
+                if (!a) continue;
+                int dup = 0;
+                for (int j = 0; j < nshown; j++) if (shown[j] == a) { dup = 1; break; }
+                if (dup) continue;
+                shown[nshown++] = a;
+                if ((nshown & 3) == 1) fprintf(stderr, "[pt%c] ", c);
+                fprintf(stderr, " %08x %-24s", a, disasm_sym_for(a));
+                if ((nshown & 3) == 0) fprintf(stderr, "\n");
             }
+            fprintf(stderr, "\n");
         }
     }
     /* Trace the path from session completion to the result screen. */
-    if (e->post_ir_trace > 0 && !e->halted) {
+    if (e->post_ir_trace > 0) {
         uint32_t b = e->pc & 0xFFFFFFF0u;
         if (b != e->post_ir_last) {
             e->post_ir_last = b;
@@ -805,6 +853,12 @@ void IRAM_ATTR cpu_step(Emu *e)
             fprintf(stderr, "[irpost%c] %08x %s\n", e->core_id ? 'B' : 'A', b, disasm_sym_for(b));
         }
     }
+}
+
+void IRAM_ATTR cpu_step(Emu *e)
+{
+    if (e->stopped) return;
+    if (!e->halted && (e->n_pc_hook || e->post_ir_trace > 0 || (e->dev.bingo_open_pc && e->auto_touch))) step_hooks(e);
     if (e->halted) {
         e->cycles += 16;
         if (e->pending_irq || e->wake_req || (!e->halt_hard && e->cycles >= e->wake_at)) {
@@ -826,16 +880,44 @@ void IRAM_ATTR cpu_step(Emu *e)
         TMC(e, tm.irq);                     /* interrupt entry: push pc/psr, vector fetch */
     }
     if (hle_stall && e->il <= hle_stall_il) {   /* a native renderer's time passing (see hle_charge) */
-        /* up to the next peripheral tick (every 1024 cycles, board and PC): interrupts only turn up there, so a longer step
-         * changes no timing; 256-cycle steps made the board go round its loop 4x as often, 30-45% of all steps on the m!x's
-         * awake screens (2026-12-13). The m!x only: the others keep 256, their IR link ticks faster than 1024. */
+        /* up to the next peripheral tick: interrupts only turn up there, so a longer step changes no timing; 256-cycle steps made
+         * the board go round its loop 4x as often, 30-45% of all steps on the m!x's awake screens (2026-12-13). The others' time
+         * still goes by in multiples of 256, which decides where their next tick falls. */
         const uint32_t since = (uint32_t)(e->cycles - e->last_tick);
         uint32_t n = !e->l27.on ? 256 : since < 1024 ? 1024 - since : 16;
+        if (!e->l27.on) while (since + n < cpu_tick_cycles && n < hle_stall) n += 256;
         if (n > hle_stall) n = (uint32_t)hle_stall;
         e->cycles += n; hle_stall -= n;
         e->hle_stalled = 1;
         return;
     }
     e->hle_stalled = 0;
-    step_one(e, 0);
+    e->pc &= 0x0FFFFFFFu;   /* 28-bit address bus */
+    if (e->hle && hle_pc_in_range(e) && hle_try(e)) return;
+    cpu_run(e, (uint32_t)e->cycles);   /* one instruction */
+}
+
+/* Runs one of the game's own routines from outside the game, as a call with `r6` as its argument, and puts back everything that belongs
+ * to the running program: only what the routine itself writes to memory stays. No interrupt gets in. Returns 0 if it did not come back. */
+int cpu_call(Emu *e, uint32_t pc, uint32_t r6)
+{
+    const uint32_t BACK = 0xFFFFFE;   /* not a place code runs from */
+    uint32_t r[16], sp = e->sp, pc0 = e->pc, alr = e->alr, ahr = e->ahr, psr = e->psr_rest, ext0 = e->ext_val[0], ext1 = e->ext_val[1];
+    const uint8_t n = e->f_n, z = e->f_z, v = e->f_v, c = e->f_c, ie = e->f_ie, il = e->il, stalled = e->hle_stalled;
+    const int ext = e->ext_count, stall_il = hle_stall_il;
+    const bool halted = e->halted;
+    const uint64_t cycles = e->cycles, stall = hle_stall;
+    int left = 5000;
+    memcpy(r, e->r, sizeof r);
+    e->halted = false; e->f_ie = 0; e->ext_count = 0; hle_stall = 0; e->hle_stalled = 0;
+    e->sp = sp - 4;
+    mem_write32(e, e->sp, BACK);
+    e->r[6] = r6; e->pc = pc;
+    while (e->pc != BACK && !e->stopped && !e->halted && --left) cpu_step(e);
+    const int ok = e->pc == BACK && e->sp == sp;
+    memcpy(e->r, r, sizeof r);
+    e->sp = sp; e->pc = pc0; e->alr = alr; e->ahr = ahr; e->psr_rest = psr; e->ext_val[0] = ext0; e->ext_val[1] = ext1;
+    e->f_n = n; e->f_z = z; e->f_v = v; e->f_c = c; e->f_ie = ie; e->il = il; e->hle_stalled = stalled;
+    e->ext_count = ext; hle_stall_il = stall_il; hle_stall = stall; e->halted = halted; e->cycles = cycles;
+    return ok;
 }

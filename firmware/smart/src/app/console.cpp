@@ -4,13 +4,20 @@ extern Preferences prefs;  // smart.ino
 extern char *powerLastRun, *powerLastHang, *powerLastChipRestart;  // smart.ino, in PSRAM
 
 #include <SD.h>
+#include <board_files.h>
+#include <board_frame.h>
+#include <board_games.h>
+#include <board_serial.h>
+#include <board_shot.h>
 #include <esp_cpu.h>
+#include <board_mods.h>
 #include <esp_rom_crc.h>
 
 #include "../core/smart_if.h"
 #include "cardslot.h"
 #include "input.h"
 #include "menu.h"
+#include "motion.h"
 #include "power.h"
 #include "profiler.h"
 #include "romcache.h"
@@ -39,63 +46,6 @@ void consoleTracePoll() {
 }
 bool consoleBusy() {
   return busy;
-}
-
-// "F/path,bytes" + raw bytes, one '.' acknowledgement per 4 KB (tools/sdput.py)
-static void receiveFileNow(const String &line) {
-  const int comma = line.lastIndexOf(',');
-  const uint32_t size = comma > 0 ? (uint32_t)strtoul(line.c_str() + comma + 1, 0, 10) : 0;
-  const String path = line.substring(1, comma > 0 ? comma : line.length());
-  if (!size || path.length() < 2 || path[0] != '/') {
-    Serial.println("[sdput] usage: F/path,bytes");
-    return;
-  }
-  romCacheLock();
-  SD.remove(path.c_str());
-  File f = SD.open(path.c_str(), FILE_WRITE, true);  // with its folders: the TamaSma Cards go into /dlc_smart
-  if (!f) {
-    Serial.println("[sdput] can't create the file");
-    romCacheUnlock();
-    return;
-  }
-  constexpr size_t BUFFER_BYTES = 4096;
-  uint8_t *buffer = (uint8_t *)heap_caps_malloc(BUFFER_BYTES, MALLOC_CAP_SPIRAM);
-  if (!buffer) {
-    Serial.println("[sdput] no memory");
-    f.close();
-    romCacheUnlock();
-    return;
-  }
-  uint32_t left = size, crc = 0;
-  const uint32_t t0 = millis();
-  bool ok = true;
-  Serial.println("[sdput] ready");
-  Serial.setTimeout(5000);
-  while (left) {
-    const size_t chunk = min<size_t>(left, BUFFER_BYTES);
-    const size_t got = Serial.readBytes(buffer, chunk);
-    if (got != chunk) {
-      ok = false;
-      Serial.printf("[sdput] rx stopped: %u of %u\n", (unsigned)got, (unsigned)chunk);
-      break;
-    }
-    if (f.write(buffer, chunk) != chunk) {
-      ok = false;
-      Serial.printf("[sdput] SD write failed, card free %llu MB\n", (SD.totalBytes() - SD.usedBytes()) >> 20);
-      break;
-    }
-    crc = esp_rom_crc32_le(crc, buffer, chunk);
-    left -= (uint32_t)chunk;
-    Serial.write('.');
-  }
-  Serial.setTimeout(1000);
-  free(buffer);
-  f.close();
-  romCacheUnlock();
-  Serial.printf("[sdput] %s %s: %u of %u bytes, crc %08x, %u ms\n", ok ? "done" : "FAILED", path.c_str(),
-                (unsigned)(size - left), (unsigned)size, (unsigned)crc, (unsigned)(millis() - t0));
-  if (ok && path.equalsIgnoreCase("/smart.bin"))
-    Serial.println("[smart] reset the board to run it");
 }
 
 static void formatCard() {
@@ -128,13 +78,8 @@ static void sendFile(const String &line) {
       if (!chunk)
         break;
       crc = esp_rom_crc32_le(crc, buffer, chunk);
-      for (size_t sent = 0; sent < chunk;) {
-        const size_t room = min<size_t>(chunk - sent, (size_t)Serial.availableForWrite());
-        const size_t k = room ? Serial.write(buffer + sent, room) : 0;
-        sent += k;
-        if (!k)
-          delay(1);
-      }
+      if (!boardSerialSend(buffer, chunk))
+        break;
       left -= chunk;
     }
     Serial.printf("\n[sdget] crc %08x, %u bytes left\n", (unsigned)crc, (unsigned)left);
@@ -146,16 +91,29 @@ static void sendFile(const String &line) {
   busy = false;
 }
 
-static void receiveFile(const String &line) {
+// For the web app (TamaBoard's board_files.h): the letter and what follows it. The game stands still meanwhile. False: not one of the page's.
+static bool pageCommand(const String &line, bool romReady) {
+  if (line == "J")
+    menuAwaitGames();
   busy = true;
-  receiveFileNow(line);
+  romCacheLock();
+  const BoardFilesHost host = {romReady ? "Smart" : "", romReady ? "/smart.bin" : "", prefs};
+  bool changed;
+  const bool mine = boardFilesCommand(line[0], line.substring(1), host, &changed);
+  romCacheUnlock();
+  if (changed)
+    menuCardChanged();
   busy = false;
+  return mine;
 }
 
 void consolePrintPower() {
-  const BatteryStatus b = pmuReadBattery();
-  uint8_t on = 0, off = 0;
-  pmuReadPowerReasons(&on, &off);
+  const BatteryStatus b = boardMeterBattery();  // the picture's task asks the power chip, nobody else while it runs
+  static uint8_t on = 0, off = 0;               // they stay as they were at the start: read then, with no other task yet
+  static bool read = false;
+  if (!read)
+    pmuReadPowerReasons(&on, &off);
+  read = true;
   Serial.printf("[power] battery %d%% %u mV, usb %d, charging %d; last on reason %02x, off reason %02x; before this run: %s\n[power] last hang: %s\n[power] last chip restart by the game: %s\n", b.percent, b.millivolts, b.vbus, b.charging, on, off, powerLastRun ? powerLastRun : "?", powerLastHang ? powerLastHang : "?", powerLastChipRestart ? powerLastChipRestart : "?");
 }
 
@@ -164,10 +122,11 @@ static void printStatus() {
   const ScreenStats screen = screenStats();
   Serial.printf(
       "[smart] state %04x  asleep %d (halted %d, %u s, napping %u s)  emu %.2f s  instr %llu  pages %d (loads %u, evicts %u)  frames %u, drawn %u, picture %u us, "
-      "render %u us, frame copy %d (last wait %u us, missed %u)\n",
+      "render %u us, frame copy %d (last wait %u us, missed %u), behind its turn by %u us, at most %u\n",
       sm_peek(0x494) & 0xffff, sm_sleeping(), sm_halted(), (unsigned)powerAsleepSeconds(), (unsigned)powerNapSeconds(), sm_cycles() / sm_cpu_hz(), (unsigned long long)sm_instr(), cache.pages, (unsigned)cache.loads,
       (unsigned)cache.evicts, (unsigned)screen.frames, (unsigned)screen.drawn, (unsigned)screen.pictureUs,
-      (unsigned)screen.renderUs, (int)screenFrameSnapshot(), (unsigned)screen.snapWaitUs, (unsigned)screen.snapMisses);
+      (unsigned)screen.renderUs, (int)screenFrameSnapshot(), (unsigned)screen.snapWaitUs, (unsigned)screen.snapMisses,
+      (unsigned)screen.behindUs, (unsigned)screen.behindMostUs);
   consolePrintPower();
   Serial.printf("[smart] stack never used: loop %u, screen %u; internal free %u\n", (unsigned)uxTaskGetStackHighWaterMark(NULL),
                 (unsigned)uxTaskGetStackHighWaterMark(screenTask()), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -183,12 +142,7 @@ static void screenshot() {
   const uint32_t t0 = millis();
   screenCapturePicture(image);
   Serial.printf("[lcd] 128 128 %u ms#", (unsigned)(millis() - t0));
-  const uint8_t *bytes = (const uint8_t *)image;
-  for (size_t o = 0; o < BYTES; o += 64) {
-    while (Serial.availableForWrite() < 64)
-      delay(1);
-    Serial.write(bytes + o, 64);
-  }
+  boardSerialSend((const uint8_t *)image, BYTES);
   Serial.println();
 }
 
@@ -234,6 +188,11 @@ void consoleHandleLine(bool romReady) {
       }
       return;
     }
+    case 'B':  // B<pages>: card reading speed, through the file system and straight from the card (only reads)
+      busy = true;
+      romCacheCompareReads(line.length() > 1 ? line.substring(1).toInt() : 100);
+      busy = false;
+      return;
     case 'H': {  // internal RAM: the heap's totals, and for each task how much of its stack was never used (diagnostics, changes nothing)
       Serial.printf("[heap] internal: total %u, free %u, largest block %u\n",
                     (unsigned)heap_caps_get_total_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -246,9 +205,24 @@ void consoleHandleLine(bool romReady) {
     case 'O':
       sendFile(line);
       return;
-    case 'F':
-      receiveFile(line);
+    case 'v':
+      boardFilesVersion("smart");
       return;
+    case '*':  // the web page's Mods tab (TamaBoard's board_mods.h)
+      boardModsCommand(line.c_str() + 1);
+      return;
+    case 'w':  // the page installs an update: the game as it is now, to go on from
+      Serial.println(!romReady || menuSaveGame() ? "[state] saved the game" : "[state] could not save the game");
+      return;
+    case 'J':
+    case 'l':
+    case 'f':
+    case 'F':
+    case 'E':
+    case 'm':
+      if (pageCommand(line, romReady))
+        return;
+      break;  // J0 / J1, E alone, m alone: below
   }
   if (!romReady)
     return;
@@ -268,6 +242,9 @@ void consoleHandleLine(bool romReady) {
       break;
     case 'L':
       screenshot();
+      break;
+    case 'o':  // a screenshot onto the card, as shaking the board takes one
+      motionScreenshot();
       break;
     case 'I': {
       unsigned mask = 0;
@@ -307,8 +284,8 @@ void consoleHandleLine(bool romReady) {
       }
       break;
     }
-    case 'J':  // J0 / J1: draw the picture from live memory (as before) / from the copy taken at a frame interrupt (the default; not saved)
-      screenSetFrameSnapshot(line.length() > 1 && line[1] != '0');
+    case 'J':  // J0 / J1: draw the picture from live memory (as before) / from the copy taken when the game has done its step (the default; not saved)
+      screenSetFrameSnapshot(line[1] != '0');
       Serial.printf("[smart] frame copy %d\n", (int)screenFrameSnapshot());
       break;
     case 'A':
@@ -365,6 +342,13 @@ void consoleHandleLine(bool romReady) {
             delay(10);
         }
       }
+      break;
+    }
+    case 'm': {  // the motion sensor: what it says and the steps of the day; m<hz>,<tenths of a g>,<ms>: as if the board were shaken
+      int hz = 0, tenths = 0, ms = 0;
+      if (sscanf(line.c_str() + 1, "%d,%d,%d", &hz, &tenths, &ms) == 3)
+        motionSimulate(hz, tenths, ms);
+      motionPrint();
       break;
     }
     case 'Q': {  // the counts behind the game's pace (frame interrupts, frames waited for, sound beats) and the picture registers; two of these give the rates

@@ -4,12 +4,9 @@
 
 #include "core.h"
 #include "download_items.h"
-#include "input.h"
+#include "menu.h"
 #include "qrcode3.h"
-#include "screen.h"
 #include "sound.h"
-#include "ui.h"
-#include <board_menu_look.h>
 
 // The reader task's context pointer, by ROM (tools/pix/README.md "Download codes").
 static uint32_t readerPointerAt() {
@@ -31,96 +28,34 @@ bool downloadReaderOn() {
   return (word[0] | word[1] | word[2] | word[3]) != 0;
 }
 
-// ---- the list: the look and the keys of every menu (TamaBoard's board_menu_look.h and board_menu.h) -------------------------------
-
-// One page of a list: `count` rows from the callback, the selected one lit and kept in the middle. `choose`: what B does here.
-static void drawList(uint16_t *canvas, const char *title, int count, int selected, const char *(*label)(int), const char *(*value)(int),
-                     const char *choose) {
-  memset(canvas, 0, (size_t)UI_W * UI_H * 2);
-  menuLookTitle(title);
-  const int first = menuLookScroll(selected, MENU_LIST_ROWS, count);
-  menuLookScrollBar(MENU_ROW_TOP, MENU_LIST_ROWS * MENU_LIST_ROW_H, MENU_LIST_ROWS, count, first);
-  for (int row = 0; row < MENU_LIST_ROWS && first + row < count; row++) {
-    const int i = first + row;
-    menuLookRow(MENU_ROW_TOP + row * MENU_LIST_ROW_H, MENU_LIST_ROW_H, i == selected, label(i), value ? value(i) : nullptr);
-  }
-  menuLookHints(choose);
-  uiPush(canvas, 0, UI_H);
-}
-
-// The keys and the touch zones as the toy would get them: A (key A, left third), B (key B, middle), C (key C, right third).
-struct Keys {
-  bool a, b, c;
-};
-static Keys keysNow() {
-  const unsigned mask = inputRawMask();  // (inputMask() keeps presses made while a menu is open from the toy)
-  return {(mask & PIX_KEY_A) != 0, (mask & PIX_KEY_B) != 0, (mask & (PIX_KEY_C | PIX_KEY_SHUTTER)) != 0};
-}
-// The same as TamaBoard's board_menu.h counts them, with the keys sent over serial for testing.
-static uint8_t keyBits() {
-  const Keys k = keysNow();
-  return (uint8_t)((k.a ? MENU_KEY_A : 0) | (k.b ? MENU_KEY_B : 0) | (k.c ? MENU_KEY_C : 0) | menuSerialKeys());
-}
-
-// A list on the panel until B (returns the row) or C held (returns -1), with the keys of every menu (the owner, 24 November: the menus
-// consistent, whatever they are; this list had its own: A next, any press of C back): A down, a held A runs on, a short C up.
-static int pickFrom(uint16_t *canvas, const char *title, int count, int selected, const char *(*label)(int), const char *(*value)(int),
-                    const char *choose) {
-  drawList(canvas, title, count, selected, label, value, choose);
-  MenuKeys keys;
-  menuKeysBeginWith(&keys, keyBits());  // whatever is down now does not count until it has been let go
-  for (;;) {
-    const uint8_t events = menuKeysPollWith(&keys, keyBits());
-    if (events & (MENU_DOWN | MENU_UP)) {
-      selected = menuStep(selected, events, count);
-      drawList(canvas, title, count, selected, label, value, choose);
-    }
-    if (events & MENU_CHOOSE)
-      return selected;
-    if (events & MENU_BACK)
-      return -1;
-    delay(15);
-  }
-}
-
+// ---- the list ----------------------------------------------------------------------------------------------------------------------------
 static int groupShown = 0;
-static const char *groupLabel(int i) {
-  return DOWNLOAD_GROUPS[i].name;
+static void groupText(int row, char *name, size_t nameSize, char *state, size_t stateSize) {
+  strlcpy(name, DOWNLOAD_GROUPS[row].name, nameSize);
+  snprintf(state, stateSize, "%d", (int)DOWNLOAD_GROUPS[row].count);
 }
-static const char *groupValue(int i) {
-  static char text[8];
-  snprintf(text, sizeof text, "%d", (int)DOWNLOAD_GROUPS[i].count);
-  return text;
-}
-static const char *itemLabel(int i) {
-  return DOWNLOAD_ITEMS[DOWNLOAD_GROUPS[groupShown].first + i].name;
+static void itemText(int row, char *name, size_t nameSize, char *, size_t) {
+  strlcpy(name, DOWNLOAD_ITEMS[DOWNLOAD_GROUPS[groupShown].first + row].name, nameSize);
 }
 
 // The groups, then a group's items. The item chosen, or nullptr (C held at the groups).
 static const DownloadItem *runList() {
-  static int lastGroup = 0, lastItem[DOWNLOAD_GROUP_COUNT];
-  uint16_t *canvas = uiCanvasAlloc();
-  if (!canvas) {
-    Serial.println("[pix] no memory for the download list");
-    return nullptr;
-  }
-  uiSetTarget(canvas);
+  static int lastItem[DOWNLOAD_GROUP_COUNT];
   const DownloadItem *chosen = nullptr;
-  for (;;) {
-    const int group = pickFrom(canvas, "Download", DOWNLOAD_GROUP_COUNT, lastGroup, groupLabel, groupValue, MENU_CHOOSE_WORD);
+  if (!menuListsOpen())
+    return nullptr;
+  while (!chosen) {
+    const int group = menuList("Download", DOWNLOAD_GROUP_COUNT, groupShown, groupText);
     if (group < 0)
       break;
-    lastGroup = groupShown = group;
-    const int item = pickFrom(canvas, DOWNLOAD_GROUPS[group].name, DOWNLOAD_GROUPS[group].count, lastItem[group], itemLabel, nullptr, MENU_CHOOSE_WORD);
-    if (item < 0)
-      continue;
-    lastItem[group] = item;
-    chosen = &DOWNLOAD_ITEMS[DOWNLOAD_GROUPS[group].first + item];
-    break;
+    groupShown = group;
+    const int item = menuList(DOWNLOAD_GROUPS[group].name, DOWNLOAD_GROUPS[group].count, lastItem[group], itemText);
+    if (item >= 0) {
+      lastItem[group] = item;
+      chosen = &DOWNLOAD_ITEMS[DOWNLOAD_GROUPS[group].first + item];
+    }
   }
-  while (keysNow().b || keysNow().c)  // the key that left the list is not the toy's
-    delay(10);
-  uiCanvasFree(canvas);
+  menuListsClose();
   return chosen;
 }
 
@@ -168,8 +103,6 @@ bool downloadPoll() {
     return false;
   handled = true;
   soundSetSupply(SOUND_SUPPLY_NONE);  // the toy is paused: a sound cut short now is not the toy's speed
-  screenSetMenuOpen(true);  // the renderer stops drawing: two tasks must not use the display bus at once
-  delay(60);
   Serial.println("[pix] download list open");
   const DownloadItem *item = runList();
   if (item) {
@@ -186,7 +119,5 @@ bool downloadPoll() {
     cAgainMs = millis() + C_AGAIN_MS;
     cPresses = 1;
   }
-  gfx->fillScreen(RGB565_BLACK);
-  screenSetMenuOpen(false);  // the renderer draws the picture and both strips anew
   return true;
 }

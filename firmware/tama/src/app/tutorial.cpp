@@ -96,6 +96,8 @@ void drawKeys(const Page &p, float fill) {
 
 }  // namespace
 
+static bool shakeOnly = false;  // tutorialShakeRun: the Shake page alone
+
 // Draws a page into the canvas (the caller pushes it: all of it, or only the keys' rows while C fills).
 static void drawTutorialPage(uint16_t *canvas, int page, float fill = 0) {
   UiDrawScope again([=](uint16_t *c) { drawTutorialPage(c, page, fill); });
@@ -111,8 +113,9 @@ static void drawTutorialPage(uint16_t *canvas, int page, float fill = 0) {
     memset(canvas + (size_t)uiClipTop() * UI_W, 0, (size_t)(uiClipBottom() - uiClipTop()) * UI_W * 2);
   menuLookSheet();
   menuLookTitle(p.title);
-  char count[8];
-  snprintf(count, sizeof count, "%d/%d", page + 1, PAGE_COUNT);
+  char count[8] = "";
+  if (!shakeOnly)
+    snprintf(count, sizeof count, "%d/%d", page + 1, PAGE_COUNT);
   // the same place on every page: the sheet's top right corner, above the title line (the owner, 2 December)
   uiTextRight(UI_FONT_SMALL, MENU_SHEET_X + MENU_SHEET_W - 14, MENU_SHEET_Y + 18, count, MENU_FAINT);
   if (p.colour) {  // the setup's screen: the swatches, a selection bar in the colour, where to change it later
@@ -138,7 +141,11 @@ static void drawTutorialPage(uint16_t *canvas, int page, float fill = 0) {
   if (p.keys)
     drawKeys(p, fill);
   const bool last = page == PAGE_COUNT - 1;
-  uiTextCentered(UI_FONT_SMALL, MENU_KEY_B_X, MENU_HINT_Y, last ? "start" : "next", MENU_QUIET);
+  uiTextCentered(UI_FONT_SMALL, MENU_KEY_B_X, MENU_HINT_Y, shakeOnly ? "done" : last ? "start" : "next", MENU_QUIET);
+  if (shakeOnly) {  // opened from the settings: a short C does nothing there
+    menuLookCKey(nullptr, "hold: back", MENU_QUIET);
+    return;
+  }
   if (p.holdC)
     return;  // C is the thing to try here: no back, no skip
   if (last)
@@ -158,8 +165,6 @@ static void showFill(uint16_t *canvas, int page, float fill) {
   uiPush(canvas, KEYS_TOP - 2, KEY_H + 4);
   uiClipRows(0, UI_H);
 }
-
-static bool shakeOnly = false;  // tutorialShakeRun: the Shake page alone
 
 void tutorialShakeRun(uint16_t *canvas) {
   shakeOnly = true;
@@ -183,6 +188,7 @@ void tutorialRun(uint16_t *given, bool askColour) {
   showPage(canvas, page);
   MenuKeys keys;
   menuKeysBegin(&keys);
+  keys.upOnRelease = true;  // C held to skip must not show the page before on the way
   uint32_t cSince = 0, lastMs = millis();  // the menu page: when C went down (0: not held)
   float level = 0;  // how full its C key is: what the hold reached, or going down after an early let-go
   int shownRows = 0;
@@ -228,6 +234,7 @@ void tutorialRun(uint16_t *given, bool askColour) {
         shownRows = 0;
         showPage(canvas, ++page);
         menuKeysBegin(&keys);  // the C still held is not a press on the next page
+        keys.upOnRelease = true;
         continue;
       }
       if (ev & (MENU_CHOOSE | MENU_DOWN)) {

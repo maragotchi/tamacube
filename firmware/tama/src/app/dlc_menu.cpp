@@ -68,6 +68,7 @@ struct Category {
 static bool isDeco(const Category &category) {  // .bin files that are plugged in, not installed
   return category.store < 0;
 }
+static const char UNLINK_ROW[] = "Unlink the pierce";  // before the Deco Pierces, while the game has one linked: it takes one at a time
 static const Category PS_CATEGORIES[] = {
     {"Games", "/dlc/Games", DLC_GAMES, -1, &ITEM_LAYOUT},
     {"VDP Pierces", "/dlc/VDP Pierces", DLC_DESTINATIONS, DLC_RECIPES, &ITEM_LAYOUT},
@@ -493,7 +494,9 @@ static void drawItems(uint16_t *canvas, const Category &category, int selected, 
     menuLookFit(UI_FONT_SMALL, note, MENU_RIGHT - MENU_LEFT, status, sizeof status);
     uiText(UI_FONT_SMALL, MENU_LEFT, MENU_HELP_Y, status, noteFailed ? MENU_DANGER : MENU_TEXT);
   } else if (isDeco(category)) {  // plugged in is half of it: the game links the pierce
-    menuLookHelp(dlcPierceIsPluggedIn(NULL) ? "Now choose PIERCE in the game." : "");
+    menuLookHelp(!strcmp(itemNames[selected], UNLINK_ROW) ? "Then you can link another one."
+                 : dlcPierceIsPluggedIn(NULL)              ? "Now choose PIERCE in the game."
+                                                           : "");
   } else {
     usageText(category, status, sizeof status);  // how many of this type are in the game, of how many fit: the count alone
     menuLookHelp(status);
@@ -519,6 +522,11 @@ static void runCategory(uint16_t *canvas, const Category &category) {
   if (remembered)
     lastCounts[index] = (uint16_t)seen;
   Serial.printf("[dlc] %s: %d items, listed in %u ms\n", category.label, itemCount, (unsigned)(millis() - t0));
+  bool unlinkRow = deco && itemCount < MAX_ITEMS && dlcPierceIsLinked();
+  if (unlinkRow) {
+    memmove(itemNames[1], itemNames[0], (size_t)itemCount++ * NAME_CHARS);
+    strlcpy(itemNames[0], UNLINK_ROW, NAME_CHARS);
+  }
   int selected = 0, scroll = 0;
   bool installed = false, pictureDue = true, full = false, redraw = true, noteFailed = false;
   const char *noteText = NULL;
@@ -540,7 +548,17 @@ static void runCategory(uint16_t *canvas, const Category &category) {
       movedAt = millis();
       redraw = true;
     }
-    if (itemCount && (pressed & MENU_CHOOSE)) {
+    if (unlinkRow && selected == 0 && (pressed & MENU_CHOOSE)) {
+      dlcPierceUnlink();
+      memmove(itemNames[0], itemNames[1], (size_t)--itemCount * NAME_CHARS);
+      unlinkRow = false;
+      strlcpy(note, "Done: the game lets go of it", sizeof note);
+      noteText = note;
+      noteAt = millis();
+      noteFailed = installed = false;
+      pictureDue = redraw = true;
+      movedAt = millis();
+    } else if (itemCount && (pressed & MENU_CHOOSE)) {
       const int parts = itemFiles(category, itemNames[selected]);
       if (deco && dlcPierceIsPluggedIn(itemPathList[0])) {  // B on the one that is in takes it out
         dlcPierceTakeOut();
@@ -561,7 +579,7 @@ static void runCategory(uint16_t *canvas, const Category &category) {
       noteText = NULL;
       redraw = true;
     }
-    if (itemCount && pictureDue && millis() - movedAt > PICTURE_AFTER_MS) {
+    if (itemCount && pictureDue && !(unlinkRow && selected == 0) && millis() - movedAt > PICTURE_AFTER_MS) {
       pictureDue = false;
       const int parts = itemFiles(category, itemNames[selected]);
       if (parts)
@@ -768,7 +786,6 @@ static void drawMain(uint16_t *canvas, int selected, int scroll, bool full) {
 
 bool dlcMenuRun(uint16_t *given) {
   uint16_t *canvas = given ? given : uiCanvasAlloc();
-  const bool ownCache = menuCacheAcquire();
   itemNames = (char (*)[NAME_CHARS])heap_caps_malloc((size_t)MAX_ITEMS * NAME_CHARS, MALLOC_CAP_SPIRAM);
   thumb = (uint16_t *)heap_caps_malloc((size_t)THUMB_MAX_W * THUMB_MAX_H * 2, MALLOC_CAP_SPIRAM);
   const bool opened = canvas && itemNames && thumb;
@@ -818,7 +835,6 @@ bool dlcMenuRun(uint16_t *given) {
   itemNames = NULL;
   free(thumb);
   thumb = NULL;
-  menuCacheRelease(ownCache);
   if (!given)
     uiCanvasFree(canvas);
   return opened;

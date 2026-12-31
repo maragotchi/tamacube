@@ -2,6 +2,7 @@
 // and coming back from a menu. Each one first saves the game (state snapshot and the ROM's changed flash pages).
 #pragma once
 #include <Arduino.h>
+#include <board_games.h>
 
 enum SwitchKind : uint8_t {
   SWITCH_NONE,
@@ -12,7 +13,7 @@ enum SwitchKind : uint8_t {
 };
 struct SwitchRequest {
   SwitchKind kind;
-  char path[64];
+  char path[BOARD_PATH_BYTES];
 };
 
 // Is the Smart app installed in the chip's second app slot (app1)?

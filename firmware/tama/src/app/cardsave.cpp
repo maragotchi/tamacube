@@ -1,6 +1,7 @@
 #include "cardsave.h"
 
 #include <SD.h>
+#include <board_games.h>
 #include <esp_heap_caps.h>
 #include <esp_rom_crc.h>
 
@@ -13,7 +14,7 @@ struct CardSaveHeader {
 static const char MAGIC[4] = {'T', 'S', 'A', 'V'};
 
 // What is known about the game being played: which slot holds its newest good save (-1: none) and the number the next save gets.
-static char knownFor[64];
+static char knownFor[BOARD_PATH_BYTES];
 static int goodSlot = -1;
 static uint32_t nextSeq = 1;
 
@@ -28,7 +29,7 @@ void cardSavePath(const char *romPath, int slot, char *out, size_t size) {
 // One slot: true when it holds a whole state of this size (read into `state`). `seq` is its number whenever it has a header, even one of
 // another build's size, so that a new save is numbered above it; 0 for a save from before the slots.
 static bool readSlot(const char *romPath, int slot, uint8_t *state, uint32_t size, uint32_t *seq) {
-  char path[80];
+  char path[BOARD_BESIDE_BYTES];
   cardSavePath(romPath, slot, path, sizeof path);
   *seq = 0;
   File f = SD.open(path, FILE_READ);
@@ -51,7 +52,7 @@ static bool readSlot(const char *romPath, int slot, uint8_t *state, uint32_t siz
 // before it as ".old2", instead of being left for the next save to overwrite: a firmware update that changed the state's size used to
 // wipe the game a minute after the start (22 November). The state can be loaded again by the build that wrote it, or by hand.
 static void moveAside(const char *path) {
-  char old[96], older[96];
+  char old[BOARD_BESIDE_BYTES], older[BOARD_BESIDE_BYTES];
   snprintf(old, sizeof old, "%s.old", path);
   snprintf(older, sizeof older, "%s.old2", path);
   if (SD.exists(old)) {
@@ -74,7 +75,7 @@ bool cardSaveLoad(const char *romPath, uint32_t size, bool (*accept)(const uint8
   }
   nextSeq = max(seq[0], seq[1]) + 1;
   const int newest = whole[1] && (!whole[0] || seq[1] > seq[0]) ? 1 : 0;
-  char path[80];
+  char path[BOARD_BESIDE_BYTES];
   for (int s : {newest, 1 - newest}) {
     if (!whole[s])
       continue;
@@ -132,7 +133,7 @@ int cardSaveWrite(const char *romPath, const uint8_t *state, uint32_t size) {
   }
   const int slot = goodSlot == 0 ? 1 : 0;
   const CardSaveHeader h = {{MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3]}, nextSeq, size, esp_rom_crc32_le(0, state, size)};
-  char path[80];
+  char path[BOARD_BESIDE_BYTES];
   cardSavePath(romPath, slot, path, sizeof path);
   File f = SD.open(path, FILE_WRITE);
   if (!f)
@@ -150,7 +151,7 @@ int cardSaveWrite(const char *romPath, const uint8_t *state, uint32_t size) {
 }
 
 bool cardSaveWipe(const char *romPath) {
-  char path[80];
+  char path[BOARD_BESIDE_BYTES];
   bool any = false;
   for (int s = 0; s < 2; s++) {
     cardSavePath(romPath, s, path, sizeof path);

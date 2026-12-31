@@ -36,5 +36,4 @@ constexpr int E0C6_ICON_TOP = (E0C6_PICTURE_TOP - E0C6_ICON_PX) / 2, E0C6_ICON_B
 void e0c6Picture(uint8_t *shades);          // 32 x 16 bytes, 0 (light) or 3 (dark)
 void e0c6Icons(uint8_t *shades);            // 8 bytes, 0 (off) or 3 (on)
 const uint8_t *e0c6IconRow(int icon, int row);  // one row of icon `icon`'s 48 x 48 art: 12 bytes, two bits a pixel (iconArtPixel, tamago.h)
-void e0c6DrawDimmed(uint16_t *canvas480);   // the picture dimmed, for behind a menu
 void e0c6CopyPicture(uint16_t *image128);   // 128 x 128 RGB565, for the screenshot command

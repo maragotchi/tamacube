@@ -65,6 +65,7 @@ static struct {
     uint8_t buf[2]; uint8_t n;          /* the receive data buffer */
     uint8_t err;                        /* FER/PER/OER as read */
     uint32_t acc;                       /* cycles since the last byte moved in */
+    uint8_t quick;                      /* queued bytes move in as soon as there is room (mix_ir_quick) */
 } l27u;
 static int l27_uart_push(const uint8_t *p, int len)   /* queues bytes for the game; returns how many fitted */
 {
@@ -77,6 +78,24 @@ static int l27_uart_push(const uint8_t *p, int len)   /* queues bytes for the ga
     return k;
 }
 static int l27_uart_pending(void) { return (l27u.w - l27u.r + L27_UART_QN) % L27_UART_QN + l27u.n; }
+/* The toy-to-toy link (play, fortune, item exchange, propose, and a Meets / On's "TAMA m!x" entry) goes through this port too: the
+ * game carries the same IrDA stack as the Meets / On (search, connection, OBEX file transfer) and only needs its bytes taken to the
+ * other toy's game and that one's brought here. Between two devices they go over the radio (app/mix_link.cpp); the PC test joins two
+ * games through the same four functions (logs/dec_update_1227/mix_link). */
+void mix_ir_attach(void (*tx)(Emu *e, uint8_t byte)) { l27u.tx = tx; }                       /* who gets the bytes the game sends */
+int  mix_ir_on(const Emu *e) { return e->l27.on && (e->ioram[L27_UART_CTL - 0x300000u] & 1); }   /* the game has the port in use */
+int  mix_ir_room(void) { return L27_UART_QN - 1 - (l27u.w - l27u.r + L27_UART_QN) % L27_UART_QN; }
+int  mix_ir_receive(const uint8_t *p, int n) { return l27_uart_push(p, n); }                 /* bytes from the other toy; returns how many fitted */
+void mix_ir_drop(void) { l27u.r = l27u.w; }                                                  /* what waits is from an earlier link */
+/* At the line's own pace (one byte every three ticks) each byte's interrupt wakes the game's main loop for a whole round, and a link
+ * costs about 55 million instructions over the two toys: more than half a minute on two devices. With quick on, queued bytes fill the
+ * two-byte receive buffer whenever it has room, also right after the game read one, so its interrupt takes a frame in one go: a
+ * third fewer instructions, the same bytes exchanged (PC test of two games, 2026-12-28). A byte is never lost to an overrun this way. */
+void mix_ir_quick(int on) { l27u.quick = (uint8_t)(on != 0); }
+static inline void l27_uart_refill(void)
+{
+    while (l27u.n < 2 && l27u.r != l27u.w) { l27u.buf[l27u.n++] = l27u.q[l27u.r]; l27u.r = (uint16_t)((l27u.r + 1) % L27_UART_QN); }
+}
 static int IRAM_ATTR l27_uart_irq(Emu *e)
 {
     const uint8_t ctl = L27_IO(L27_UART_CTL);
@@ -158,6 +177,7 @@ static uint8_t IRAM_ATTR l27_read8(Emu *e, uint32_t a)
         if (!l27u.n) return 0;
         const uint8_t v = l27u.buf[0];
         l27u.buf[0] = l27u.buf[1]; l27u.n--;
+        if (l27u.quick) l27_uart_refill();
         l27_itc_scan(e);
         return v;
     }
@@ -311,7 +331,10 @@ static void IRAM_ATTR l27_tick(Emu *e, uint32_t cycles)
     l27_rtc_tick(e, cycles);
     if (l27u.r != l27u.w) {                       /* UART: the next queued byte into the receive buffer */
         l27u.acc += cycles;
-        if (l27u.acc >= L27_UART_BYTE_CYC) {
+        if (l27u.quick && (L27_IO(L27_UART_CTL) & 1)) {
+            l27u.acc = 0;
+            if (l27u.n < 2) { l27_uart_refill(); l27_itc_scan(e); }
+        } else if (l27u.acc >= L27_UART_BYTE_CYC) {
             l27u.acc = 0;
             if (!(L27_IO(L27_UART_CTL) & 1)) {
                 l27u.r = (uint16_t)((l27u.r + 1) % L27_UART_QN);              /* not listening: the byte is lost */

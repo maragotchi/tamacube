@@ -2,12 +2,16 @@
 //
 // The GeneralPlus u'nSP firmware dump (/smart.bin on the microSD card or packed in flash, 16 MB) runs on a u'nSP emulator (src/core): an
 // ahead-of-time translated version of the firmware's hot code plus a fast interpreter for the rest, with the ROM read
-// through a page cache (src/app/romcache). The four quarters of the picture are the Smart's four touch zones; keys A and B are its
-// bottom-left and bottom-right zones, C its one button. Hold C alone for 2 s: menu (resume / volume / switch to the Tamagotchi app /
+// through a page cache (src/app/romcache). The four quarters of the picture are the Smart's four touch zones; keys A and C are its
+// bottom-left and bottom-right zones, B its one button. Hold B or C alone for 1.5 s: menu (resume / volume / switch to the Tamagotchi app /
 // power off), as in the Tamagotchi app. When the game sleeps so does the board (src/app/power). Serial: see src/app/console.h.
 #include <Arduino.h>
 #include <Preferences.h>
 #include <TamaBoard.h>
+#include <board_frame.h>
+#include <board_serial.h>
+#include <board_replay.h>
+#include <board_shot.h>
 #include <esp_attr.h>
 #include <soc/assist_debug_reg.h>
 #include <soc/system_reg.h>
@@ -17,6 +21,8 @@
 #include "src/app/console.h"
 #include "src/app/input.h"
 #include "src/app/menu.h"
+#include "src/app/motion.h"
+#include "src/app/mods.h"
 #include "src/app/pacer.h"
 #include "src/app/power.h"
 #include "src/app/profiler.h"
@@ -65,7 +71,7 @@ static void recallPowerRecord() {
 }
 
 static void savePowerRecord(uint32_t ms) {
-  const BatteryStatus b = pmuReadBattery();
+  const BatteryStatus b = boardMeterBattery();  // as the picture's task read it: two tasks asking the power chip get each other's answers
   const PowerRecord r = {ms / 1000, b.millivolts, (uint16_t)(sm_peek(0x494) & 0xffff), b.percent, b.vbus, powerAsleepSeconds(), powerNapSeconds()};
   prefs.putBytes("smpwr", &r, sizeof r);
 }
@@ -89,7 +95,9 @@ static void restartIfLoopStuck() {
     lastFrames = frames;
     framesSeenMs = ms;
   }
-  if (!loopBeatMs || screenMenuOpen() || consoleBusy() || (int32_t)(ms - loopBeatMs) < (int32_t)LOOP_STUCK_MS)  // signed: the loop may have beaten since ms was read
+  if (screenMenuOpen() || consoleBusy())
+    loopBeatMs = ms;  // the loop is in there: the time does not count (a menu open for half a minute could end in a restart when it closed)
+  if (!loopBeatMs || (int32_t)(ms - loopBeatMs) < (int32_t)LOOP_STUCK_MS)  // signed: the loop may have beaten since ms was read
     return;
   REG_SET_BIT(SYSTEM_CPU_PERI_CLK_EN_REG, SYSTEM_CLK_EN_ASSIST_DEBUG);  // the chip's debug block can read the other core's program counter
   REG_CLR_BIT(SYSTEM_CPU_PERI_RST_EN_REG, SYSTEM_RST_EN_ASSIST_DEBUG);
@@ -147,17 +155,38 @@ static void noteChipRestart() {
   prefs.putBytes("smchip", &r, sizeof r);
 }
 
-// Saving the game's changed flash pages to the card takes tens of milliseconds: do it on core 0 so the emulation never waits.
+// Saving the game's changed flash pages to the card takes tens of milliseconds: do it on core 0 so the emulation never waits. In between
+// it writes a screenshot a little at a time, or reads pages the game is likely to want soon, one at a time with a rest after each: the
+// picture and the sound share this core. With all of that done, the list of games is read for the menu.
 static void saveTask(void *) {
-  for (;;) {
+  for (bool prepared = false;;) {
     if (saveRequested) {
       saving = true;
       saveRequested = false;
       romCacheSaveAll();
       saving = false;
     }
+    if (boardShotWaiting()) {
+      romCacheLock();
+      boardShotStep();
+      romCacheUnlock();
+      vTaskDelay(pdMS_TO_TICKS(BOARD_SHOT_REST_MS));
+      continue;
+    }
+    if (boardReplaySaving()) {
+      romCacheLock();
+      boardReplayWriteStep();
+      romCacheUnlock();
+      vTaskDelay(pdMS_TO_TICKS(BOARD_REPLAY_REST_MS));
+      continue;
+    }
     restartIfLoopStuck();
-    vTaskDelay(pdMS_TO_TICKS(100));
+    const bool more = romCachePreloadStep();
+    if (!more && !prepared && !sm_sleeping()) {
+      prepared = true;
+      menuPrepare();
+    }
+    vTaskDelay(pdMS_TO_TICKS(more ? 4 : 100));
   }
 }
 
@@ -190,6 +219,7 @@ static void stoppedHint() {
 }
 static void stoppedCheckLeave() {
   static uint32_t heldSince = 0;
+  inputPoll(false);  // no picture's task to do it
   const RawKeys keys = inputKeys();
   if (!keys.c || keys.a || keys.b) {
     heldSince = 0;
@@ -238,13 +268,17 @@ void setup() {
   recallPowerRecord();
   recallHang();
   recallChipRestart();
+  boardMeterStep(true);
   consolePrintPower();
+  boardMeterStep(false);  // (the battery icon's two seconds count from the game's first picture)
   const bool touchOk = touchBegin();
+  replayBegin();
   Serial.printf("[smart] touch %s\n", touchOk ? "ok" : "missing");
   memMark("touch");
 
   boardLoadingProgress(gfx, 35);
   romStatus = romCacheBegin();
+  boardFrameBegin("smart");
   memMark("card+cache");
   if (romStatus != RomStatus::NoCard && romStatus != RomStatus::FileMissing) {
     boardLoadingProgress(gfx, 70);
@@ -257,8 +291,12 @@ void setup() {
   }
   sm_set_flash_words(SMART_FLASH_WORDS);
   sm_boot(CHIP_HZ);
+  uint32_t versionSum = 0;
+  const int known = sm_version_known(&versionSum);
+  Serial.printf("[smart] %s; the game is %s (%08x)\n", sm_code_kind, known == 1 ? "English" : known == 2 ? "Japanese" : "another version, played without the native routines: slow", (unsigned)versionSum);
   memMark("emulator");
   resumeLoad();  // back from the Tamagotchi app or a power off: the game goes on where it was
+  modsBegin();
   sm_set_audio_rate(SOUND_RATE);
   double clock = prefs.getDouble("smclk", 0.0);  // the clock chip keeps its time across restarts (not the time spent off)
   if (!prefs.getBool("smclk2", false)) {
@@ -287,15 +325,16 @@ void setup() {
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
-// Holding C alone for 2 s opens the menu, as in the Tamagotchi app (firmware/tama/src/app/menus.cpp, menuCheckHold); the
+// Holding C or B alone for 1.5 s opens the menu, as C does in the Tamagotchi app (firmware/tama/src/app/menus.cpp, menuCheckHold); the
 // Smart's game does not see the keys while it is open.
 static void checkMenuHold() {
   static uint32_t heldSince = 0;
-  static bool waitRelease = false;  // the menu closed while C was held (a held C closes it): holding on must not reopen it
+  static bool waitRelease = false;  // the menu closed while its key was held (a held C closes it): holding on must not reopen it
   const RawKeys keys = inputKeys();
-  if (waitRelease && !keys.c)
+  const bool held = keys.b || keys.c;
+  if (waitRelease && !held)
     waitRelease = false;
-  if (waitRelease || screenMenuOpen() || !keys.c || keys.a || keys.b) {
+  if (waitRelease || screenMenuOpen() || !held || keys.a || (keys.b && keys.c)) {
     heldSince = 0;
     return;
   }
@@ -308,29 +347,19 @@ static void checkMenuHold() {
   }
 }
 
-// The game's two clocks go on across restarts (not counting the time the board spends off or in the other app): the clock chip's
-// counter, and the I2C real-time clock the game takes its date from, with its registers (a real one keeps them on its battery).
+// The game's clock chip goes on across restarts (not counting the time the board spends off or in the other app): its counter, and its
+// registers. (Until 24 December 2026 "smrtc" and "smrtcr" were kept here as well, for a second clock that was the motion sensor.)
 void clocksSave() {
   uint16_t chipRegs[256];
   sm_chip_regs(chipRegs);
   prefs.putBytes("smchipr", chipRegs, sizeof chipRegs);  // its registers: the game sets the default date unless its marker is there
   prefs.putDouble("smclk", sm_chip_counter());
-  prefs.putDouble("smrtc", sm_rtc_counter());
-  uint8_t regs[256];
-  sm_rtc_regs(regs);
-  prefs.putBytes("smrtcr", regs, sizeof regs);
 }
 
 static void clocksRestore() {
   uint16_t chipRegs[256];
   if (prefs.getBytes("smchipr", chipRegs, sizeof chipRegs) == sizeof chipRegs)
     sm_chip_set_regs(chipRegs);
-  const double date = prefs.getDouble("smrtc", -1.0);
-  uint8_t regs[256];
-  if (date < 0 || prefs.getBytes("smrtcr", regs, sizeof regs) != sizeof regs)
-    return;  // never saved (the firmware before this): the game sets it as before
-  sm_rtc_set_regs(regs);
-  sm_rtc_set_counter(date);
 }
 
 // Changed pages are saved once the game has been quiet for a few seconds; the clock chip's time every 30 s.
@@ -365,10 +394,11 @@ static void printStats(uint64_t nowUs) {
   const RomCacheStats cache = romCacheStats();
   const ScreenStats screen = screenStats();
   Serial.printf(
-      "[smart] speed factor %.2f; emu %.2f s per wall %.2f s = %.2fx real time  %.2f Minstr/s  state %04x  pages %d "
-      "loads +%u (%u ms) frames %u drawn %u (picture %u us, render %u us)\n",
-      pacerSpeedFactor(), emu, wall, emu / wall, instr / wall / 1e6, sm_peek(0x494) & 0xffff, cache.pages,
-      (unsigned)(cache.loads - statLoads), (unsigned)(cache.loadMs - statLoadMs), (unsigned)screen.frames,
+      "[smart] emu %.2f s per wall %.2f s = %.2fx real time  %.2f Minstr/s  state %04x  pages %d "
+      "loads +%u (%u ms, longest %u) ahead %u, %d spare, %u not to be had; frames %u drawn %u (picture %u us, render %u us)\n",
+      emu, wall, emu / wall, instr / wall / 1e6, sm_peek(0x494) & 0xffff, cache.pages,
+      (unsigned)(cache.loads - statLoads), (unsigned)(cache.loadMs - statLoadMs), (unsigned)(cache.longestLoadUs / 1000), (unsigned)cache.loadedAhead,
+      cache.spare, (unsigned)cache.noPageForPicture, (unsigned)screen.frames,
       (unsigned)screen.drawn, (unsigned)screen.pictureUs, (unsigned)screen.renderUs);
   uint64_t translated[5], idle[2];
   sm_idle_stats(idle);
@@ -380,6 +410,9 @@ static void printStats(uint64_t nowUs) {
       "5 s, x1000)\n",
       inputMask(), (unsigned)idle[0], (unsigned)(idle[1] / 1000000), entries, (unsigned)(translated[0] - trCalls),
       profile[0] / 1000, profile[1] / 1000, profile[2] / 1000);
+  const SoundStats sound = soundStats();
+  Serial.printf("[smart] sound windows %u, slowed down %u, empty %u, least in hand %u ms; furthest behind real time %u ms\n",
+                (unsigned)sound.played, (unsigned)sound.stretched, (unsigned)sound.dry, (unsigned)sound.lowestMs, (unsigned)pacerFurthestBehindMs());
   Serial.printf("[smart] internal free %u, largest block %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   trCalls = translated[0];
@@ -391,6 +424,8 @@ static void printStats(uint64_t nowUs) {
 }
 
 void loop() {
+  boardSerialTick();
+  menuForgetUpdateSave();
   if (romStatus != RomStatus::Ready) {
     while (Serial.available())
       consoleHandleLine(false);
@@ -403,7 +438,6 @@ void loop() {
     if (!shown) {
       shown = true;
       screenSetMenuOpen(true);  // the renderer stops drawing over the message
-      delay(60);
       screenMessage("SD card error: restart");
       stoppedHint();
     }
@@ -416,9 +450,10 @@ void loop() {
   loopBeatMs = millis();
   sm_input(screenMenuOpen() ? 0 : inputMask());
   checkMenuHold();
+  romCacheKeepSpare();
   pacerStep(screenMenuOpen());
   noteChipRestart();
-  powerStep(saving || saveRequested);
+  powerStep(saving || saveRequested || romCachePreloading() || boardShotWaiting() || boardReplaySaving() || menuPreparing());
   saveWhenDue(millis());
   printStats(esp_timer_get_time());
   profilerPoll();

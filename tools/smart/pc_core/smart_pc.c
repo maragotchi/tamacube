@@ -323,7 +323,7 @@ static void lcd_ctrl(uint16_t v)
         lcd_rd_on = (RAM(0x705b) & 0xff) == 0x2e;
         if (lcd_rd_on) {
             if (render_lock) render_lock(1);
-            ppu_render_win(lcd_gram, 96, 0, 128, 128);
+            ppu_render_win(lcd_gram, 96, 1, 128, 128);
             if (render_lock) render_lock(0);
             lcd_rd_phase = -1; lcd_rd_pos = 0;
         }

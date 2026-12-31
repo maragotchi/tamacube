@@ -13,6 +13,8 @@ uint16_t *fl_load(uint32_t page);
 #endif
 static inline uint16_t fl_rd(uint32_t w) { uint16_t *p = fl_tbl[w >> 11]; if (__builtin_expect(!p, 0)) p = fl_load(w >> 11); return p[w & 2047]; }
 static inline void fl_wr(uint32_t w, uint16_t v) { uint16_t *p = fl_tbl[w >> 11]; if (__builtin_expect(!p, 0)) p = fl_load(w >> 11); fl_dirty[w >> 11] = 1; fl_any_dirty = 1; p[w & 2047] = v; }
+static inline const uint16_t *fl_ptr(uint32_t w) { uint16_t *p = fl_tbl[w >> 11]; if (__builtin_expect(!p, 0)) p = fl_load(w >> 11); return p + (w & 2047); }      /* the word's place in its page */
+#define FL_PTR(w) fl_ptr(w)
 #define FL_RD(w) fl_rd(w)
 #define FL_WR(w, v) fl_wr((w), (v))
 #endif

@@ -10,6 +10,7 @@
 #define V3_CORE_H
 #include <stdint.h>
 #include <stddef.h>
+#include "con_ir.h"
 
 #define V3_ROM_SIZE   0x80000u
 #define V3_CLOCK_HZ   4000000u      /* master clock; the CPU runs one cycle every 4 of these (divider 2) unless the game changes it */
@@ -58,6 +59,8 @@ struct V3 {
     void   *user;
 };
 
+/* The infrared port (con_ir.h): receiver on port B bit 2, LED on port C bit 2. NULL: nobody there, as before there was a link. */
+extern ConIr *v3_ir;
 void v3_init(V3 *t, const uint8_t *rom);   /* rom: V3_ROM_SIZE bytes; resets (EEPROM cleared) */
 void v3_reset(V3 *t);                       /* power-on reset, keeps the EEPROM */
 void v3_run(V3 *t, uint32_t cycles);        /* run about this many master cycles */

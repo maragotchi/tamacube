@@ -210,11 +210,11 @@ static bool skipMixFlag(const SpinLoop &loop) {
   return true;
 }
 
-void spinwaitSkip(bool linkFast) {
+bool spinwaitSkip(bool linkFast) {
   if (!loopCount || disabled)
-    return;
+    return false;
   if (delayloop_tick(E, DELAY_LOOP_CYCLES))
-    return;
+    return true;
   for (int i = 0; i < loopCount; i++) {
     const SpinLoop &loop = loops[i];
     uint8_t kind = loop.kind;
@@ -223,32 +223,32 @@ void spinwaitSkip(bool linkFast) {
     if (kind == LOOP_KEY_OR_TIMER) {
       if (!skipKeyOrTimer(loop))
         continue;
-      return;
+      return true;
     }
     if (kind == LOOP_MIX_KEYS) {
       if (!skipMixKeys(loop))
         continue;
-      return;
+      return true;
     }
     if (kind == LOOP_MIX_FLAG) {
       if (!skipMixFlag(loop))
         continue;
-      return;
+      return true;
     }
     if (E->pc < loop.head || E->pc > loop.head + 4)
       continue;
     for (int k = 0; k < 3 && E->pc != loop.head; k++)
       cpu_step(E);  // finish the current iteration
     if (E->pc != loop.head || (E->pending_irq && E->f_ie))
-      return;
+      return true;
     if (kind == LOOP_RAM_COPY) {  // only if the code at that RAM address really is the loop
       static const uint8_t tail[4] = {0x04, 0x68, 0xfe, 0x18};
       if (mem_read8(E, loop.head) >> 4 == 0 || (mem_read8(E, loop.head) & 15) != 4 ||
           mem_read8(E, loop.head + 1) != 0x30)
-        return;
+        return true;
       for (int k = 0; k < 4; k++) {
         if (mem_read8(E, loop.head + 2 + k) != tail[k])
-          return;
+          return true;
       }
       kind = LOOP_FLAG;
     }
@@ -256,13 +256,14 @@ void spinwaitSkip(bool linkFast) {
                                  : kind == LOOP_COUNTER ? E->r[4]
                                                         : E->r[5];
     if (!(flagAddress < 0x8000 || flagAddress - 0x84000 < 0x1000))
-      return;
+      return true;
     const uint32_t value = mem_read32(E, flagAddress);
     const bool waiting = kind == LOOP_COUNTER ? (value <= E->r[6]) : (value == 0);
     if (waiting)
       E->cycles += IDLE_CYCLES_FLAG;
-    return;
+    return true;
   }
+  return false;
 }
 
 void spinwaitToggle() {

@@ -426,7 +426,7 @@ typedef struct Emu {
     #define TRACE_RING_N 256
     #define TRACE_RING_M (TRACE_RING_N - 1)
     uint32_t trace_ring[TRACE_RING_N];
-    int      trace_ring_pos;
+    uint32_t trace_ring_pos;
 
     /* IrDA link; NULL in standalone mode. */
     struct Link *link;
@@ -546,6 +546,27 @@ void mem_write32(Emu *e, uint32_t a, uint32_t v);
 /* cpu.c */
 void cpu_reset(Emu *e);
 void cpu_step(Emu *e);         /* one instruction (ext prefixes folded in) */
+/* many of them (inc/run.h) */
+uint32_t cpu_run(Emu *e, uint32_t end);        /* until the low 32 bits of `cycles` reach `end` or somebody has to look; returns how many ran */
+int  cpu_can_run(const Emu *e);                /* 0: an interrupt, a halt, a native routine's time: cpu_step has to have its turn first */
+void cpu_watch_clear(void);                    /* the addresses at which cpu_run stops before the instruction there ... */
+void cpu_watch_add(uint32_t pc);
+void cpu_watch_candidate(uint32_t pc);         /* ... and one more, for the idle detector (1 = none) */
+int  cpu_watched(uint32_t pc);
+void cpu_watch_native(const Emu *e);           /* adds where the native routines start; made again when the key changes */
+uint32_t cpu_watch_native_key(const Emu *e);
+void cpu_guard(uint32_t lo, uint32_t len, uint32_t sp);  /* cpu_run also stops outside [lo, lo + len) and with the stack pointer above sp */
+void cpu_window_reset(void);                   /* the ROM's bytes have moved in memory */
+/* ticks in which nothing happens (inc/periph.h) */
+extern uint32_t tm_halfword;          /* cycles for a halfword of code from the flash while tm_chip is on, else 1 */
+extern uint32_t cpu_tick_cycles;
+void cpu_blocks_memory(void *mem, uint32_t size);   /* inc/blocks.h: other memory for decoded code, 0: none */
+void cpu_blocks_drop(void);                         /* the code may be another now */
+extern uint32_t blk_counts[5];
+uint32_t cpu_still_ticks(const Emu *e, uint32_t tick);
+void cpu_still_passed(Emu *e, uint32_t cycles);
+uint32_t periph_quiet_ticks(Emu *e, uint32_t tick, uint32_t max);
+int      periph_free_halt(Emu *e);          /* a saved state that stood still for good: wake it */
 
 static inline bool state_session_eligible(bool interactive, bool linkrom,
                                           bool net_host, bool net_join,

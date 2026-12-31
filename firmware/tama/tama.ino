@@ -10,7 +10,9 @@
 #include "src/app/app.h"
 #include "src/app/audio.h"
 #include "src/app/buttons.h"
+#include "src/app/card_mods.h"
 #include "src/app/console.h"
+#include "src/app/crash_log.h"
 #include "src/app/core_exports.h"
 #include "src/app/display.h"
 #include "src/app/e0c6.h"
@@ -19,6 +21,7 @@
 #include "src/app/link.h"
 #include "src/app/meets.h"
 #include "src/app/menus.h"
+#include "src/app/mods.h"
 #include "src/app/petting.h"
 #include "src/app/power.h"
 #include "src/app/preview.h"
@@ -53,6 +56,9 @@ static int loadRom() {
         gameSelect("");  // no game: the menus work without one
         game.profile = -1;
         SwitchRequest request;
+        // Only a Smart or a Pix on the card: that one starts, as any other game would. (Until 30 December this app said "No ROMs found".)
+        if (!cardRomCount && cardReadable && !filesComing && menuPickSmartOrPix(&request))
+          lifecycleBootPick(request);
         if (menuRunNoGame(&request, cardReadable))
           lifecycleBootPick(request);
         continue;
@@ -93,8 +99,10 @@ static void startEmulator(const DeviceProfile *device) {
   E->rom = NULL;  // every ROM granule is in E->ovl
   E->auto_link = true;
   gameApplyRomPatches();  // before the saved game is restored: the restore keeps the overlay pointers
+  crashLogSave(cardModsCrashedWith());
+  cardModsCrashMessage();  // nothing of the game runs yet
 
-  const bool pressResetAfterSwitch = prefs.getBool("rst", false);
+  const bool pressResetAfterSwitch = prefs.getBool("rst", false) || cardModsChanged();
   prefs.putBool("rst", false);
   if (game.isMeets) {
     meetsStart();
@@ -127,6 +135,7 @@ static void startEmulator(const DeviceProfile *device) {
 // ---- Arduino entry points ---------------------------------------------------------------------------------------------------
 
 void setup() {
+  crashLogBegin();
   consoleBootMark("begin");
   // The chip's one USB PHY belongs to the serial / JTAG port again before anything else. "Load files via USB" hands it to the USB drive,
   // and which controller owns it survives a restart of the program: a restart that did not come through the drive's own way out (a crash)
@@ -232,6 +241,7 @@ void setup() {
   consoleBootMark("pre-audio");
   audioBegin();
   boardMicOff();  // nothing here listens
+  modsBegin();
   pettingBegin();
   consoleBootMark("audio-done");
 

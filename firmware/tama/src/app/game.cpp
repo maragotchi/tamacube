@@ -3,6 +3,7 @@
 
 #include "../core/pc_waitfix.h"
 #include "bezel.h"
+#include "card_mods.h"
 #include "core_exports.h"
 #include "display.h"
 #include "romcard.h"
@@ -137,7 +138,8 @@ void gameApplyConfig() {
   if (game.configRow == CONFIG_ID_4U && !hle_select_layout(ROM_PROFILES[game.profile].device))
     E->hle = 0;  // looking for a renderer the ROM doesn't have costs more than half of the emulator's time
   // The 4U family talks to its NFC chip all the time, which the board link would take for the Link screen: the radio kept
-  // starting and stopping, took the CPU's time and the memory screenshots need.
+  // starting and stopping, took the CPU's time and the memory screenshots need. Its toy-to-toy link has its own rule for the
+  // radio (fouru_link.h).
   if (E->dev.nfc_pn512)
     E->auto_link = false;
   E->hle_pct = c.hlePercent;
@@ -189,55 +191,77 @@ void gameApplyConfig() {
                 gameSettings.screenMode ? "always on" : "timer");
 }
 
+// Corrects a few bytes of the running game in the ROM overlay, at every start. rom_wptr marks the page for writing back to the card, and that
+// is taken back here: the card keeps the game as it was made.
+static bool correctInMemory(uint32_t offset, const uint8_t *bytes, int count) {
+  const uint32_t granule = offset >> ROM_GRAN_SHIFT;
+  const bool wasDirty = E->ovl_dirty[granule];
+  const uint16_t pagesBefore = E->ovl_pages[granule];
+  uint8_t *p = rom_wptr(E, offset);
+  if (!p)
+    return false;
+  memcpy(p, bytes, count);
+  E->ovl_dirty[granule] = wasDirty;
+  E->ovl_pages[granule] = pagesBefore;
+  return true;
+}
+
 // The P's unlinks a Deco Pierce that has not been plugged in for 12 hours, and here none ever is (nor a virtual one: it would have to be
 // installed again every 12 hours). This is the change the DP-PATCH download makes (Mr.Blinky, 2014): the one instruction that counts those
 // hours down, sub %r4,1, becomes a nop. Like that download it first checks eight instructions of the routine, in either of the two
 // firmware versions it knows, and only replaces the word it expects. In the ROM overlay at every start, never on the card.
 static void psKeepPiercesLinked() {
-  static const struct {
-    uint32_t target, checks[8];
-    uint16_t words[8];
-  } VERSIONS[2] = {
-      {0x509B18, {0x528602, 0x528614, 0x528624, 0x528636, 0x528660, 0x528672, 0x528696, 0x5286A8},
-       {0x6C59, 0x6C69, 0x6C19, 0x6C29, 0x6C19, 0x6C19, 0x2E19, 0x6C39}},
-      {0x509E52, {0x528972, 0x528984, 0x528994, 0x5289A6, 0x5289D0, 0x5289E2, 0x528A06, 0x528A18},
-       {0x6C59, 0x6C69, 0x6C19, 0x6C39, 0x2E19, 0x6C19, 0x2E19, 0x6C69}},
-  };
   constexpr uint16_t COUNT_DOWN = 0x6414;  // sub %r4,1
-  const auto word = [](uint32_t offset) { return (uint16_t)(rom_ptr(E, offset)[0] | rom_ptr(E, offset + 1)[0] << 8); };
-  for (const auto &v : VERSIONS) {
+  const auto wordAt = [](uint32_t offset) { return (uint16_t)(rom_ptr(E, offset)[0] | rom_ptr(E, offset + 1)[0] << 8); };
+  for (const PsFirmware &v : PS_FIRMWARES) {
     bool known = true;
     for (int i = 0; i < 8 && known; i++)
-      known = word(v.checks[i]) == v.words[i];
+      known = wordAt(v.checks[i]) == v.words[i];
     if (!known)
       continue;
-    const uint16_t now = word(v.target);
+    const uint16_t now = wordAt(v.countdown);
     if (now == 0) {
       Serial.println("[rom] P's: Deco Pierces stay linked (this ROM already has the DP patch)");
     } else if (now == COUNT_DOWN) {
-      const bool wasDirty = E->ovl_dirty[v.target >> ROM_GRAN_SHIFT];
-      const uint16_t pagesBefore = E->ovl_pages[v.target >> ROM_GRAN_SHIFT];
-      uint8_t *p = rom_wptr(E, v.target);
-      if (!p) {
-        Serial.println("[rom] P's Deco Pierce patch: no memory");
-        return;
-      }
-      p[0] = p[1] = 0;
-      E->ovl_dirty[v.target >> ROM_GRAN_SHIFT] = wasDirty;  // (rom_wptr marks the page for writing back: not wanted for this)
-      E->ovl_pages[v.target >> ROM_GRAN_SHIFT] = pagesBefore;
-      Serial.println("[rom] P's: Deco Pierces stay linked (DP patch applied in memory)");
+      constexpr uint8_t NOP[2] = {0, 0};
+      Serial.println(correctInMemory(v.countdown, NOP, 2) ? "[rom] P's: Deco Pierces stay linked (DP patch applied in memory)"
+                                                          : "[rom] P's Deco Pierce patch: no memory");
     } else {
       Serial.printf("[rom] P's Deco Pierce patch: unexpected instruction %04x, left alone\n", now);
     }
     return;
   }
-  Serial.println("[rom] P's Deco Pierce patch: not a firmware version it knows, left alone");
+  Serial.print("[rom] P's Deco Pierce patch: not a firmware version it knows, left alone:");
+  for (uint32_t at : PS_FIRMWARES[0].checks)
+    Serial.printf(" %04x", wordAt(at));
+  Serial.println();
+}
+
+// Before a P's greets three friends it shuffles them, with one of six orders from a table. The fourth reads 1 2 1 where 1 2 0 was meant: the
+// second friend is greeted twice, the first one never, and the link fails. That is one link in six with three friends, on a real P's too.
+static void psGreetAllThreeFriends() {
+  constexpr uint32_t PIECE = 0x540000;  // the 64 KB the table is in: at 0x54A660 in the first firmware version
+  constexpr uint32_t FROM = 0xA000;     // ... and looked for from here on, as the second one's place is not known (no dump of it was at hand)
+  constexpr uint8_t AS_MADE[18] = {0, 1, 2, 0, 2, 1, 1, 0, 2, 1, 2, 1, 2, 1, 0, 2, 0, 1};
+  constexpr uint8_t FIRST_FRIEND = 0;
+  const uint8_t *piece = rom_ptr(E, PIECE);
+  for (uint32_t at = FROM; at + sizeof AS_MADE <= ROM_GRAN_SIZE; at++) {
+    if (memcmp(piece + at, AS_MADE, sizeof AS_MADE) != 0)
+      continue;
+    if (correctInMemory(PIECE + at + 11, &FIRST_FRIEND, 1))
+      Serial.println("[rom] P's: greets all three friends in every order (corrected in memory)");
+    return;
+  }
 }
 
 // Plus Color's clock "Please wait" bubble (see core/pc_waitfix.h) is patched in the ROM overlay at boot, never on the card.
 void gameApplyRomPatches() {
+  cardModsStart();  // the player's mods first: they are held against the game as it was made
+  if (game.isMeets || game.isTamago || game.isE0c6)
+    return;  // not a game of this core: its device row is a P's all the same
   if (strcmp(E->dev.name, "ps") == 0) {
     psKeepPiercesLinked();
+    psGreetAllThreeFriends();
     return;
   }
   if (strcmp(E->dev.name, "plus-color") != 0)

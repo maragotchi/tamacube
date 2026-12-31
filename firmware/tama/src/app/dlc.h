@@ -30,6 +30,8 @@ bool dlcRemoveSlot(int store, int slot);                      // erases one slot
 bool dlcPiercePlugIn(const char *path, char *message, size_t messageSize);  // false with the reason in `message`
 void dlcPierceTakeOut();
 bool dlcPierceIsPluggedIn(const char *path);  // this file; NULL: any
+bool dlcPierceIsLinked();                     // the game has a pierce linked, a real or a virtual one
+void dlcPierceUnlink();                       // the game lets go of it, with its own message; then it takes another
 
 // The name of what is in a slot, from /dlc/names.txt. False when it did not come from the card: `out` then has the record's own name.
 bool dlcSlotName(int store, int slot, char *out, size_t size);

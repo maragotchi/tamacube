@@ -130,6 +130,14 @@ void meets_hle_fill_pal(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uin
  * place); any other goes, less `base`, to the next byte of the buffer, which is laid out like the frame buffer (128 to a row). The game
  * uses it with its interrupts off while it saves (a marriage on the board, 27 November 2026: the firmware's own loop took about five
  * seconds interpreted, about half a second on the toy). The same walk as meets_hle_fill_g. */
+/* The compositor asked for one pixel (2026-12-27): a link captures the screen that way from the game's own loop, 870 instructions a pixel,
+ * seconds on the device. Its arguments are 16 bits each, as the firmware cuts them. */
+uint32_t meets_hle_point(MeetsCore *c, uint32_t x, uint32_t y)
+{
+    x &= 0xFFFFu; y &= 0xFFFFu;
+    Scene s; scene_load(c, &s, x, x, y, y);
+    return (uint32_t)G(c, &s, (int16_t)x, (int16_t)y);
+}
 void meets_hle_fill_b(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1, uint32_t base)
 {
     if (y0 > y1) return;

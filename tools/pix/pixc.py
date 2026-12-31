@@ -123,6 +123,7 @@ class PixC:
         return Image.frombytes('RGB', (128, 128), self.picture())
 
     def clock(self): return self.dll.pix_clock() / (1 << 22)
+    def photo(self): return self.dll.pix_photo()      # PIX_PHOTO_* (pix_machine.h): what the shutter would do now
     def stats(self): return {k: self.dll.pix_stat(i) for i, k in enumerate(STATS)}
     def regs(self): return [self.dll.arm_reg(i) for i in range(17)]
     @property

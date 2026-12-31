@@ -1,6 +1,6 @@
 #pragma once
 
-// A small PNG writer for the screenshots (shake.cpp): RGB, 8 bits, written a row at a time so the saving can be spread over many
+// A small PNG writer for the screenshots (the Tamagotchi app's shake.cpp, TamaBoard's board_shot.cpp): RGB, 8 bits, written a row at a time so the saving can be spread over many
 // passes of a game loop. Each row is filtered (Up when it repeats the row above, which the 3x-scaled pictures do two rows in three;
 // Sub otherwise, which turns a run of one colour into zeros) and packed with deflate's fixed codes, runs of one byte as matches at
 // distance 1. Pixel art comes out around 50 times smaller than a BMP (442 KB -> ~10 KB). No tables, no dictionary, a few KB of memory.
@@ -14,7 +14,7 @@
 
 struct PngWriter {
   int width = 0, rowBytes = 0;
-  uint8_t *previous = nullptr;  // the last row as given (RGB), for the Up filter
+  uint8_t *previous = nullptr;  // the last row as given (RGB), for the Up filter; after it, the filtered one
   bool havePrevious = false;
   int lastByte = -1;  // the byte just before the next one in the filtered stream (a run continues it)
   uint32_t adlerA = 1, adlerB = 0;
@@ -28,8 +28,11 @@ struct PngWriter {
 typedef uint32_t (*PngCrc32)(uint32_t crc, const uint8_t *data, size_t n);
 // 8 signature bytes + the IHDR chunk: 33 bytes into dst.
 size_t pngHeader(uint8_t *dst, int width, int height, PngCrc32 crc32);
-// `previousRow` (width * 3 bytes) and `out` (outCap bytes, at least 2 KB more than a row can make) are the caller's.
-void pngBegin(PngWriter *p, int width, uint8_t *previousRow, uint8_t *out, size_t outCap);
+// `rows` (PNG_ROW_BYTES(width): the row before, and the one being packed) and `out` (outCap bytes, at least 2 KB more than a row can make) are the caller's.
+constexpr size_t PNG_ROW_BYTES(int width) {
+  return (size_t)width * 3 * 2 + 1;
+}
+void pngBegin(PngWriter *p, int width, uint8_t *rows, uint8_t *out, size_t outCap);
 void pngAddRow(PngWriter *p, const uint8_t *rgb);
 void pngFinish(PngWriter *p);
 // A chunk's 8 leading bytes (length, type) and its CRC, for data written in between
@@ -138,11 +141,11 @@ static void pngPack(PngWriter *p, const uint8_t *data, int n) {
   }
 }
 
-void pngBegin(PngWriter *p, int width, uint8_t *previousRow, uint8_t *out, size_t outCap) {
+void pngBegin(PngWriter *p, int width, uint8_t *rows, uint8_t *out, size_t outCap) {
   *p = PngWriter();
   p->width = width;
   p->rowBytes = width * 3;
-  p->previous = previousRow;
+  p->previous = rows;
   p->out = out;
   p->outCap = outCap;
   p->out[p->outLen++] = 0x78;  // zlib: deflate, 32 KB window
@@ -152,8 +155,8 @@ void pngBegin(PngWriter *p, int width, uint8_t *previousRow, uint8_t *out, size_
 }
 
 void pngAddRow(PngWriter *p, const uint8_t *rgb) {
-  static uint8_t filtered[1 + 3 * 512];  // (static: off the loop task's stack)
   const int n = p->rowBytes;
+  uint8_t *filtered = p->previous + n;
   if (p->havePrevious && !memcmp(rgb, p->previous, (size_t)n)) {
     filtered[0] = 2;  // Up: the same row again, all zeros
     memset(filtered + 1, 0, (size_t)n);

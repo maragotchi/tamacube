@@ -1,23 +1,26 @@
 #include "display.h"
 #include "mono_lcd.h"
 
-#include <board_panel.h>
-
 #include "battery_meter.h"
 #include "bezel.h"
 #include "buttons.h"
+#include "petting.h"
 #include "power.h"
+#include <board_replay.h>
 #include "game.h"
 #include "e0c6.h"
 #include "tamago.h"
 #include "ui.h"
+#ifdef PANEL_BY_COLUMNS
+#include <board_picture.h>
+#endif
 
 #ifdef TAMA_BOARD_DEVKIT
 PanelGfx *gfx = new DevkitPanel();
 #elif defined(TAMA_BOARD_LCD154)
 PanelGfx *gfx = new Lcd154Panel();
 #else
-static Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
+static Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3, true);  // shared: the pixels have their own device on it
 PanelGfx *gfx = new BoardPanel(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 0, 0, 0, 0);  // keeps the loading screen through a switch
 #endif
 
@@ -39,6 +42,7 @@ static uint16_t (*prevFrame)[GRAM_W];  // the picture as last pushed to the pane
 static uint32_t prevFlags = 0xFFFFFFFF;
 
 static bool wakeSuppressed = false;
+static volatile bool paintHidden = false;  // see hidePainting
 
 bool panelOn() {
   if (E->stay_awake)
@@ -121,14 +125,82 @@ static uint16_t *captureDst = nullptr;
 static uint16_t *captureNow = nullptr;
 static bool captureComplete = false;
 
-constexpr uint8_t MADCTL_REG = 0x36;
 constexpr uint8_t BOOT_BRIGHTNESS = 160;
 
 void displayApplyRotation() {
 #if defined(TAMA_BOARD_LCD154)
   gfx->setFlipped(boardRotationFlipped());
 #elif !defined(TAMA_BOARD_DEVKIT)  // the test unit's TFT direction is fixed in DevkitPanel
-  bus->writeC8D8(MADCTL_REG, boardMadctl());
+  gfx->applyDirection();
+#endif
+}
+
+// ---- in the direction of the panel's own refresh ----------------------------------------------------------------------------------
+// The 2.16's panel refreshes column by column, so a picture sent row by row was cut by a slanted line at every change: the old picture on
+// one side, the new one on the other ("draws across the screen", the owner, 28 December). Now the columns that changed go out in the
+// refresh's direction and at its pace (board_pace.h).
+#ifdef PANEL_BY_COLUMNS
+constexpr size_t BAND_BYTES = DISPLAY_BAND_PIXELS * 2;
+static spi_device_handle_t pixelDevice = nullptr;
+static BoardTurnedPicture gamePicture;   // what the panel shows of a colour game: its own 128 x 128, before any stretching
+static BoardTurnedPicture drawnPicture;  // the same of a picture made at the panel's size: the LCD games', and a colour game's with something drawn over it
+
+static void columnsBegin() {
+  spi_device_interface_config_t device = {};
+  device.command_bits = 8;
+  device.address_bits = 24;
+  device.clock_speed_hz = 80000000;
+  device.spics_io_num = -1;  // the library drives the chip select by hand: so does board_push.h
+  device.flags = SPI_DEVICE_HALFDUPLEX;
+  device.queue_size = 1;
+  if (spi_bus_add_device(ESP32QSPI_SPI_HOST, &device, &pixelDevice) != ESP_OK)
+    fatalScreen("No SPI device for the picture.");
+}
+
+static volatile uint32_t picturesSent = 0, behindUs = 0, behindMostUs = 0, copies = 0, copyUs = 0;
+
+// The bands of columns whose bit is set, out of one of the two. `colour(c)` is the panel's colour of one of the picture's.
+template <int SIDE, class Colour>
+static void sendColumns(const BoardTurnedPicture &picture, uint32_t bands, Colour colour) {
+  if (bezelPictureWhiteChanged())
+    bands = BOARD_PICTURE_ALL;
+  if (!bands)
+    return;
+  const bool stretched = displayStretch(), icon = stretched && panelOn();  // stretched, the battery icon lies on the picture
+  const auto send = [&](auto toPanel) {
+    return boardPictureColumns<SIDE>(
+        gfx, pixelDevice, displayBand, BAND_BYTES, picture.view(), bands, stretched,
+        [=](uint16_t *column, int x, int) { return icon && batteryMeterOverColumn(column, x); }, [] {}, toPanel);
+  };
+  const BezelWhite white = BEZEL_WHITES[bezelPictureWhite()];
+  const uint32_t behind = white.add ? send([=](uint16_t c) __attribute__((always_inline)) { return boardHighFirst(bezelWhiter(colour(c), white)); })
+                                    : send([=](uint16_t c) __attribute__((always_inline)) { return boardHighFirst(colour(c)); });
+  picturesSent = picturesSent + 1;
+  behindUs = behindUs + behind;
+  if (behind > behindMostUs)
+    behindMostUs = behind;
+}
+void displayPrintPictures(uint32_t halfPainted) {
+  if (picturesSent)
+    Serial.printf("   pictures %u, behind their turn by %u us, at most %u; copied %u times, %u us each, half painted %u\n", (unsigned)picturesSent,
+                  (unsigned)(behindUs / picturesSent), (unsigned)behindMostUs, (unsigned)copies, copies ? (unsigned)(copyUs / copies) : 0,
+                  (unsigned)halfPainted);
+  picturesSent = behindUs = behindMostUs = copies = copyUs = 0;
+}
+#else
+void displayPrintPictures(uint32_t) {}
+#endif
+
+#ifdef PANEL_BY_COLUMNS
+void displayPush(const uint16_t *pixels, int stride, int x, int y, int w, int h, bool atOnce) {
+  boardPushCanvas(gfx, pixelDevice, displayBand, BAND_BYTES, pixels, stride, x, y, w, h, atOnce || paintHidden);
+}
+#endif
+void displayPushBand(int x, int y, int w, int h) {
+#ifdef PANEL_BY_COLUMNS
+  boardPushCanvas(gfx, pixelDevice, displayBand + DISPLAY_BAND_ROOM, BAND_BYTES / 2, displayBand, w, x, y, w, h, true);
+#else
+  gfx->draw16bitRGBBitmap(x, y, displayBand, w, h);
 #endif
 }
 
@@ -143,6 +215,9 @@ bool displayBegin() {
     gfx->setBrightness(BOOT_BRIGHTNESS);
     gfx->fillScreen(RGB565_BLACK);
   }
+#ifdef PANEL_BY_COLUMNS
+  columnsBegin();
+#endif
   return ok;
 }
 
@@ -187,8 +262,52 @@ bool displayGameTouch(int *x, int *y) {
   return true;
 }
 
+// A picture made at the panel's size, band by band: drawnBegin(), then pushGameBand() for those of its bands that were made again, then
+// drawnSend(). In between it is collected in drawnPicture. Without the memory for that (295 KB) each band goes out by itself, row by row.
+#ifdef PANEL_BY_COLUMNS
+constexpr uint32_t ICON_BANDS = boardPictureBandsAt(BATTERY_OVER_X, BATTERY_OVER_X + BATTERY_OVER_W, true);  // where the battery icon lies on a stretched picture
+static bool collecting = false, drawnShown = false;  // drawnShown: the panel shows drawnPicture
+static uint32_t collected = 0;
+static void drawnBegin() {
+  collecting = drawnPicture.begin(LCD_PX);
+  collected = 0;
+}
+static void drawnSend(bool all) {
+  if (collecting)
+    sendColumns<LCD_PX>(drawnPicture, all || !drawnShown ? BOARD_PICTURE_ALL : redrawTop ? collected | ICON_BANDS : collected,
+                         [](uint16_t c) __attribute__((always_inline)) { return c; });
+  drawnShown = collecting;
+  collecting = false;
+}
+void displayFreePictureCopy() {
+  drawnPicture.end();
+  drawnShown = false;
+}
+static bool bandsGoOutAlone() {
+  return !collecting;
+}
+#else
+static bool bandsGoOutAlone() {
+  return true;
+}
+static void drawnBegin() {}
+static void drawnSend(bool) {}
+void displayFreePictureCopy() {}
+#endif
+
 // One band of the picture (displayBand, LCD_PX wide, BAND_DST rows, `top` rows down the picture) to the panel.
 static void pushGameBand(int top) {
+#ifdef PANEL_BY_COLUMNS
+  if (collecting) {
+    collected |= drawnPicture.take(displayBand, LCD_PX, top, BAND_DST);
+    return;
+  }
+#endif
+  if (bezelPictureWhite()) {
+    const BezelWhite white = BEZEL_WHITES[bezelPictureWhite()];
+    for (int i = 0; i < LCD_PX * BAND_DST; i++)
+      displayBand[i] = bezelWhiter(displayBand[i], white);
+  }
   if (displayStretch() && !stretchBand)
     stretchBand = (uint16_t *)heap_caps_malloc((size_t)LCD_WIDTH * STRETCH_ROWS_MOST * 2, MALLOC_CAP_DMA);
   if (!displayStretch() || !stretchBand) {
@@ -227,6 +346,9 @@ bool displayAllocBand() {
 }
 
 bool displayAllocFrameCopy() {
+#ifdef PANEL_BY_COLUMNS
+  return game.isTamago || game.isE0c6 || gamePicture.begin(PANEL_W);  // (theirs is made at the panel's size: drawnBegin)
+#endif
   if (!prevFrame)
     prevFrame = (uint16_t (*)[GRAM_W])heap_caps_calloc(GRAM_H, GRAM_W * 2, MALLOC_CAP_SPIRAM);
   return prevFrame != nullptr;
@@ -307,6 +429,9 @@ void displayShowWebSession(bool on) {
   } else {
     gfx->fillScreen(RGB565_BLACK);
     prevFlags = 0xFFFFFFFF;  // the next renderLcd draws everything again
+#ifdef PANEL_BY_COLUMNS
+    drawnShown = false;
+#endif
     bezelDirty = true;
     batteryMeterInvalidate();
   }
@@ -368,10 +493,12 @@ static void renderTamago(bool force) {
   const int W = geo.w, SC = geo.scale, PICTURE_H = geo.h * SC, PICTURE_TOP = (LCD_PX - PICTURE_H) / 2, PICTURE_LEFT = (LCD_PX - W * SC) / 2;
   constexpr int BANDS = LCD_PX / BAND_DST;
   bezelUpdate(true);
+  drawnBegin();
   uint8_t picture[TAMAGO_W * TAMAGO_H], icons[TAMAGO_ICONS];
   tamagoPicture(picture);
   tamagoIcons(icons);
-  if (!havePrevious)
+  boardReplayLcdPicture(picture, W, geo.h, icons, TAMAGO_ICONS);
+  if (!havePrevious || (bezelPictureWhiteChanged() && bandsGoOutAlone()))
     force = true;
   const bool iconsChanged = memcmp(icons, previousIcons, sizeof icons) != 0;
   uint16_t palette[4], iconColour[4];
@@ -488,6 +615,7 @@ static void renderTamago(bool force) {
     }
     pushGameBand(top);
   }
+  drawnSend(force);
   memcpy(previous, picture, sizeof previous);
   memcpy(previousIcons, icons, sizeof icons);
   havePrevious = true;
@@ -500,10 +628,12 @@ static void renderE0c6(bool force) {
   static bool havePrevious = false;
   constexpr int BANDS = LCD_PX / BAND_DST;
   bezelUpdate(true);
+  drawnBegin();
   uint8_t picture[E0C6_W * E0C6_H], icons[E0C6_ICONS];
   e0c6Picture(picture);
   e0c6Icons(icons);
-  if (!havePrevious)
+  boardReplayLcdPicture(picture, E0C6_W, E0C6_H, icons, E0C6_ICONS);
+  if (!havePrevious || (bezelPictureWhiteChanged() && bandsGoOutAlone()))
     force = true;
   const bool iconsChanged = memcmp(icons, previousIcons, sizeof icons) != 0;
   uint16_t palette[4], iconColour[4];
@@ -591,6 +721,7 @@ static void renderE0c6(bool force) {
     }
     pushGameBand(top);
   }
+  drawnSend(force);
   memcpy(previous, picture, sizeof previous);
   memcpy(previousIcons, icons, sizeof icons);
   havePrevious = true;
@@ -672,7 +803,6 @@ bool displayMonoScreenTick() {
 // before the panel had taken the new brightness (it takes it a frame or two after the command). So the meter waits until the picture is
 // there (displayPictureLit) and is painted here with the rest, and the painting waits BRIGHTNESS_TAKES_MS after the brightness command.
 constexpr uint32_t BRIGHTNESS_TAKES_MS = 34;  // two of the panel's 60 Hz frames
-static volatile bool paintHidden = false;
 bool displayPaintHidden() {
   return paintHidden;
 }
@@ -725,15 +855,114 @@ bool displayPictureLit() {
   return prevFlags == 0xFFFFFFFF || (prevFlags & 1);
 }
 
+// The game's picture for the Replay mod, with what the petting draws over it (that is painted on the way to the panel: it is not in the game's
+// own). `repaint`: that has changed.
+static void replayPicture(const uint16_t *first, int stride, bool turned, uint32_t bands, bool over, bool repaint, bool inverted, bool bgr) {
+  static uint16_t *painted = nullptr;
+  if (over && boardReplayRecording() && !painted)
+    painted = (uint16_t *)heap_caps_malloc(PANEL_W * PANEL_H * 2, MALLOC_CAP_SPIRAM);
+  if (over && boardReplayRecording() && painted) {
+    for (int n = 0; n < PANEL_H; n++)
+      memcpy(painted + n * PANEL_W, first + n * stride, PANEL_W * 2);
+    turned ? pettingPaintOver(painted, PANEL_W, 1, inverted, bgr) : pettingPaintOver(painted, 1, PANEL_W, inverted, bgr);
+    first = painted;
+    stride = PANEL_W;
+  }
+  boardReplayPicture(first, stride, turned, repaint ? REPLAY_ALL_BANDS : bands);
+}
+
+#ifdef PANEL_BY_COLUMNS
+// The game's picture is sent from a copy, and the copy is made between two of the game's steps, on the core that runs it. Made on the other core
+// while the game ran on, one copy in three already had the first rows of the next picture in it. Only when the game has written to its LCD
+// since the last one.
+static uint32_t changedBands = 0;   // in what was copied since the last picture went out
+static bool pictureCopied = false;  // for the picture about to be drawn, by displayPushStart
+static void copyPicture(bool always) {
+  static uint64_t written = ~0ULL;
+  if (!gamePicture.there() || (E->lcd.ramwr_bytes == written && !always))
+    return;
+  written = E->lcd.ramwr_bytes;
+  const uint32_t t0 = micros();
+  changedBands |= gamePicture.take(&E->lcd.gram[0][0], GRAM_W, 0, PANEL_H);
+  copyUs = copyUs + (micros() - t0);
+  copies = copies + 1;
+}
+
+static void renderColour(bool force, bool lit, bool inverted, bool bgr) {
+  const auto toPanel = [=](uint16_t c) { return lit ? lcdToPanelColour(c, inverted, bgr) : (uint16_t)0; };
+  const bool over = lit && overlay && overlayActive && *overlayActive;
+  const uint32_t changed = changedBands;
+  changedBands = 0;
+  static bool overBefore = false;
+  if (over || captureNow) {  // the picture at the panel's size, with what is drawn over it
+    if (over)
+      drawnBegin();
+    const BoardPictureView from = gamePicture.view();
+    for (int top = 0; top < LCD_PX; top += BAND_DST) {
+      for (int r = 0; r < BAND_SRC; r++) {
+        uint16_t *row = displayBand + (size_t)r * SCALE * LCD_PX, *out = row;
+        const uint16_t *in = from.pixels + (top / SCALE + r) * from.down;
+        for (int x = 0; x < PANEL_W; x++, in += from.across, out += SCALE)
+          out[0] = out[1] = out[2] = toPanel(*in);
+        memcpy(row + LCD_PX, row, LCD_PX * 2);
+        memcpy(row + 2 * LCD_PX, row, LCD_PX * 2);
+      }
+      if (over)
+        overlay(displayBand, LCD_Y0 + top);
+      if (captureNow)
+        memcpy(captureNow + (size_t)top * LCD_PX, displayBand, BAND_BYTES);
+      if (over)
+        pushGameBand(top);
+    }
+    if (captureNow)
+      captureComplete = true;
+  }
+  if (over) {
+    drawnSend(force);
+  } else {
+    displayFreePictureCopy();
+    // toPanel() for each of the three cases by itself: a line of the panel has to be made in a few microseconds (board_picture.h)
+    const uint32_t bands = force || overBefore ? BOARD_PICTURE_ALL : redrawTop ? changed | ICON_BANDS : changed;
+    const uint16_t turned = inverted ? 0xFFFF : 0;
+    if (!lit)
+      sendColumns<PANEL_W>(gamePicture, bands, [](uint16_t) __attribute__((always_inline)) -> uint16_t { return 0; });
+    else if (bgr)
+      sendColumns<PANEL_W>(gamePicture, bands, [=](uint16_t c) __attribute__((always_inline)) { return lcdToPanelColour(c ^ turned, false, true); });
+    else
+      sendColumns<PANEL_W>(gamePicture, bands, [=](uint16_t c) __attribute__((always_inline)) { return (uint16_t)(c ^ turned); });
+  }
+  const bool repaint = overBefore != over || (over && force);
+  overBefore = over;
+  static uint32_t unseen = 0;  // changed while the screen was dark
+  unseen |= changed;
+  if (lit) {
+    replayPicture(gamePicture.view().pixels, gamePicture.view().across, true, unseen, over, repaint, inverted, bgr);
+    unseen = 0;
+  }
+}
+#endif
+
 void renderLcd(bool force) {
+#ifdef PANEL_BY_COLUMNS
+  if (!pictureCopied)
+    copyPicture(force);
+  pictureCopied = false;
+#endif
   if (webSession)  // the notice is up: the picture waits behind it
     return;
   captureNow = captureDst;
   if (game.isTamago || game.isE0c6) {
     if (!panelOn() && !captureNow) {  // the screen timer turned it off: black once, then nothing to draw
       bezelUpdate(false);
-      if (!monoPaintedDark || force)
-        displayStretch() ? gfx->fillRect(0, 0, LCD_WIDTH, LCD_HEIGHT, RGB565_BLACK) : gfx->fillRect(LCD_X0, LCD_Y0, LCD_PX, LCD_PX, RGB565_BLACK);
+      if (!monoPaintedDark || force) {
+#ifdef PANEL_BY_COLUMNS
+        if (drawnPicture.there()) {
+          sendColumns<LCD_PX>(drawnPicture, BOARD_PICTURE_ALL, [](uint16_t) -> uint16_t { return 0; });
+          drawnShown = false;
+        } else
+#endif
+          displayStretch() ? gfx->fillRect(0, 0, LCD_WIDTH, LCD_HEIGHT, RGB565_BLACK) : gfx->fillRect(LCD_X0, LCD_Y0, LCD_PX, LCD_PX, RGB565_BLACK);
+      }
       monoPaintedDark = true;
 #ifdef TAMA_BOARD_LCD154
       gfx->lightOutWhileBlack();
@@ -769,17 +998,26 @@ void renderLcd(bool force) {
   redrawTop = redrawTopAsked && lit;
   if (redrawTop)
     redrawTopAsked = false;
-  if (captureNow)  // a capture takes every band: drawing only the changed ones never reached the last on a still picture (30 November)
-    force = true;
   if (!lit && !force && !captureNow)  // dark and already painted black: nothing the game does can change the panel
     return;
+#ifdef PANEL_BY_COLUMNS
+  if (gamePicture.there()) {
+    renderColour(force, lit, inverted, bgr);
+    hidePainting(false);
+    return;
+  }
+#endif
+  if (captureNow || bezelPictureWhiteChanged())  // a capture takes every band: drawing only the changed ones never reached the last on a still picture (30 November)
+    force = true;
 
   constexpr int BANDS = PANEL_H / BAND_SRC;
+  static uint32_t unseen = 0;  // the bands drawn since the Replay mod last had the picture
   for (int g = 0; g < BANDS; g++) {
     const int y0 = g * BAND_SRC;
     if (!force && !(redrawTop && g * BAND_DST < OVER_PICTURE_ROWS) && !memcmp(&lcd->gram[y0][0], &prevFrame[y0][0], BAND_SRC * GRAM_W * 2))
       continue;
     memcpy(&prevFrame[y0][0], &lcd->gram[y0][0], BAND_SRC * GRAM_W * 2);
+    unseen |= 1u << g;
 
     for (int r = 0; r < BAND_SRC; r++) {
       // from the copy just taken, not from the game's picture: the game may be drawing on its core at this moment
@@ -793,6 +1031,10 @@ void renderLcd(bool force) {
         captureComplete = true;
     }
     pushGameBand(g * BAND_DST);
+  }
+  if (lit) {
+    replayPicture(&prevFrame[0][0], GRAM_W, false, unseen, overlay && overlayActive && *overlayActive, false, inverted, bgr);  // (hearts that change come with `force`: every band)
+    unseen = 0;
   }
 #ifdef TAMA_BOARD_LCD154
   if (!lit)
@@ -832,6 +1074,10 @@ void displayPushStart(bool force) {
     pushTimed(force);
     return;
   }
+#ifdef PANEL_BY_COLUMNS
+  copyPicture(force);
+  pictureCopied = true;
+#endif
   pushForce = force;
   pushBusy = true;
   xTaskNotifyGive(pushTask);

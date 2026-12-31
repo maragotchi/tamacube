@@ -5,10 +5,16 @@
 // can be set off by it (30 November: every key is a game key, and holding C for the menu presses C in the game first).
 // Boards without the sensor (the devkit) find no chip and the whole thing stays off.
 
+#include <stddef.h>
 #include <stdint.h>
 
 void shakeStep(uint32_t ms);  // from every game loop's pass: reads the sensor, and takes and saves a screenshot a few rows at a time
 void shakeTest();            // serial e: the sensor's id and one reading
+// The next free /screenshots/<game>_NNNN.<ending>, made and open for writing: for the screenshots and the Replay mod's GIFs. False: the card can't be written.
+constexpr size_t SHOT_STEM_BYTES = 24;  // the game's file name in it: up to 23 letters
+constexpr size_t SHOT_PATH_BYTES = sizeof "/screenshots/" - 1 + SHOT_STEM_BYTES - 1 + sizeof "_0000.png";
+namespace fs { class File; }
+bool shotOpen(fs::File *file, char (&path)[SHOT_PATH_BYTES], const char *ending);
 void shakeShootNow();        // serial o: a screenshot as if shaken
 bool shakeAvailable();       // the board has the motion sensor (Settings shows the row only then)
 bool shakeEnabled();         // Settings > Shake screenshot (NVS "shakeshot", on unless turned off)

@@ -546,6 +546,12 @@ static void run_batch(TamaGo *t, uint64_t next) {
         case 0x6C: { uint16_t p2 = A_ABS(); uint16_t hi = (uint16_t)((p2 & 0xFF00) | ((p2 + 1) & 0x00FF)); uint8_t lo = RD(p2); PC = (uint16_t)(lo | (RD(hi) << 8)); } break;
         case 0x20: {
             uint16_t dst = A_ABS();
+            if (dst == t->draw_at && dst) {                    /* the game draws a picture (tamago_core.h draws) */
+                const uint16_t pic = (uint16_t)(t->ram[0x8E] | t->ram[0x8F] << 8);
+                const unsigned i = t->draw_n++ & 15;
+                t->draws[i].pic = pic; t->draws[i].x = (int8_t)X; t->draws[i].y = (int8_t)Y; t->draws[i].how = t->ram[0x80]; t->draws[i].cycle = cyc0 + used;
+                if (pic >= t->draw_skip_lo && pic < t->draw_skip_hi) X = 0x30;       /* right of the screen: the game's own clipping leaves it out */
+            }
             if (dst == 0x72D0 && pc0 == 0x60C4 && t->link_on && t->model == TG_MODEL_TAMAGO && t->bank == 3) {   /* the game asks its infrared receiver for a packet (JSR $72D0) */
                 t->link_polls++; t->link_poll_cycle = cyc0 + used;
                 if (t->link_rx_pending) {                      /* the packet is put where the receiver leaves it, and the JSR is skipped */
@@ -675,6 +681,16 @@ static void idle_parse(TamaGo *t, const uint8_t *fx, uint16_t pc) {
     t->idle_pc = pc;
 }
 
+/* The routine that looks a picture up: JSR (keeps number and place), LDA #bank, STA $3000, ASL $32, ROL $33. Once in the fixed bank, or not used. */
+static void draw_parse(TamaGo *t, const uint8_t *fixed) {
+    static const uint8_t code[] = { 0x8D, 0x00, 0x30, 0x06, 0x32, 0x26, 0x33 };
+    int found = 0;
+    t->draw_at = 0;
+    for (unsigned i = 5; i + sizeof code < 0x4000; i++)
+        if (fixed[i - 5] == 0x20 && fixed[i - 2] == 0xA9 && !memcmp(fixed + i, code, sizeof code)) { t->draw_at = (uint16_t)(0xC000 + i - 5); t->draw_bank = fixed[i - 1]; found++; }
+    if (found != 1) t->draw_at = 0;
+}
+
 void tg_set_model(TamaGo *t, TgModel model, const uint8_t *rom, uint32_t rom_len) {
     t->rom = rom; t->rom_len = rom_len; t->model = (uint8_t)model;
     if (model == TG_MODEL_FRIENDS) { t->fixed_base = 0xC000; t->bank_base = 0x8000; t->bank0_base = 0x4000; t->bank_count = 24; }   /* the fixed bank is the 16 KB at C000 */
@@ -684,6 +700,7 @@ void tg_set_model(TamaGo *t, TgModel model, const uint8_t *rom, uint32_t rom_len
     if (t->fixed_base + 0x4000u <= rom_len) {
         static const uint16_t at[] = { 0xCE11, 0xCE66 };                 /* Friends, Tama-Go */
         for (unsigned i = 0; i < sizeof at / sizeof at[0] && !t->idle_pc; i++) idle_parse(t, rom + t->fixed_base, at[i]);
+        draw_parse(t, rom + t->fixed_base);
     }
     tg_reset(t);
 }

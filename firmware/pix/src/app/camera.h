@@ -12,8 +12,10 @@ constexpr uint32_t CAMERA_BYTES = 320 * 240 * 2;
 
 bool cameraBegin();          // the buffer (PSRAM) and the picture chosen last; call on the loop task, the card mounted
 void cameraApply();          // hands the picture to the core: again after every pix_init() (which forgets it)
+void cameraReadFolder();     // reads what the folder holds: again after a file was written to the card
 void cameraNext();           // the next choice: the files in order, random, red, yellow, blue, white, black (a flat colour), none
-void cameraPoll();           // from the loop task, between the toy's frames: "random" changes the picture while the camera is off
+void cameraPoll();           // from the loop task, between the toy's frames: brings in the picture that was chosen, and "random"'s next one
+bool cameraLoading();        // one is on its way from the card: the chip must not sleep
 void cameraChooseRandom();   // chooses "random" at once (the serial command R), without stepping through the files
 // A colour dot was tapped on the screen (0..4: red, yellow, blue, white, black): for this use of the camera it sees that colour, and
 // a moment later, once the toy's screen shows it, the shutter is pressed (cameraShutterHeld). When the camera goes off the choice of

@@ -156,7 +156,21 @@ def card_listing(s):
 
 
 def upload_file(s, local_path, card_path, progress=None):
-    """Copies a file to the card through the board's `F` command. Returns True when the board's CRC matches ours."""
+    """Copies a file to the card through the board's `F` command. Returns True when the board's CRC matches ours.
+
+    A file that arrived damaged is sent again, up to three times: when a program on the PC asks for the names of the USB devices (a browser does as it
+    starts), the board's USB chip can write that question over the first ten bytes of the packet that is waiting."""
+    for left in (2, 1, 0):
+        result = send_file(s, local_path, card_path, progress)
+        if result is not None:
+            return result
+        if left:
+            print("  sending it again")
+    return False
+
+
+def send_file(s, local_path, card_path, progress=None):
+    """One try of upload_file. None: it is on the card, but damaged."""
     with open(local_path, "rb") as f:
         data = f.read()
     expected = zlib.crc32(data) & 0xFFFFFFFF
@@ -196,4 +210,5 @@ def upload_file(s, local_path, card_path, progress=None):
     ok = got.lower() == "%08x" % expected
     if not ok:
         print("  checksum mismatch: board %s, file %08x" % (got, expected))
-    return ok
+        return None
+    return True

@@ -410,12 +410,33 @@ static uint32_t dram_forced(uint32_t off) {    // pixhw.DRAM_READY
 static uint32_t cam_fps = CAM_FPS;
 void hw_camera_fps(int fps) { cam_fps = fps >= 1 && fps <= CAM_FPS ? (uint32_t)fps : CAM_FPS; }
 
+// Another picture for the camera (pix_set_camera) waits until the frame that is on its way has ended: a frame of two pictures would stay on
+// the toy's screen until the next one. The first frame of the new picture goes out at CAM_NEW_FPS at least. The rest is the host's too,
+// not machine state. cam_line: 0, or the bytes of the one line that the camera sends over and over (pix_set_camera_line).
+#define CAM_NEW_FPS 15
+static const uint8_t *cam_next;
+static uint32_t cam_line, cam_next_line;
+static int cam_waits, cam_new;
+
 static int cap_on(void) { return (io_get(CAP) & 0x8000) && (io_get(CAP + 0x118) & 1); }
+
+static int cam_take(void) {
+    if (!cam_waits) return 0;
+    M.camera = cam_next; cam_line = cam_next_line; cam_waits = 0;
+    return 1;
+}
+void hw_camera_set(const uint8_t *yuyv, uint32_t line) {
+    cam_next = yuyv; cam_next_line = line; cam_waits = 1;
+    if (!cap_on()) cam_take();
+}
+
+static void sc_input_gone(void);
 
 static void cap_wr(uint32_t a, uint32_t v) {
     uint32_t off = a & 0xffc;
     if (off == 4) M.cap.ptr = v;
     if (off == 0x118 && (v & 1) && !(io_get(CAP + 0x118) & 1)) { M.cap.line = 0; M.cap.has_started = 0; }
+    if (off == 0 && (io_get(CAP) & 0x8000) && !(v & 0x8000)) sc_input_gone();
     io_set(a, v);
 }
 
@@ -424,11 +445,13 @@ static void cap_wr(uint32_t a, uint32_t v) {
 // (Y left, Y right, Cb, Cr) at piece * 256 + block * 64 + r * 8; else the lines one after another.
 static void cap_line(void) {
     Capture *c = &M.cap;
+    if (!c->line) cam_take();
     uint64_t n = (uint64_t)(io_get(CAP + 0x10) ? io_get(CAP + 0x10) : PIX_CAM_W) * 2, at = c->line * n;
-    if (M.camera && at + n <= CAM_BYTES) {
+    if (M.camera && at + n <= CAM_BYTES && (!cam_line || n <= cam_line)) {
+        const uint8_t *from = M.camera + (cam_line ? 0 : at);
         if ((io_get(CAP) & 0x200) && !(n % 32)) {
             uint32_t base = c->ptr - (uint32_t)((c->line & 7) * n), r8 = (uint32_t)(c->line & 7) * 8;
-            const uint8_t *ln = M.camera + at;
+            const uint8_t *ln = from;
             for (uint32_t p = 0; p < n / 32; p++) {
                 const uint8_t *q = ln + 32 * p;
                 uint8_t b[4][8];
@@ -436,7 +459,7 @@ static void cap_line(void) {
                 uint32_t to = base + 256 * p + r8;
                 for (int k = 0; k < 4; k++) arm_write(to + 64 * (uint32_t)k, b[k], 8);
             }
-        } else arm_write(c->ptr, M.camera + at, (uint32_t)n);
+        } else arm_write(c->ptr, from, (uint32_t)n);
     }
     c->ptr += (uint32_t)n; c->line++;
     arm_irq(11, 1);
@@ -449,7 +472,8 @@ static void cap_line(void) {
 
 static uint64_t cap_due(uint64_t now) {         // the cycle at which the next line is due
     Capture *c = &M.cap;
-    uint64_t period = hw_cpu_hz() / (cam_fps * CAM_LINES);
+    if (!c->has_started) cam_new = cam_take();
+    uint64_t period = hw_cpu_hz() / ((cam_new && cam_fps < CAM_NEW_FPS ? CAM_NEW_FPS : cam_fps) * CAM_LINES);
     if (!c->has_started) {
         uint64_t whole = period * CAM_LINES, t = c->has_frame_at ? c->frame_at : now;
         if (t < now && whole) t += (now - t + whole - 1) / whole * whole;
@@ -748,6 +772,17 @@ static void sc_plain(uint32_t off) {
     s->inp_len -= n;
     io_set(SC + 0x118, io_get(SC + 0x118) & ~1u);
     arm_irq(51, 1);
+}
+
+// The capture was switched off (pixhw.Scaler.input_gone): the camera's next picture never comes, so an output transfer that
+// waits for its lines ends here, with nothing written and no interrupt. The firmware switches the capture off first and then
+// waits for this channel, up to 2^24 polls: about 4 s of frozen picture after every second shutter press and on leaving the
+// camera view (README "The camera's stop").
+static void sc_input_gone(void) {
+    Scaler *s = &M.sc;
+    if (!s->pending || ((io_get(SC) >> 12) & 3) != 2) return;
+    s->inp_len = 0; s->out_line = 0; s->pending = 0;
+    io_set(SC + 0x118, io_get(SC + 0x118) & ~1u);
 }
 
 static void sc_wr(uint32_t a, uint32_t v) {
@@ -1455,7 +1490,7 @@ void hw_reset(void) {
     for (int i = 0; i < 3; i++) { memset(&M.i2c[i], 0, sizeof M.i2c[i]); M.i2c[i].dev = -1; }
     memset(&M.sensor, 0, sizeof M.sensor);
     memset(&M.panel, 0, sizeof M.panel);
-    memset(&M.cap, 0, sizeof M.cap);
+    memset(&M.cap, 0, sizeof M.cap); cam_new = 0;
     M.sc.inp_len = 0; M.sc.out_line = 0; M.sc.frames = 0; M.sc.pending = 0; M.sc.pend_dst = M.sc.pend_n = 0;
     M.sc.m3_in = M.sc.m3_out = 0; M.sc.m3_src = M.sc.m3_src_n = M.sc.m3_dst = M.sc.m3_dst_n = M.sc.m3_strips = 0;
     memset(&M.jpeg, 0, sizeof M.jpeg);

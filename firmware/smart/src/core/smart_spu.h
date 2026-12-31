@@ -98,7 +98,7 @@ static void spu_ctrl_write(Spu *s, int off, uint16_t d)
     case SC_ENVCLK0: case SC_ENVCLK1: { old = s->ctrl[off]; s->ctrl[off] = d; int base = off == SC_ENVCLK0 ? 0 : 8;
         for (int k = 0; k < 4; k++) if ((old ^ d) & (0xf << (k << 2))) s->envclk_frame[k + base] = spu_envclk_counts[spu_envclk(s, k + base)]; break; }
     case SC_ENVCLK0H: case SC_ENVCLK1H: { old = s->ctrl[off]; s->ctrl[off] = d; int base = off == SC_ENVCLK0H ? 0 : 8;
-        for (int k = 0; k < 4; k++) if ((old ^ d) & (0xf << (k << 2))) s->envclk_frame[k + base + 4] = spu_envclk_counts[spu_envclk(s, k + base)]; break; }
+        for (int k = 0; k < 4; k++) if ((old ^ d) & (0xf << (k << 2))) s->envclk_frame[k + base + 4] = spu_envclk_counts[spu_envclk(s, k + base + 4)]; break; }
     case SC_RAMPDOWN: old = s->ctrl[off]; s->ctrl[off] = d & s->ctrl[SC_STATUS];
         for (int ch = 0; ch < 16; ch++) { uint16_t m = 1u << ch; if (((old ^ s->ctrl[off]) & m) && (d & m)) s->rampdown_frame[ch] = spu_rampdown_counts[P(s, ch, 3) & 7]; }
         break;
@@ -238,6 +238,79 @@ static inline void spu_final(Spu *s, int lt, int rt, int *l, int *r)
     switch ((s->ctrl[SC_CONTROL] & 0xc0) >> 6) { case 0: lt >>= 4; rt >>= 4; break; default: lt >>= 2; rt >>= 2; break; }
     *l = (int16_t)((lt * (int16_t)s->ctrl[SC_MAINVOL]) >> 7); *r = (int16_t)((rt * (int16_t)s->ctrl[SC_MAINVOL]) >> 7);
 }
+/* ---- the sound in blocks: SPU_BLOCK samples of 70312.5 Hz at a time, channel by channel. While the game plays a sound, one channel moves (its samples, 12 kHz) and a dozen
+ * stand still at a constant value; going through all sixteen for every sample took a third of the board's emulation core. In a block a channel that stands still is one
+ * number, and one that moves is a short loop between two ticks of its envelope. Bit-exact with spu_sample() below, called n times. A block is 0.9 ms: smaller ones (a sample at
+ * every pass of the event loop, 28,000 a second) cost 10-15% of the board's time even in silence. ---- */
+#define SPU_BLOCK 64
+
+/* n samples of the beat counter */
+static void spu_beat_run(Spu *s, int n)
+{
+    if (s->cur_beat_base == 0 && s->ctrl[SC_BEATBASE] == 0 && !(s->ctrl[SC_BEAT] & 0x3fff) && (!(s->ctrl[SC_BEAT] & SPU_BIE) || (s->ctrl[SC_BEAT] & SPU_BIS))) return;      /* off */
+    while (n > 0) {
+        const int k = s->cur_beat_base > 1 ? s->cur_beat_base : 1;            /* samples until it runs out */
+        if (k > n) { s->cur_beat_base -= (uint16_t)n; return; }
+        n -= k;
+        s->cur_beat_base = s->ctrl[SC_BEATBASE];
+        uint16_t bc = s->ctrl[SC_BEAT] & 0x3fff;
+        if (bc > 0) { bc--; s->ctrl[SC_BEAT] = (s->ctrl[SC_BEAT] & ~0x3fff) | bc; }
+        if (bc == 0 && (s->ctrl[SC_BEAT] & SPU_BIE)) { if (!(s->ctrl[SC_BEAT] & SPU_BIS)) spu_beats++; s->ctrl[SC_BEAT] |= SPU_BIS; }
+    }
+}
+/* n samples of a channel that moves, with its envelope standing still: how many it played (fewer than n: it stopped) */
+static int spu_move_run(Spu *s, int ch, int n, int32_t *lt, int32_t *rt)
+{
+    const uint32_t rate = s->rate_fp[ch]; uint32_t acc = s->accum_fp[ch];
+    const int smooth = !(s->ctrl[SC_CONTROL] & 0x200); const int32_t edd = spu_edd(s, ch);
+    const int vol = R(s, ch, 3) & 0x7f, pan = (R(s, ch, 3) & 0x7f00) >> 8;
+    const int32_t pl = (int16_t)(pan < 0x40 ? 0x7f * vol : (0x7f - pan) * 2 * vol), pr = (int16_t)(pan < 0x40 ? pan * 2 * vol : 0x7f * vol);
+    int32_t cur = (int16_t)(R(s, ch, 0xb) ^ 0x8000), prev = (int16_t)(R(s, ch, 9) ^ 0x8000);
+    for (int i = 0; i < n; i++) {
+        acc += rate;
+        if (acc >> 16) {
+            s->accum_fp[ch] = acc - rate;                                     /* (spu_advance adds it itself) */
+            if (!spu_advance(s, ch)) return i;
+            acc = s->accum_fp[ch]; cur = (int16_t)(R(s, ch, 0xb) ^ 0x8000); prev = (int16_t)(R(s, ch, 9) ^ 0x8000);
+        }
+        int32_t smp = cur;
+        if (smooth) { const int32_t lerp = (int32_t)(acc >> 8); smp = ((cur * lerp) >> 8) + ((prev * (0x100 - lerp)) >> 8); }
+        smp = (int16_t)((smp * edd) >> 7);
+        lt[i] += (smp * pl) >> 14; rt[i] += (smp * pr) >> 14;
+    }
+    s->accum_fp[ch] = acc;
+    return n;
+}
+/* n (up to SPU_BLOCK) samples, not yet through the main volume: lt / rt */
+static void spu_block(Spu *s, int n, int32_t *lt, int32_t *rt)
+{
+    int32_t still_l = 0, still_r = 0;                                         /* the channels that stand still through the whole block */
+    spu_beat_run(s, n);
+    memset(lt, 0, (size_t)n * sizeof *lt); memset(rt, 0, (size_t)n * sizeof *rt);
+    for (int ch = 0; ch < 16; ch++) {
+        const uint16_t m = 1u << ch;
+        for (int i = 0; i < n && (s->ctrl[SC_STATUS] & m); ) {
+            const int ramp = (s->ctrl[SC_RAMPDOWN] & m) != 0;
+            uint32_t *count = ramp ? &s->rampdown_frame[ch] : !(s->ctrl[SC_ENVMODE] & m) ? &s->envclk_frame[ch] : 0;
+            int k = n - i, tick = 0;                                          /* until the end of the block, or until the envelope's next tick (it comes behind the sample that counts it down) */
+            if (count) { const uint32_t c = *count > 1 ? *count : 1; if (c <= (uint32_t)k) { k = (int)c; tick = 1; } }
+            if (s->rate_fp[ch] == 0) {
+                if (!(s->mix_valid & m)) { s->mix_l[ch] = s->mix_r[ch] = 0; spu_mix_ch(s, ch, &s->mix_l[ch], &s->mix_r[ch]); s->mix_valid |= m; }
+                const int32_t l = s->mix_l[ch], r = s->mix_r[ch];
+                if (k == n) { still_l += l; still_r += r; }
+                else if (l | r) for (int j = i; j < i + k; j++) { lt[j] += l; rt[j] += r; }
+            } else {
+                const int played = spu_move_run(s, ch, k, lt + i, rt + i);
+                if (played < k) { if (count) *count = *count > (uint32_t)played ? *count - (uint32_t)played : 0; break; }
+            }
+            if (count) *count = *count > (uint32_t)k ? *count - (uint32_t)k : 0;
+            if (tick) { if (ramp) spu_rampdown_tick(s, ch); else { spu_env_tick(s, ch); s->envclk_frame[ch] = spu_envclk_counts[spu_envclk(s, ch)]; } s->mix_valid &= ~m; }
+            i += k;
+        }
+    }
+    if (still_l | still_r) for (int i = 0; i < n; i++) { lt[i] += still_l; rt[i] += still_r; }
+}
+#if defined(SMART_SPU_REFERENCE) || !defined(SM_NO_MAIN)                       /* the PC's checks (tools/smart) */
 /* one output sample (70312.5 Hz): advances the beat counter, every playing channel and returns stereo in l/r (16-bit scale) */
 static void spu_sample(Spu *s, int *l, int *r)
 {
@@ -265,36 +338,7 @@ static void spu_sample(Spu *s, int *l, int *r)
     }
     spu_final(s, lt, rt, l, r);
 }
-/* Quiet stretch: every playing channel stands still (phase rate 0) and nothing ticks for a while, so the next samples are all the same. Skips up to maxn of them in one go (advancing
- * the envelope / ramp / beat counters by the skipped amount) and returns how many (0 = no, do a normal sample); l / r = the constant output. Bit-exact with calling spu_sample that often. */
-static int spu_quiet_run(Spu *s, int maxn, int *l, int *r)
-{
-    int k = maxn;
-    if (s->cur_beat_base > 0) { if (s->cur_beat_base - 1 < k) k = s->cur_beat_base - 1; }
-    else if (s->ctrl[SC_BEATBASE] != 0 || (s->ctrl[SC_BEAT] & 0x3fff) != 0 || ((s->ctrl[SC_BEAT] & SPU_BIE) && !(s->ctrl[SC_BEAT] & SPU_BIS))) return 0;      /* the beat counter would count / raise its flag */
-    if (k <= 0) return 0;
-    uint16_t st = s->ctrl[SC_STATUS];
-    for (int ch = 0; ch < 16 && k > 0; ch++) {
-        if (!(st & (1u << ch))) continue;
-        if (s->rate_fp[ch] != 0) return 0;
-        uint16_t m = 1u << ch; int c;
-        if (s->ctrl[SC_RAMPDOWN] & m) c = s->rampdown_frame[ch];
-        else if (!(s->ctrl[SC_ENVMODE] & m)) c = s->envclk_frame[ch];
-        else continue;
-        if (c - 1 < k) k = c - 1;
-    }
-    if (k <= 0) return 0;
-    int lt = 0, rt = 0;
-    for (int ch = 0; ch < 16; ch++) {
-        if (!(st & (1u << ch))) continue;
-        spu_mix_ch(s, ch, &lt, &rt);
-        uint16_t m = 1u << ch;
-        if (s->ctrl[SC_RAMPDOWN] & m) s->rampdown_frame[ch] -= k; else if (!(s->ctrl[SC_ENVMODE] & m)) s->envclk_frame[ch] -= k;
-    }
-    if (s->cur_beat_base > 0) s->cur_beat_base -= k;
-    spu_final(s, lt, rt, l, r);
-    return k;
-}
+#endif
 #undef R
 #undef P
 #endif

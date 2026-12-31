@@ -28,9 +28,11 @@ static const uint8_t PULLUP[4] = { 0, 0, 0, 6 };   /* the brick file: port D pul
 #define FV 0x40
 #define FN 0x80
 
+ConIr *v3_ir;
 static uint8_t port_read(const V3 *t, int p)
 {
     uint8_t in1 = t->pin1[p] | (p == PA ? t->keys : 0);
+    if (p == PB && v3_ir && conir_read(v3_ir, t->cycles)) in1 |= 4;
     return (uint8_t)((~t->pdir[p] & (in1 | (PULLUP[p] & ~t->pin0[p]))) | (t->pdir[p] & t->platch[p] & (PULLUP[p] | ~t->pattr[p])));
 }
 static uint8_t bexp(uint8_t v) { return (uint8_t)(((v & 1) * 3) | ((v & 2) * 6) | ((v & 4) * 12) | ((v & 8) * 24)); }
@@ -122,6 +124,7 @@ static uint8_t io_read(V3 *t, uint8_t r)
     }
     return 0;
 }
+static void ir_pin(V3 *t) { if (v3_ir) conir_pin(v3_ir, t->cycles, port_read(t, PC_) & 4); }
 static void io_write_reg(V3 *t, uint8_t r, uint8_t v);
 static int32_t next_event(const V3 *t);
 static void io_write(V3 *t, uint8_t r, uint8_t v)
@@ -140,7 +143,7 @@ static void io_write_reg(V3 *t, uint8_t r, uint8_t v)
     case 0x0E: t->clk32k = v & 0x80; break;
     case 0x06: t->pattr[PA] = v; break; case 0x07: t->pdir[PA] = v; break; case 0x08: t->platch[PA] = v; break;
     case 0x28: t->pattr[PB] = bexp(v); break; case 0x29: t->pdir[PB] = bexp(v); break; case 0x0A: t->platch[PB] = v; break;
-    case 0x2A: t->pattr[PC_] = v; break; case 0x2B: t->pdir[PC_] = v; break; case 0x0B: t->platch[PC_] = v; break;
+    case 0x2A: t->pattr[PC_] = v; ir_pin(t); break; case 0x2B: t->pdir[PC_] = v; ir_pin(t); break; case 0x0B: t->platch[PC_] = v; ir_pin(t); break;
     case 0x2C: t->pattr[PD] = v & 0x3F; ee_port(t); break;
     case 0x2D: t->pdir[PD] = v & 0x3F; ee_port(t); break;
     case 0x09: t->platch[PD] = v & 0x3F; ee_port(t); break;

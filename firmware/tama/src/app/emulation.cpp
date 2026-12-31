@@ -19,6 +19,8 @@
 #include "game.h"
 #include "link.h"
 #include "meets.h"
+#include "fouru_link.h"
+#include "mix_link.h"
 #include "menus.h"
 #include "petting.h"
 #include "romcard.h"
@@ -36,15 +38,21 @@ static bool calendarOffBoardTime();
 constexpr uint64_t SLICE_US = 8000;         // the emulation runs in slices of at most this much wall time
 constexpr uint32_t TICK_CYCLES = 1024;      // CPU cycles between peripheral ticks
 constexpr uint32_t TICK_CYCLES_LINK = 256;  // ... while an IR link moves data (the bit timing breaks at 1024)
-constexpr int STEPS_PER_TIME_CHECK = 64;
+constexpr uint32_t WORK_PER_TIME_CHECK = 2048;  // instructions run between two looks at the clock ...
+constexpr uint32_t WORK_OF_IDLE_TICK = 32;      // ... a tick the game sleeps through counts for this many ...
+constexpr uint32_t WORK_OF_ONE_STEP = 4;        // ... and an instruction that runs on its own for this many
 constexpr double RESYNC_LAG_S = 0.5;        // further behind than this: drop the lag
 constexpr double LINK_RESYNC_LAG_S = 0.06;  // ... or this far while a link window is open but no data moves
 constexpr uint64_t INPUT_POLL_US = 12000;
 constexpr uint64_t RENDER_INTERVAL_US = 33000;
+constexpr uint64_t PICTURE_WAIT_US = 60000;   // a picture the game is still writing is waited for this much longer at most ...
+constexpr uint64_t PICTURE_PAUSE_US = 10000;  // ... and only while more of it keeps coming
 constexpr uint64_t PUSH_WAIT_SLICE_US = 2000;  // the game's turns while the rest of a pass waits for the panel
 constexpr uint32_t ROM_WRITE_QUIET_MS =
     2000;  // game saves go to the card once its flash writes have been quiet this long
 constexpr uint32_t SNAPSHOT_INTERVAL_MS = 300000;
+constexpr double SAVE_BEHIND_S = 0.03;       // a save's next piece waits until the game is no further behind than this ...
+constexpr uint32_t SAVE_CATCH_UP_MS = 500;   // ... or this long
 constexpr uint32_t STATS_INTERVAL_MS = 5000;
 constexpr uint32_t RADIO_IDLE_OFF_MS = 45000;  // radio off once the game has been out of the IR code this long
 constexpr uint32_t ATTENTION_WAKE_GAP_MS = 20000;
@@ -58,9 +66,12 @@ static IdleDet idleDetector;
 static inline bool idleDetectorOn() {
   return game.isIdlFamily || E->l27.on;
 }
-static uint64_t stepsRun = 0, tickUs = 0, emuUs = 0, inputUs = 0, renderUs = 0, maxLoopGapUs = 0;
+static uint64_t stepsRun = 0, tickWork = 0 /* CPU cycles */, quietTicks = 0, emuUs = 0, inputUs = 0, renderUs = 0, maxLoopGapUs = 0;
 static uint64_t fastForwards = 0, linkHolds = 0;
 static uint32_t renderMaxUs = 0;
+static uint64_t tickMicros() {
+  return tickWork / getCpuFrequencyMhz();
+}
 static uint32_t queuedCall = 0, queuedCallArgument = 0;
 static bool linkTrace = false;
 
@@ -169,16 +180,18 @@ static void applyLinkTolerances() {
 }
 
 // The radio is off once the game has been out of the IR code for a while (the contest re-enters it about 19 s after the
-// exchange, so a shorter delay would cause a restart hitch mid-game).
+// exchange, so a shorter delay would cause a restart hitch mid-game). The core is asked, as a P's that goes visiting only listens until its
+// friend calls: by its registers alone it seemed idle, and for the last seconds of the wait the radio went off and on. And the time counts
+// from when the radio came on: with what was left from before, it went off again at once at the start of a link.
 static void stopRadioWhenIdle(uint32_t ms) {
   static uint32_t idleSince = 0;
-  const bool wanted = (E->ir_active_at > 0.0 && E->emu_secs - E->ir_active_at < 5.0) || linkTrafficPending() ||
-                      (E->link && link_data_pending(E->link));
-  if (wanted)
+  const bool wanted = periph_link_wanted(E) || linkTrafficPending() || (E->link && link_data_pending(E->link)) ||
+                      mixLinkHasRadio() || fouruLinkHasRadio();  // an m!x's and a 4U's link keep their own time (mix_link.cpp, fouru_link.cpp)
+  if (wanted || !linkRadioUp())
     idleSince = 0;
   else if (!idleSince)
     idleSince = ms;
-  if (linkRadioUp() && idleSince && ms - idleSince > RADIO_IDLE_OFF_MS)
+  if (idleSince && ms - idleSince > RADIO_IDLE_OFF_MS && linkMode() == LINK_ESPNOW)
     linkRadioStop();
 }
 
@@ -206,12 +219,12 @@ static void traceLink(uint32_t ms) {
       lkprof_cyc[0] / window, (unsigned long)lkprof_n[0], lkprof_cyc[1] / window, (unsigned long)lkprof_n[1],
       lkprof_cyc[2] / window, (unsigned long)lkprof_n[2], lkprof_cyc[3] / window, lkprof_cyc[4] / window,
       (unsigned long)lkprof_n[4], lkprof_n[4] ? lkprof_cyc[4] / 240.0f / lkprof_n[4] : 0.0f,
-      (float)(tickUs - tickAtLast) / ((ms - last) * 10.0f));
+      (float)(tickMicros() - tickAtLast) / ((ms - last) * 10.0f));
   for (int k = 0; k < 6; k++) {
     lkprof_cyc[k] = 0;
     lkprof_n[k] = 0;
   }
-  tickAtLast = tickUs;
+  tickAtLast = tickMicros();
   last = ms;
   holds = linkHolds;
   out = lc.recordsOut;
@@ -292,24 +305,114 @@ static uint32_t idleTimerAddress() {
   return address;
 }
 
-// One peripheral tick: timers, RTC, keys, idle detection, polling-loop skipping.
+// ---- a peripheral tick ----
+static bool inWaitLoop = false;  // the last tick found the CPU in one of the wait loops of spinwait.cpp
+
+// ---- flat out ----
+// These games run at one cycle an instruction, eight to ten times what the chip gets from its flash. Nothing shows it as long as the CPU halts
+// when its work is done, and on every normal screen it does so within 80,000 instructions (all screens of the P's and the 4U on the PC, 24
+// December). But a program that does not pause asks for up to 18 million instructions a second then, which neither the toy nor this board can
+// do: the game's clock fell behind the board's and its sound with it. And some download games keep time by counting the rounds of such a loop
+// (Lovely Stage of the iD L; NINJARUN, CATCH ME and URATREAT, the games of five virtual pierces of the P's): with a round done in 14
+// microseconds their characters would come and go in 70 ms. So once the CPU has run FLAT_OUT_STEPS instructions without a halt they take what
+// the chip's manual says for its bus and the waits the game has set (tm_chip, core/inc/cpu.h), until it halts again. The timers are looked at
+// a little less often meanwhile: the same number of instructions pass between two looks.
+constexpr uint32_t FLAT_OUT_STEPS = 100000, TICK_CYCLES_FLAT_OUT = 4096;
+static bool flatOutRule = true;  // (off in the PC runs that compare this core with the one before it)
+static bool flatOut = false;
+static uint64_t pausedAt = 0;  // stepsRun when the CPU last halted
+static uint32_t flatOuts = 0;
+
+// Asleep a game goes round a loop of its own at 16 kHz, without halting: that asks for nothing, and a tick of 4096 cycles would be a quarter of a
+// second there, in which a key goes unseen. (The upper half of the number is enough to tell: comparing a double calls a library routine.)
+static bool onSlowClock() {
+  uint32_t high;
+  memcpy(&high, (const uint8_t *)&E->cmu.mclk_hz + 4, sizeof high);
+  return high && high < 0x412E8480u;  // below 1 MHz; 0: not set yet
+}
+
+static void watchFlatOut() {
+  // Not while a link is open: its bits are timed with short ticks and its shortcuts count on one cycle an instruction. (A P's that went flat out
+  // on STANDBY did not hear its friend's answers: "FAILED", every time, 25 December.)
+  const bool pauses = E->halted || idleDetector.mode || lw.open || lw.fast || !game.isIdlFamily || !flatOutRule || onSlowClock();
+  if (pauses)
+    pausedAt = stepsRun;
+  if (flatOut == (stepsRun - pausedAt > FLAT_OUT_STEPS))
+    return;
+  flatOut = !flatOut;
+  flatOuts += flatOut;
+  tm_chip(E, flatOut);
+  cpu_tick_cycles = flatOut ? TICK_CYCLES_FLAT_OUT : lw.fast ? TICK_CYCLES_LINK : TICK_CYCLES;
+}
+
+static inline uint32_t tickLength(uint32_t normal) {
+  return flatOut ? max(normal, TICK_CYCLES_FLAT_OUT) : normal;
+}
+
+// What follows the timers in a tick: keys, idle detection, polling-loop skipping. `ticks`: for how many ticks that passed together.
+static void afterTick(uint32_t ticks) {
+  periph_buttons(E, buttonsForGame());  // latched taps are held for at least one tick
+  const bool idleLoops = idleDetectorOn();
+  if (idleLoops) {
+    if (idleDetector.mode) {  // in an idle loop every one of them is the same
+      idleDetector.ticks_idle += ticks - 1;
+      ticks = 1;
+    }
+    while (ticks--)
+      idle_tick(E, &idleDetector);
+  }
+  // Screen "always on": the firmware never gets to its idle sleep (like the desktop emulator's --stay-awake).
+  if (E->stay_awake) {
+    if (E->dev.has_sleep_flag) {
+      uint8_t *const flag = &E->a0ram[E->dev.sleep_flag - E->dev.a0ram_base];
+      wlog_write(E, flag, 1);
+      *flag = 0;
+    }
+    if (idleTimerAddress())
+      mem_write8(E, idleTimerAddress(), 0);
+  }
+  inWaitLoop = !(idleLoops && idleDetector.mode) && spinwaitSkip(lw.fast);
+  watchFlatOut();
+}
+
+// One peripheral tick: the timers, the RTC, and what follows them.
 static void tickPeripherals(bool *hold) {
-  const uint64_t t = esp_timer_get_time();
+  const uint32_t t = esp_cpu_get_cycle_count();
   periph_tick(E, (uint32_t)(E->cycles - E->last_tick));
   E->last_tick = E->cycles;
-  periph_buttons(E, buttonsForGame());  // latched taps are held for at least one tick
-  if (idleDetectorOn())
-    idle_tick(E, &idleDetector);
-  // Screen "always on": the firmware never gets to its idle sleep (like the desktop emulator's --stay-awake).
-  if (E->stay_awake && E->dev.has_sleep_flag)
-    E->a0ram[E->dev.sleep_flag - E->dev.a0ram_base] = 0;
-  if (E->stay_awake && idleTimerAddress())
-    mem_write8(E, idleTimerAddress(), 0);
-  if (!(idleDetectorOn() && idleDetector.mode))
-    spinwaitSkip(lw.fast);
+  afterTick(1);
+  mixLinkAfterTick();  // an m!x with a link on: its bytes to the radio and from it (mix_link.h)
+  fouruLinkAfterTick();  // a 4U in a transfer with another device's (fouru_link.h)
   if (linkShouldHold())
     *hold = true;
-  tickUs += esp_timer_get_time() - t;
+  tickWork += esp_cpu_get_cycle_count() - t;
+}
+
+// While the CPU stands still (halted, waiting out a native routine's time, in an idle loop, or going round the 4U's polling of its chip) most
+// ticks find nothing to do: up to `most` of them pass in one go (periph_quiet_ticks, core/inc/periph.h). Returns how many did, 0 if the next
+// one has to be a real one.
+static uint32_t passQuietTicks(uint32_t most, uint32_t tickCycles) {
+  if (E->cycles != E->last_tick || inWaitLoop || lw.open)
+    return 0;
+  const bool idleLoop = idleDetectorOn() && idleDetector.mode, polling = !idleLoop && nfcspin_still(E);
+  if (!idleLoop && !polling)
+    most = min(most, cpu_still_ticks(E, tickCycles));
+  if (!most)
+    return 0;
+  const uint32_t t = esp_cpu_get_cycle_count();
+  const uint32_t ticks = periph_quiet_ticks(E, tickCycles, most);
+  if (ticks) {
+    if (polling) {
+      nfcspin.skipped_to = E->cycles;
+      nfcspin.ticks_skipped += ticks;
+    } else if (!idleLoop) {
+      cpu_still_passed(E, ticks * tickCycles);
+    }
+    afterTick(ticks);
+    quietTicks += ticks;
+  }
+  tickWork += esp_cpu_get_cycle_count() - t;
+  return ticks;
 }
 
 // While its reader listens (a TOUCH screen, a bingo or gashapon card, a store point) the 4U polls its NFC chip non-stop at 30 MHz: 23 million
@@ -719,14 +822,67 @@ void emulationCycleFlashWrites() {
   Serial.printf("[emu] flash writes: %s\n", flashMode == 1 ? "native" : flashMode == 2 ? "verify" : "off");
 }
 
+// ---- running the game's code ------------------------------------------------------------------------------------------------
+// Most instructions run back to back in cpu_run (core/inc/run.h). At the addresses on its watch list something has to look first (the
+// skips above, the native routines, the idle detector): there the one instruction goes through stepOnce, with all of it around it.
+
+static void makeWatchList() {
+  cpu_watch_clear();
+  cpu_watch_native(E);
+  if (psspin_enabled) {
+    for (const PsSpinLoop &l : psspin_loops)
+      cpu_watch_add(l.head);
+  }
+  if (nfcspin.enabled) {
+    cpu_watch_add(nfcspin.wait_pc);
+    for (int i = 0; i < nfcspin.head_count; i++)
+      cpu_watch_add(nfcspin.heads[i]);
+    for (int i = 0; i < nfcspin.delay_count; i++)
+      cpu_watch_add(nfcspin.delays[i]);
+  }
+  cpu_watch_add(recsearch.pc);
+  cpu_watch_add(flashOnePc);
+  cpu_watch_add(flashBlockPc);
+  for (int i = 0; i < loopCount; i++)
+    cpu_watch_add(loops[i].head);
+  if (E->dev.bingo_open_pc) {
+    cpu_watch_add(E->dev.bingo_open_pc);
+    cpu_watch_add(E->dev.bingo_done_pc[0]);
+    cpu_watch_add(E->dev.bingo_done_pc[1]);
+  }
+}
+
+// The list is made again when something on it has been found, switched on or off, or has moved.
+static void keepWatchList() {
+  static uint32_t madeFor = 0;
+  const uint32_t now = (cpu_watch_native_key(E) * 31u + flashOnePc * 3u + flashBlockPc * 5u + recsearch.pc * 7u) ^
+                       ((uint32_t)loopCount << 28 | (uint32_t)(psspin_enabled != 0) << 27 | (uint32_t)(nfcspin.enabled != 0) << 26 | 1u);
+  if (now == madeFor)
+    return;
+  madeFor = now;
+  makeWatchList();
+}
+
+static void afterStep() {  // the CPU has arrived at an address
+  nfcspin_delay(E);
+  if (E->pc == recsearch.pc || recsearch.verify.active)
+    recsearch_step(E, tickLength(lw.fast ? TICK_CYCLES_LINK : TICK_CYCLES));
+  if (E->pc == flashOnePc || E->pc == flashBlockPc || flashVerify.active) {
+    stepFlashRoutines();
+    keepWatchList();  // it may have found a loop that calls it
+  }
+  if (loopCount && atFlashLoop())
+    stepFlashLoops();
+}
+
 static void stepOnce(bool traced) {
   if (idleDetectorOn() && idleDetector.mode) {  // idle loop: advance whole ticks without executing
-    E->cycles = E->last_tick + 1024;
+    E->cycles = E->last_tick + tickLength(TICK_CYCLES);
     return;
   }
-  if (psspin_step(E, 1024))  // the English P's link wait loops: the rest of the tick passes (core/psspin.h)
+  if (psspin_step(E, tickLength(TICK_CYCLES)))  // the English P's link wait loops: the rest of the tick passes (core/psspin.h)
     return;
-  if (nfcspin_step(E, TICK_CYCLES))  // the 4U's NFC polling loop went round and changed nothing: the rest of the tick passes (core/nfcspin.h)
+  if (nfcspin_step(E, tickLength(TICK_CYCLES)))  // the 4U's NFC polling loop went round and changed nothing: the rest of the tick passes (core/nfcspin.h)
     return;
   if (idleDetectorOn() && idleDetector.armed && E->pc == idleDetector.cand_pc)
     idle_visit(E, &idleDetector);
@@ -744,13 +900,31 @@ static void stepOnce(bool traced) {
     if (lw.fast && linkff_step(E))
       fastForwards++;
   }
-  nfcspin_delay(E);
-  if (E->pc == recsearch.pc || recsearch.verify.active)
-    recsearch_step(E, lw.fast ? TICK_CYCLES_LINK : TICK_CYCLES);
-  if (E->pc == flashOnePc || E->pc == flashBlockPc || flashVerify.active)
-    stepFlashRoutines();
-  if (loopCount && atFlashLoop())
-    stepFlashLoops();
+  afterStep();
+}
+
+// The game's next instructions, up to a peripheral tick at most. Returns how much work it was (see WORK_PER_TIME_CHECK).
+static uint32_t runSome(uint32_t tickCycles) {
+  cpu_watch_candidate(idleDetectorOn() && idleDetector.armed ? idleDetector.cand_pc : 1);
+  bool together = !lw.fast && !linkTrace && !(idleDetectorOn() && idleDetector.mode) && !recsearch.verify.active && !flashVerify.active &&
+                  !loopVerify.active && cpu_can_run(E) && !cpu_watched(E->pc);
+  if (together && nfcspin.enabled) {  // is a round of an NFC polling loop being watched? Then leaving the driver, or the loop's function, ends it
+    const bool round = nfcspin.at && !nfcspin.in_irq;
+    if (round && (E->pc - nfcspin.lo >= NFCSPIN_SEARCH_BYTES || E->sp > nfcspin.shot->sp))
+      together = false;
+    else
+      cpu_guard(round ? nfcspin.lo : 0, round ? NFCSPIN_SEARCH_BYTES : 0xFFFFFFFFu, round ? nfcspin.shot->sp : 0xFFFFFFFFu);
+  }
+  if (together) {
+    const uint32_t ran = cpu_run(E, (uint32_t)E->last_tick + tickCycles);
+    stepsRun += ran;
+    afterStep();
+    return ran;
+  }
+  stepsRun++;
+  stepOnce(linkTrace);
+  keepWatchList();
+  return WORK_OF_ONE_STEP;
 }
 
 // The m!x, for a key's redraw that passes in a fraction of the toy's time (mixdraw.h, mix_try): how far the game's clock is behind
@@ -766,26 +940,49 @@ static void runCpu(double wall, uint32_t tickCycles, uint64_t sliceEnd) {
   bool hold = linkShouldHold();  // check BEFORE running: a held board must not run even one tick per loop() call
   if (lw.fast)
     tickCycles = TICK_CYCLES_LINK;  // switched on below by an earlier call in this pass
+  cpu_tick_cycles = tickLength(tickCycles);
+  const float ticksPerSecond = (float)(E->cmu.mclk_hz > 0 ? E->cmu.mclk_hz : E->dev.osc3_hz) / tickCycles;
+  keepWatchList();
+  cpu_window_reset();
   while (!E->stopped && E->emu_secs < wall && !hold) {
-    for (int i = 0; i < STEPS_PER_TIME_CHECK; i++) {
+    static uint32_t sampleIn = 0;
+    // A link that has to wait for the other side stops here at once: a game that waits for an answer passes a tick with a step or two, and
+    // running on to the next look at the clock (up to 28 ms of game time) lost every answer that took its time (25 December, two friends).
+    for (uint32_t work = 0; work < WORK_PER_TIME_CHECK && !hold;) {
       // The fast IR ticks from the step a pulse starts, not from the next pass: lw.fast is worked out once per pass, which on
       // the link screen (0.2x) is milliseconds of game time, and the starter's first pulse came out at the slow tick, 1.6 ms
       // instead of 0.45. Its game dropped the message and tried again 0.3 s later, for ever (2026-11-20). Stays on until the
       // next pass decides.
       if (!lw.fast && E->link && (E->irg_tx_burst || E->irg_rx_have)) {
         lw.fast = true;
-        tickCycles = TICK_CYCLES_LINK;
+        cpu_tick_cycles = tickCycles = TICK_CYCLES_LINK;
+      }
+      if (E->cycles == E->last_tick && !lw.fast) {  // right after a tick: does the CPU stand still for more of them, up to the board's time?
+        const float behind = (float)(wall - E->emu_secs);
+        if (behind <= 0)
+          break;
+        if (passQuietTicks((uint32_t)(behind * ticksPerSecond) + 1, tickCycles)) {
+          work += WORK_OF_IDLE_TICK;
+          continue;
+        }
       }
       const bool wasHalted = E->halted;
       if (wasHalted) {
         E->cycles += periph_halt_cycles(E, tickCycles) - 16;  // idle: wake checks only need to happen once per tick (the m!x: per event)
+        stepOnce(linkTrace);
+        work += WORK_OF_IDLE_TICK;
       } else {
-        stepsRun++;
-        if ((stepsRun & 63) == 0)
+        const uint32_t did = idleDetectorOn() && idleDetector.mode ? WORK_OF_IDLE_TICK : 0;
+        const uint32_t ran = runSome(tickLength(tickCycles));
+        work += did ? did : ran;
+        if (sampleIn <= ran) {
           samplePc();
+          sampleIn = 256;
+        } else {
+          sampleIn -= ran;
+        }
       }
-      stepOnce(linkTrace);
-      if (E->cycles - E->last_tick >= tickCycles)
+      if (E->cycles - E->last_tick >= tickLength(tickCycles))
         tickPeripherals(&hold);
       // A halted m!x passes up to 3.9 ms a step (periph_halt_cycles), and 64 of those went by before the clock was looked at: the game
       // ran up to 250 ms ahead of the board and then stood still, so a key waited that long to be seen (median 147 ms from the key
@@ -893,9 +1090,12 @@ static void followGameBacklight() {
   }
 }
 
+static uint32_t lastKeyMs = 0;
+
 static void pollKeys(uint64_t nowUs) {
   uint8_t pressed;
   if (buttonsPoll(&pressed)) {
+    lastKeyMs = millis();
     Serial.print("[btn] mask=");
     Serial.println(buttonsHeld());
     eventLogKeys(buttonsHeld());
@@ -906,23 +1106,40 @@ static void pollKeys(uint64_t nowUs) {
 }
 
 // Game saves: the firmware's flash writes go to the card once they have been quiet for a while; the whole state is
-// saved every five minutes.
+// saved every five minutes. Each step of either stops the game for a moment (a page to the card 10-200 ms, a flash sector about 45), so
+// they wait for a moment without a sound and without a key, as the other games' saves do (audio.h), and for the end of a link: the
+// friends' clocks go on while this one stands. But not longer than two minutes.
+// One piece at a time: the next waits until the game has caught up with the last. Back to back they left it 8 ms between two pages, so on
+// a page that keeps the chip busy by itself (the 4U's TOUCH!) it fell up to 2 s behind and a tune that began just then came in pieces.
 static void saveWhenDue(uint32_t ms) {
   static uint64_t lastFlashOps = 0;
-  static uint32_t lastFlashChangeMs = 0, lastSnapshotMs = 0;
+  static uint32_t lastFlashChangeMs = 0, lastSnapshotMs = 0, lastPieceMs = 0;
+  const auto caughtUp = [&] {
+    return (esp_timer_get_time() - emuT0Us) / 1e6 - E->emu_secs < SAVE_BEHIND_S || millis() - lastPieceMs > SAVE_CATCH_UP_MS;
+  };
+  const bool quiet = audioQuietMs() >= CARD_WRITE_QUIET_MS && !audioBusy() && !buttonsHeld() && !lw.open &&
+                     millis() - lastKeyMs >= CARD_WRITE_QUIET_MS;
   const uint64_t ops = E->flash_programs + E->flash_erases;
   if (ops != lastFlashOps) {
     lastFlashOps = ops;
     lastFlashChangeMs = ms;
-  } else if (ms - lastFlashChangeMs > ROM_WRITE_QUIET_MS) {
-    romPersistStep();
+  } else if (ms - lastFlashChangeMs > (quiet ? ROM_WRITE_QUIET_MS : CARD_WRITE_GIVE_UP_MS) && caughtUp()) {
+    if (romPersistStep())
+      lastPieceMs = millis();
   }
-  snapshotStep();
-  if (ms - lastSnapshotMs > SNAPSHOT_INTERVAL_MS) {
+  const uint32_t since = ms - lastSnapshotMs;
+  if (snapshotBusy()) {
+    if (!snapshotMayWait() || ((quiet || since > CARD_WRITE_GIVE_UP_MS) && caughtUp())) {
+      snapshotStep();
+      lastPieceMs = millis();
+    }
+  } else if (since > SNAPSHOT_INTERVAL_MS && (quiet || since > SNAPSHOT_INTERVAL_MS + CARD_WRITE_GIVE_UP_MS)) {
     lastSnapshotMs = ms;
     snapshotBegin();
   }
 }
+
+static uint32_t halfPainted = 0;  // pictures taken half painted: the game was longer at one than PICTURE_WAIT_US
 
 static void printStats(uint32_t ms, uint64_t nowUs) {
   static uint32_t lastMs = 0;
@@ -936,12 +1153,14 @@ static void printStats(uint32_t ms, uint64_t nowUs) {
       "[stat] emu %.2fs per wall %.2fs  %.2f Minstr/s  time%%: emu %.0f (tick %.0f) touch %.0f render %.0f  pc=%08x "
       "halted=%d maxgap=%ums%s\n",
       E->emu_secs - statStartEmu, dt, (stepsRun - lastSteps) / dt / 1e6, 100.0 * (emuUs - lastEmu) / (dt * 1e6),
-      100.0 * (tickUs - lastTick) / (dt * 1e6), 100.0 * (inputUs - lastInput) / (dt * 1e6),
+      100.0 * (tickMicros() - lastTick) / (dt * 1e6), 100.0 * (inputUs - lastInput) / (dt * 1e6),
       100.0 * (renderUs - lastRender) / (dt * 1e6), (unsigned)E->pc, E->halted, (unsigned)(maxLoopGapUs / 1000),
       E->stopped ? " STOPPED" : "");
   Serial.printf("   idle visits=%u hits=%u idleticks=%u\n", (unsigned)idleDetector.visits, (unsigned)idleDetector.hits,
                 (unsigned)idleDetector.ticks_idle);
   idleDetector.visits = idleDetector.hits = idleDetector.ticks_idle = 0;
+  displayPrintPictures(halfPainted);
+  halfPainted = 0;
   if (E->hle == 3) {
     static uint32_t lc, lp, lw, lu, lq, lfn, lfi;
     uint32_t c, p, w, u, q, plain, fn, fi;
@@ -984,7 +1203,7 @@ static void printStats(uint32_t ms, uint64_t nowUs) {
   if (E->stopped)
     Serial.println(E->stop_reason);
   lastSteps = stepsRun;
-  lastTick = tickUs;
+  lastTick = tickMicros();
   statStartUs = nowUs;
   statStartEmu = E->emu_secs;
   lastMs = ms;
@@ -996,6 +1215,19 @@ static void noteGameTurn(uint64_t nowUs) {
   if (last && nowUs - last > maxLoopGapUs)
     maxLoopGapUs = nowUs - last;
   last = nowUs;
+}
+
+// The game is halfway through writing a picture: the next pixel is not its window's first one. The P's and the iD L take 20 ms for the
+// play area and the Hexagontchi 34, and a picture taken then stood on the panel with a cut across it until the next one: one new picture
+// in six, on the Hexagontchi one in three (measured on the PC, 28 December).
+static bool pictureHalfWritten(uint64_t nowUs) {
+  static uint64_t written = 0, lastUs = 0;
+  const Lcd &lcd = E->lcd;
+  if (lcd.ramwr_bytes != written) {
+    written = lcd.ramwr_bytes;
+    lastUs = nowUs;
+  }
+  return lcd.cmd == 0x2C && (lcd.cx != lcd.xs || lcd.cy != lcd.ys) && nowUs - lastUs < PICTURE_PAUSE_US;
 }
 
 void emulationLoop() {
@@ -1015,15 +1247,20 @@ void emulationLoop() {
     wall = E->emu_secs;
   }
   applyLinkTolerances();
+  mixLinkTick(millis());  // the m!x's infrared port: radio on while the game uses it (mix_link.h)
+  fouruLinkTick(millis());  // the 4U's NFC chip: radio on from its connection menu and while two toys talk (fouru_link.h)
   linkRadioTick();
   stopRadioWhenIdle(millis());
   traceLink(millis());
 
   // The picture goes to the panel on the other core while the game runs on (display.cpp). Nothing else may draw until it is out, so
-  // the rest of this pass (keys, menus, the battery meter, the console) waits for it; the game does not. With a link window open
-  // the game is not run past what this pass was allowed.
-  if (nowUs - lastRenderUs > RENDER_INTERVAL_US) {
+  // the rest of this pass (keys, menus, the battery meter, the console) waits for it; the game does not. With a link window open over
+  // the radio the game is not run past what this pass was allowed: the radio has its turn once a pass. Over USB it goes on, or the two
+  // would wait for each other through every picture.
+  const bool halfWritten = pictureHalfWritten(nowUs);
+  if (nowUs - lastRenderUs > RENDER_INTERVAL_US + (halfWritten ? PICTURE_WAIT_US : 0)) {
     lastRenderUs = nowUs;
+    halfPainted += halfWritten;
     displayPushStart(pettingNeedsFullRedraw());
   }
   const uint32_t tickCycles = lw.fast ? TICK_CYCLES_LINK : TICK_CYCLES;
@@ -1036,6 +1273,8 @@ void emulationLoop() {
     if (!E->stopped && before < wallNow)
       runCpu(wallNow, tickCycles, t + PUSH_WAIT_SLICE_US);
     if (E->emu_secs == before) {  // caught up, or held for the link partner: nothing to run
+      mixLinkWhileWaiting();  // an m!x that waits for the other toy's answer gets it now, not after the picture
+      fouruLinkWhileWaiting();
       delay(1);
       waitedUs += esp_timer_get_time() - t;
     }
@@ -1167,6 +1406,8 @@ void emulationBegin() {
   E->link = NULL;
   link_reset(&E->auto_link_storage);
   link_clock = emuClockUs;
+  mixLinkAttach();
+  fouruLinkAttach();
   if (game.isTamago || game.isE0c6) {  // no Epson core, no infrared link: only the panel settings
     gameApplyConfig();
     return;
@@ -1225,6 +1466,9 @@ void emulationQueueCall(uint32_t function, uint32_t argument) {
 }
 bool emulationCallPending() {
   return queuedCall != 0;
+}
+bool emulationLinkOpen() {
+  return lw.open;
 }
 
 // ==== serial diagnostics ==============================================================================================
@@ -1308,6 +1552,8 @@ void emulationPrintLinkReport() {
                 (unsigned long)irg_late_max_us, (unsigned long)irg_late_span, (unsigned long)irg_late_pc,
                 (unsigned long)irg_late_hz);
   Serial.println();
+  mixLinkReport();
+  fouruLinkReport();
   if (E->link) {
     char text[400];
     link_elastic_dbg(E->link, text, sizeof text);

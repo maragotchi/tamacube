@@ -35,6 +35,9 @@ struct UnspCore {
     uint8_t  hookmask[256];           /* hook filter: low address byte ... */
     uint8_t  hookhi[256];             /* ... and ((a >> 8) ^ (a >> 16)) & 0xff: both must be set (hook_add) */
     int      (*hook)(UnspCore *c, uint32_t lpc);                    /* return 1 = the host handled it (skip executing the instruction) */
+    /* the translated code's clock: cycles = tr_end - left. (After "rd": not part of a saved state) */
+    int32_t  left;
+    uint64_t tr_end;
 };
 
 void unsp_reset(UnspCore *c);                                       /* registers cleared, PC = word at vectorbase+7 */

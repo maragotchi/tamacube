@@ -28,13 +28,17 @@
 #include "snapshot.h"
 #include "e0c6.h"
 #include "tamago.h"
+#include "toy_link.h"
 #include "boardtime.h"
 #include "../e0c6/e0c6_glue.h"
 #include "spinwait.h"
+#include "storepoint.h"
 #include "shake.h"
 #include "cardlabel.h"
 #include <TamaBoard.h>
 #include <board_games.h>
+#include <board_mods.h>
+#include <board_serial.h>
 #include "version.h"
 
 constexpr uint8_t BRIDGE_FRAME_START = 0xA5;  // a link record from the PC bridge: A5 5A + 16 bytes
@@ -74,21 +78,11 @@ void consolePrintBootLog() {
 
 // ---- helpers ----------------------------------------------------------------------------------------------------------------
 
-// Sends `size` bytes without overrunning the USB buffer.
-static void writeBinary(const uint8_t *data, size_t size) {
-  for (size_t o = 0; o < size; o += 64) {
-    const size_t chunk = min<size_t>(64, size - o);
-    while ((size_t)Serial.availableForWrite() < chunk)
-      delay(1);
-    Serial.write(data + o, chunk);
-  }
-}
-
 static void sendImage(const char *tag, const uint16_t *pixels, int w, int h) {
   char header[40];
   const int n = snprintf(header, sizeof header, "[%s] %d %d#", tag, w, h);
   Serial.write((const uint8_t *)header, n);
-  writeBinary((const uint8_t *)pixels, (size_t)w * h * 2);
+  boardSerialSend((const uint8_t *)pixels, (size_t)w * h * 2);
 }
 
 // ---- commands valid in every game -------------------------------------------------------------------------------------------
@@ -177,8 +171,11 @@ static void cmdCardMove(int) {
 }
 // A line of a list, sent only once the USB buffer has room for it. The port never waits (tama.ino: TX timeout 0, so a game is not held
 // up with no monitor attached) and drops what does not fit: the game list's lines, printed in one burst, lost three to five in ten on
-// the way to the web page, which then showed only some of the card's games (30 November). Nobody reading: given up after 0.2 s.
+// the way to the web page, which then showed only some of the card's games (30 November). Nobody reading for 0.2 s: the list ends there.
+static bool listRead;
 static void listLine(const char *format, ...) {
+  if (!listRead)
+    return;
   char line[200];
   va_list args;
   va_start(args, format);
@@ -187,9 +184,12 @@ static void listLine(const char *format, ...) {
   const size_t size = n < 0 ? 0 : min<size_t>((size_t)n, sizeof line - 1);
   for (size_t o = 0; o < size; o += 64) {
     const size_t chunk = min<size_t>(64, size - o);
-    const uint32_t since = millis();
-    while ((size_t)Serial.availableForWrite() < chunk && millis() - since < 200)
-      delay(1);
+    for (const uint32_t t0 = millis(); (size_t)Serial.availableForWrite() < chunk; delay(1)) {
+      if (millis() - t0 > 200) {
+        listRead = false;
+        return;
+      }
+    }
     Serial.write((const uint8_t *)line + o, chunk);
   }
 }
@@ -207,6 +207,7 @@ static void cmdRomList(int) {
   Serial.printf("[roms] playing file %s\n", game.path);  // the name above is cut at 23 characters: tools match the file by this
   cardScan();
   Serial.printf("[roms] microSD: %d .bin file(s)\n", cardRomCount);
+  listRead = true;
   for (int i = 0; i < cardRomCount; i++) {
     // the title is for people; "[device]" says what the ROM is (the emulator profile its content matched), for tools: the web page decides
     // by it which pretend Tamagotchi can link (a title like "iD L E" was turned away as not an iD L, 23 November)
@@ -225,6 +226,8 @@ static void cmdRomList(int) {
   cardPrintFiles();
 }
 static void cmdVersion(int) {
+  if (boardSerialPushes)
+    Serial.printf("[usb] the port stopped sending %u times and was started again (board_serial.h)%c", (unsigned)boardSerialPushes, 10);
   Serial.printf("[mem] internal RAM free %u, lowest since start %u%c", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), 10);
 #ifndef TAMA_APP_MEETS
@@ -471,8 +474,10 @@ static void cmdDlcDump(int) {
     return;
   }
   Serial.printf("[dlc] dump %06x %06x\n", (unsigned)DLC_BASE, (unsigned)(DLC_END - DLC_BASE));
-  for (uint32_t o = 0; o < DLC_END - DLC_BASE; o += 4096)
-    writeBinary(rom_ptr(E, DLC_BASE + o), 4096);
+  for (uint32_t o = 0; o < DLC_END - DLC_BASE; o += 4096) {
+    if (!boardSerialSend(rom_ptr(E, DLC_BASE + o), 4096))
+      break;
+  }
   Serial.println();
   Serial.println("[dlc] end");
 }
@@ -529,8 +534,10 @@ static void cmdCardSend(int) {
     crc = esp_rom_crc32_le(crc, buffer, got);
   f.seek(0);
   Serial.printf("[sdget] %u %08x#", (unsigned)f.size(), (unsigned)crc);
-  for (size_t got; (got = f.read(buffer, BUFFER_BYTES)) > 0;)
-    writeBinary(buffer, got);
+  for (size_t got; (got = f.read(buffer, BUFFER_BYTES)) > 0;) {
+    if (!boardSerialSend(buffer, got))
+      break;
+  }
   f.close();
   free(buffer);
   Serial.println();
@@ -541,6 +548,13 @@ static void cmdCardDeleteJpeg(int) {
   path.trim();
   const bool ok = (path.endsWith(".jpg") || (path.startsWith("/dlc") && path.endsWith(".bin"))) && SD.remove(path.c_str());
   Serial.printf("[dlc] delete %s: %s\n", path.c_str(), ok ? "ok" : "not done");
+}
+
+// The web page's Mods tab (TamaBoard's board_mods.h).
+static void cmdMods(int) {
+  String rest = Serial.readStringUntil('\n');
+  rest.trim();
+  boardModsCommand(rest.c_str());
 }
 
 // ---- the table ---------------------------------------------------------------------------------------------------------------
@@ -603,7 +617,7 @@ static const struct Command {
     {'B', EPSON, cmdInjectShortB, "short press of B"},
     {'z', EPSON, cmdInjectHoldB, "hold B for 2.5 s"},
     {'x', EPSON, cmdInjectBC, "B and C together"},
-    {':', EPSON, [](int) { pettingTestTap(); }, "pretend tap (Plus Color petting)"},
+    {':', EPSON, [](int) { gameIs4U() ? storePointTestTap() : pettingTestTap(); }, "pretend tap (Plus Color petting; 4U: a store point)"},
     {'|', EPSON, [](int) { pettingTestLongPress(); }, "pretend long press"},
     {';', EPSON, [](int) { pettingTestRub(6000); }, "pretend left-right rub for 6 s"},
     {'O', EPSON, [](int) { pettingDumpObjects(); }, "the picture objects Plus Color is drawing"},
@@ -631,8 +645,10 @@ static const struct Command {
     {'-', EPSON, cmdCardDeleteJpeg, "-/path: delete a picture, or a download's .bin under /dlc*, from the card (never a ROM)"},
     {'&', EPSON, cmdDlcInstall, "P's, iD L, iD, 4U: &/path installs the download in that file on the card"},
     {'=', EPSON, [](int) { dlcPrintStores(); }, "P's, iD L, iD, 4U: the download stores, how full they are and what is in them"},
+    {'*', ANY, cmdMods, "Mods: * how they stand, *11 / *10 Tap to pet on / off, *21 / *20 Ezgotchi, *31 / *30 Replay on / off, *32 saves a replay now, *33 what it costs, *3 the ones on the card"},
     {'g', EPSON, cmdDlcWrite, "iD L: g<hexoffset>,<length> + bytes writes a page of the download stores"},
     {'M', MEETS, [](int) { meetsConsole('M'); }, "Meets: interpreter speed test"},
+    {'Q', MEETS, [](int) { meetsConsole('Q'); }, "Meets: the toy-to-toy link (infrared port, radio)"},
     {'S', MEETS, [](int) { meetsConsole('S'); }, "Meets: mark a save page changed (test)"},
     {'N', MEETS, [](int) { meetsConsole('N'); }, "Meets: native functions on / verify / off"},
     {'E', MEETS, [](int) { meetsConsole('E'); }, "Meets: native saving on / verify / off"},
@@ -652,6 +668,10 @@ static void cmdHelp(int) {
 }
 
 static void dispatch(int key) {
+  if (game.isTamago && key == 'Q') {
+    toyLinkReport();
+    return;
+  }
   if (game.isTamago && key == 'M') {
     tamagoBenchmark();
     return;
@@ -688,6 +708,7 @@ static void readBridgeFrame() {
 }
 
 void consolePoll() {
+  boardSerialTick();
   if (webSessionUntilMs && (int32_t)(millis() - webSessionUntilMs) > 0) {  // the page went away without saying so
     webSessionUntilMs = 0;
     displayShowWebSession(false);
@@ -738,6 +759,9 @@ bool consoleServeFromMenu(int key) {
     case 'J':
       cmdRomList(0);
       break;
+    case '*':
+      cmdMods(0);
+      break;
     case 'v':
       if (game.profile < 0)  // no game (no card, or no ROM on it)
         Serial.printf("[tama] Tama-emu32 %s, built %s %s" BUILT_FOR ", waiting for a ROM\n", TAMA_EMU32_VERSION, __DATE__, __TIME__);
@@ -756,6 +780,7 @@ bool consoleUsedLately() {
 }
 
 void consolePollWhileWaitingForRom() {
+  boardSerialTick();
   while (Serial.available()) {
     const int key = Serial.read();
     lastInputMs = millis();
@@ -776,6 +801,8 @@ void consolePollWhileWaitingForRom() {
       Serial.printf("[tama] Tama-emu32 %s, built %s %s" BUILT_FOR ", waiting for a ROM\n", TAMA_EMU32_VERSION, __DATE__, __TIME__);
     else if (key == 'J')
       cmdRomList(0);
+    else if (key == '*')
+      cmdMods(0);
     else if (key == 'h')
       Serial.println(
           "[tama] waiting for a ROM on the card: send one with tools/sdput.py (command F), or J to list the card");

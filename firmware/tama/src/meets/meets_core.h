@@ -56,6 +56,8 @@ typedef struct MeetsFw {
     uint8_t idle_limit;                              /* 30 in every build seen: asleep about 31 s after the last key */
     uint8_t nat_scanned;                             /* the timer waits and the slow timer have been searched for (meets_core.c native_find) */
     uint8_t flash_scanned, sram_scanned;             /* the two searches have run (the flash one at load, the SRAM one once the firmware has copied its routines there) */
+    uint32_t comp;                                   /* SRAM: the per-pixel compositor itself (what fill_g, fill_pal and fill_b call for every pixel); 0 = renderer not recognised */
+    uint32_t ir_len, ir_byte;                        /* flash: the infrared link's two buffer helpers, done natively (meets_core.c native_ir; meets_fw.c find_loops); 0 = not found */
     uint32_t fill_b, fill_b_dst;                     /* SRAM: the compositor's third entry point (a rectangle captured as bytes, meets_hle_fill_b) and where
                                                       * its pixels go (its buffer plus the offset the routine adds); 0 = not found */
 } MeetsFw;
@@ -178,6 +180,25 @@ struct MeetsCore {
     /* ---- the Bluetooth module's port (C0080000, SPI): the firmware sends a byte (+8), waits for bits 0-2 of +C and reads the byte that came back (+10) ---- */
     uint8_t (*on_module)(MeetsCore *c, void *user, uint8_t out);   /* the module's answer to a byte; NULL = no module: every byte comes back 0, at once */
     int      mod_rx;              /* a received byte is waiting */
+    /* ---- the infrared port (C0060000): the chip's serial port with IrDA coding, 115,200 baud. The game carries a whole IrDA stack
+     * (discovery, connection, OBEX file transfer) and drives the port from interrupt 14, with hardware timer 5 (1 kHz) as the stack's
+     * clock; toy-to-toy links (play date, gift, marry, travel) are that stack talking to another toy's. Here: the bytes go to and come
+     * from the host, which carries them to the other device. Registers: +00 data, +04 receive errors, +08 control (0x1000 on, 0x8000
+     * and 0x2000 receive interrupts, 0x4000 send interrupt), +0C speed, +10 status (bit 4 nothing received, 5 no room to send,
+     * 7 all sent, 14 send interrupt due). ---- */
+    void   (*on_ir_tx)(MeetsCore *c, void *user, uint8_t b);   /* a byte the game sends; NULL = nobody listens */
+    uint8_t  ir_rx[256]; uint16_t ir_rx_r, ir_rx_w;            /* bytes that arrived and the game has not read yet (the two counters run on) */
+    uint8_t  ir_tx_room, ir_tx_busy;                           /* bytes the port still takes this tick; a byte went out in the last tick */
+    uint8_t  ir_per_tick;                                      /* bytes the port takes in a tick; 0: MEETS_IR_PER_TICK, the toy's 115,200 baud. More: a quicker line, for
+                                                                * a host that cannot run a tick's worth of the game's send interrupt in a millisecond */
+    uint8_t  ir_clock_div, ir_clock_n;                         /* the stack's clock (timer 5) runs this many times slower (0 / 1: as on the toy): every
+                                                                * wait of the stack then lasts that much longer in real time, which gives a radio room */
+    uint8_t  ir_nat;                                           /* the link's buffer helpers: 0 native, 1 the game's own code, 2 native with the real code's instruction count (PC checks) */
+    uint32_t ir_nat_calls[2];
+    uint8_t  pt_nat;                                           /* the per-pixel compositor called on its own (a link captures the screen through it, pixel by pixel): 0 native while the
+                                                                * infrared port is on, 1 never, 2 the game's code runs and is compared (PC checks), 3 native always (PC checks) */
+    uint32_t pt_calls, pt_ok, pt_bad, pt_ret, pt_sp, pt_expect, pt_last[4];
+    uint32_t ir_tx_n, ir_rx_n;                                 /* bytes sent and taken, for the reports */
     void   (*on_module_reset)(MeetsCore *c, void *user);   /* the firmware let the module's reset line go (GPIO 0x2C, C0000044 bit 12, 0 -> 1): it starts afresh */
     /* ---- flash granules held page by page (see meets_rom_page below) ---- */
     uint8_t **rom_sub[MEETS_NGRAN];  /* such a granule's sixteen 4 KB pages (NULL = an erased page); rom[g] is NULL for it */
@@ -208,6 +229,10 @@ static inline const uint8_t *meets_rom_page(const MeetsCore *c, uint32_t off)
 void meets_reset(MeetsCore *c);
 uint64_t meets_run(MeetsCore *c, uint32_t count);          /* run up to count instructions; returns instructions executed */
 void meets_tick(MeetsCore *c);
+#define MEETS_IR_PER_TICK 12       /* 115,200 baud: 11.5 bytes a millisecond */
+int  meets_ir_room(const MeetsCore *c);                     /* bytes meets_ir_receive still takes now */
+void meets_ir_receive(MeetsCore *c, uint8_t b);            /* a byte from the other toy */
+int  meets_ir_on(MeetsCore *c);                            /* the game has the infrared port in use: from choosing a link to its end */
 uint32_t meets_budget(MeetsCore *c);                       /* instructions the CPU may run this tick after the owed redraw time is paid (0 = busy all tick) */
 void meets_tick_busy(MeetsCore *c);                        /* a tick while the CPU is busy with owed work: only the interrupt handler runs */                             /* 1 ms OS tick: timers expire, IRQ entered (if enabled) */
 uint32_t meets_rd32(MeetsCore *c, uint32_t a);             /* debugger style reads (no device side effects for ROM/SRAM) */
@@ -230,6 +255,7 @@ uint32_t meets_picture_addr(MeetsCore *c);                 /* in on_flush: where
 void meets_hle_fill_g(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1);
 void meets_hle_fill_g_direct(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1);
 void meets_hle_fill_pal(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1);
+uint32_t meets_hle_point(MeetsCore *c, uint32_t x, uint32_t y);
 void meets_hle_fill_b(MeetsCore *c, uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1, uint32_t base);
 #ifdef __cplusplus
 }

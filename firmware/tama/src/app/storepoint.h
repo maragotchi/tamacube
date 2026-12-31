@@ -5,3 +5,4 @@
 
 // From the main loop of the Epson games. Does nothing for a game that is not a 4U or 4U+.
 void storePointPoll();
+void storePointTestTap();  // ':' on the serial port: a pretend finger on the screen, for a test without hands

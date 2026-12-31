@@ -3,6 +3,7 @@
 #include "meets.h"
 
 #include <Preferences.h>
+#include <board_replay.h>
 #include <esp_heap_caps.h>
 #include <xtensa_perfmon_access.h>
 #include <xtensa/xt_perf_consts.h>
@@ -10,8 +11,12 @@
 #include "../meets/meets_core.h"
 #include "../meets/meets_clockkeep.h"
 #include "../meets/meets_keys.h"
+#include "../meets/meets_petting.h"
 #include "../meets/meets_sound.h"
+#include <TamaBoard.h>
 #include <board_games.h>
+#include <board_serial.h>
+#include <esp_random.h>
 
 #include "audio.h"
 #include "battery_meter.h"
@@ -21,7 +26,10 @@
 #include "display.h"
 #include "game.h"
 #include "meets_ble.h"
+#include "meets_link.h"
+#include "layout.h"
 #include "menus.h"
+#include "petting.h"
 #include "power.h"
 #include "romcard.h"
 
@@ -67,6 +75,7 @@ static bool frameIsBlank(const uint16_t *frame) {
   return true;
 }
 
+static bool petOn = false;         // the petting scene is on (petPoll below)
 static uint32_t picturesSent = 0;  // pictures the firmware has sent to its LCD (the key buffer asks whether one came since a press)
 
 // The toy's backlight: channel 1 of its timer block as a PWM (C0020020 control, bit 13 = running; C0020028 the reload, 0xCBEB in every
@@ -86,7 +95,6 @@ static int backlightLevel() {
 // Settings > Screen "Always on" (2026-11-28; until then the Meets showed the row and ignored it). The toy puts itself to sleep about 31 s after the
 // last key: its timer interrupt counts the seconds in a byte and sleeps above 30 (meets_fw.c find_idle_timer). While its backlight is lit the count
 // is kept under 20, so the screen stays on and the toy goes on living on it; a wake-up from its alarm (backlight off) is left to go back to sleep.
-// The two 2018 Japanese builds count another way: there the setting does nothing yet.
 static void keepAwakeIfAlwaysOn(bool lit) {
   if (gameSettings.screenMode != SCREEN_ALWAYS_ON || !lit || !core->fw)
     return;
@@ -106,11 +114,20 @@ static void keepAwakeIfAlwaysOn(bool lit) {
     *seconds = 0;
 }
 
+// A new picture in the place where the drawing looks for it.
+static void putPicture(const uint16_t *picture) {
+  for (int y = 0; y < 128; y++)
+    memcpy(&E->lcd.gram[y][0], picture + y * 128, 256);
+  E->lcd.ramwr_bytes += 128 * 256;
+}
+
 static void onFlush(MeetsCore *c, void *) {
   const uint32_t pointer = meets_picture_addr(c);  // where the LCD transfer reads its 128 x 128 RGB565 picture from
   if (!pointer)
     return;
   picturesSent++;
+  if (petOn)  // the petting scene has the picture; the game's is taken again when it is over
+    return;
   const uint16_t *frame = (const uint16_t *)(c->sram + (pointer - 0xF8000000u));
   if (holdPicture) {
     if (millis() - holdSinceMs < HOLD_PICTURE_MS && frameIsBlank(frame))
@@ -118,8 +135,7 @@ static void onFlush(MeetsCore *c, void *) {
     holdPicture = false;
     Serial.printf("[meets] first picture %lu ms after waking\n", (unsigned long)(millis() - holdSinceMs));
   }
-  for (int y = 0; y < 128; y++)
-    memcpy(&E->lcd.gram[y][0], frame + y * 128, 256);
+  putPicture(frame);
 }
 
 // The connection chime (Download, App, Visit) used to be played two octaves up here by hand (22 November): the core worked its notes out
@@ -349,6 +365,7 @@ void meetsStart() {
   core->idle_passes = 1;
   core->on_flush = onFlush;
   core->on_tone = onTone;
+  meetsLinkAttach(core);  // the infrared port: toy-to-toy links with another device (meets_link.h)
   pageSavedMs = (uint32_t *)heap_caps_calloc(MEETS_NGRAN * 16, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
   if (!pageSavedMs)
     fatalScreen("no memory for Meets");
@@ -453,6 +470,7 @@ constexpr uint32_t MIN_TICK_INSTRUCTIONS = 1000;  // the interrupt handler takes
 constexpr uint64_t BEHIND_US = 2000;             // this late: only the interrupt handler until it has caught up
 constexpr uint32_t ARM_MODE_IRQ = 0x12;
 constexpr int IRQ_FINISH_STEPS = 3000;
+constexpr uint32_t IRQ_FINISH_RUN = 32;          // during a link: the handler is finished this many instructions at a time
 
 static MeetsKeys keyBuffer;
 
@@ -472,7 +490,7 @@ static void runDueTicks(uint64_t *nextTickUs) {
     // A download that runs its own screen (a destination's own code, from the save area) gets the keys as they are: no wait dropped,
     // no press held back. The Magic Hut's item screen took no press at all otherwise.
     meets_keys_download(&keyBuffer, core->dl_code, (uint32_t)core->tick_n);
-    const uint8_t pressed = meets_keys_tick(&keyBuffer, buttonsForGame(), budget < 200, endedAtGate, (uint32_t)core->tick_n);
+    const uint8_t pressed = meets_keys_tick(&keyBuffer, petOn ? 0 : buttonsForGame(), budget < 200, endedAtGate, (uint32_t)core->tick_n);
     // The sound stays close to the keys while they keep coming, and a tune that plays by itself keeps its rests (meets/meets_sound.h).
     static uint8_t pressedBefore = 0;
     if (pressed & ~pressedBefore)
@@ -507,9 +525,23 @@ static void runDueTicks(uint64_t *nextTickUs) {
         endedAtGate = core->at_gate;
       }
       // The instructions ran out inside the interrupt handler: it finishes first, or the next tick would find interrupts masked and be lost.
-      for (int k = 0; k < IRQ_FINISH_STEPS && (core->cpsr & 0x1F) == ARM_MODE_IRQ; k++) {
-        core->stop = 0;
-        meets_run(core, 1);
+      // During a link the handler is the game's own byte mover, up to 3,000 instructions a tick: single steps took three quarters of the
+      // sending device's time (2026-12-27: a play date's CONNECTING lasted 52 s, 13 s on a toy) and, not being counted, spoilt the
+      // estimate of what fits in a tick. There it is finished in short runs that count. (Past the handler's end such a run goes on in
+      // the game's main code for a few instructions: harmless.) Outside a link nothing changes.
+      if (meets_ir_on(core)) {
+        for (int k = 0; k < IRQ_FINISH_STEPS && (core->cpsr & 0x1F) == ARM_MODE_IRQ; k += IRQ_FINISH_RUN) {
+          core->stop = 0;
+          uint64_t ran = meets_run(core, IRQ_FINISH_RUN);
+          if (!ran)  // (all of it went to instructions a native routine had counted ahead)
+            ran = meets_run(core, 1);
+          executed += ran;
+        }
+      } else {
+        for (int k = 0; k < IRQ_FINISH_STEPS && (core->cpsr & 0x1F) == ARM_MODE_IRQ; k++) {
+          core->stop = 0;
+          meets_run(core, 1);
+        }
       }
       meets_tick(core);
       // Asleep, a tick runs no instructions and its time over 1 drove the estimate up to 10 us or more: the toy then woke with 1000
@@ -530,6 +562,7 @@ static void runDueTicks(uint64_t *nextTickUs) {
     // half a second of nothing on the toy itself. A countdown it starts for a key press and then just waits for is run out at once.
     if (meets_keys_first_frame(&keyBuffer, (uint32_t)core->tick_n, meets_slow_timer(core), picturesSent, endedAtGate))
       meets_slow_timer_expire(core);
+    meetsLinkService(core);  // with a link on: its bytes go to the radio and come from it after every tick (meets_link.h)
     stats.runUs += esp_timer_get_time() - r0;
     stats.runs++;
     stats.instructions += executed;
@@ -555,6 +588,7 @@ static void printStats(uint32_t ms) {
   static uint32_t lastMs = 0;
   if (ms - lastMs <= STATS_INTERVAL_MS)
     return;
+  displayPrintPictures();  // first: all of this together is longer than the USB port's buffer, and what does not fit is lost
   Serial.printf(
       "[meets] %.0f ticks/s, %.2f Minstr/s, cpu %.0f%%, run %.2f us/instr (%.0f us/tick), pc=%08x cpsr=%08x tick var "
       "%u, PSRAM free %u, lost flash writes %u, %u MHz\n",
@@ -619,6 +653,156 @@ static void printStats(uint32_t ms) {
   lastMs = ms;
 }
 
+// ---- petting: a tap in its room and it comes to the glass (meets/meets_petting.h has the scene) ----------------------------------------
+// The toy goes on underneath with no key pressed. A and B send the Tamagotchi home, C ends the scene at once. The touch chip is awake only
+// while the toy's screen is lit, as for the classics' knock sensor (e0c6.cpp).
+static MeetsPet *pet = nullptr;
+
+static void petOver() {
+  petOn = false;
+  buttonsClear();
+  buttonsSwallowUntilReleased(7);
+  onFlush(core, nullptr);  // the game's own picture again
+  Serial.printf("[pet] back in the room: %d beeps, happiness +%d\n", pet->given, pet->points);
+}
+
+static void petShow() {
+  putPicture(pet->frame);
+}
+
+static void petPoll(bool lit) {
+  constexpr uint32_t CHIP_WAKE_MS = 150, TAP_MOST_MS = 450, HOLD_MS = 600, LIFTED_MS = 120;
+  if (!PETTING_FEATURE || !touchAvailable())
+    return;
+  static bool chipAwake = false, wasDown = false, used = false;
+  static uint32_t chipReadyAt = 0, downAt = 0, lastSeen = 0;
+  static int x = 0, y = 0;
+  const uint32_t ms = millis();
+  if (!lit) {
+    if (petOn)
+      petOver();
+    if (chipAwake)
+      touchSleep();
+    chipAwake = wasDown = false;
+    return;
+  }
+  if (!chipAwake) {
+    touchWake();  // a reset pulse: it answers CHIP_WAKE_MS later
+    chipAwake = true;
+    chipReadyAt = ms + CHIP_WAKE_MS;
+    return;
+  }
+  if ((int32_t)(ms - chipReadyAt) < 0)
+    return;
+  int px, py;
+  bool down = displayGameTouch(&px, &py) && px >= LCD_X0 && px < LCD_X0 + LCD_PX && py >= LCD_Y0 && py < LCD_Y0 + LCD_PX;
+  if (down) {
+    x = (px - LCD_X0) * 128 / LCD_PX;
+    y = (py - LCD_Y0) * 128 / LCD_PX;
+    lastSeen = ms;
+    buttonsNoteActivity();  // the screen stays lit as after a key
+  }
+  if (petOn) {
+    if (core->fw->idle_secs)  // the toy does not go to sleep under it
+      core->sram[core->fw->idle_secs - MEETS_SRAM_BASE] = 0;
+    const uint8_t keys = buttonsHeld();
+    const int did = meets_pet_step(core, pet, ms, down, x, y, keys & 4 ? 1 : keys ? 2 : 0);
+    if (pet->tune) {
+      pettingTune(pet->tune);
+      pet->tune = 0;
+    }
+    if (did & MPET_HAPPIER)
+      Serial.printf("[pet] happier: %d\n", pet->given);
+    if (did & MPET_OVER)
+      petOver();
+    else if (did & MPET_DREW)
+      petShow();
+    used = true;  // the finger that is still there now does not start the next one
+    return;
+  }
+  if (!down && wasDown && ms - lastSeen < LIFTED_MS)  // the chip lost it for a moment
+    return;
+  if (down && !wasDown)
+    downAt = ms;
+  const bool asked = !used && !boardReplayDrawing() && ((!down && wasDown && lastSeen - downAt <= TAP_MOST_MS) || (down && wasDown && ms - downAt >= HOLD_MS));
+  if (!down)
+    used = false;
+  wasDown = down;
+  if (!asked)
+    return;
+  used = down;
+  if (!pet) {
+    pet = (MeetsPet *)heap_caps_calloc(1, sizeof(MeetsPet), MALLOC_CAP_SPIRAM);
+    uint16_t *pictures = (uint16_t *)heap_caps_malloc(2 * 32768, MALLOC_CAP_SPIRAM);
+    if (!pet || !pictures) {
+      heap_caps_free(pet);
+      heap_caps_free(pictures);
+      pet = nullptr;
+      return;
+    }
+    pet->frame = pictures;
+    pet->room = pictures + 16384;
+  }
+  const uint32_t t0 = millis();
+  const int can = meets_pet_can(core, pet);
+  if (can == MPET_CAN && meets_pet_start(core, pet, ms, esp_random())) {
+    petOn = true;
+    buttonsClear();
+  } else if (can == MPET_CANNOT) {
+    pettingTune(MPET_TUNE_CANNOT);
+  }
+  Serial.printf("[pet] tap: %s (%lu ms)\n", petOn ? "it comes" : can == MPET_CANNOT ? "it can't come now" : "not in its room", (unsigned long)(millis() - t0));
+}
+
+// ---- Ezgotchi: the Gotchi Points -----------------------------------------------------------------------------------------------------------
+// They are in the Tamagotchi's record in the SRAM, and the game's own routine that adds to them names the place and the limit:
+//     ldr r3,=record;  ldr r3,[r3,#0x20];  adds r0,r0,r3;  ldr r3,=99999;  cmp r0,r3;  bls ...
+// It is there once in each of the nine versions there are, at flash 14ECAC to 15D84C; the record is at F800D834 to F800D8B4.
+static bool findRecord(uint32_t *record, uint32_t *most) {
+  auto half = [](uint32_t at) -> uint32_t {
+    const uint8_t *granule = core->rom[at >> MEETS_GRAN_SHIFT];
+    const uint32_t in = at & (MEETS_GRAN_SIZE - 1);
+    return granule ? granule[in] | granule[in + 1] << 8 : 0xFFFF;
+  };
+  auto literal = [&](uint32_t at) -> uint32_t {  // what a "ldr r3,=..." at `at` loads
+    const uint32_t from = ((at + 4) & ~3u) + (half(at) & 0xFF) * 4;
+    return half(from) | half(from + 2) << 16;
+  };
+  for (uint32_t at = 0x100000; at < 0x200000; at += 2) {  // (some 50 ms, once)
+    if (half(at + 2) != 0x6A1B || half(at) >> 8 != 0x4B || half(at + 4) != 0x18C0 || half(at + 6) >> 8 != 0x4B || half(at + 8) != 0x4298)
+      continue;
+    *record = literal(at) - MEETS_SRAM_BASE;
+    *most = literal(at + 6);
+    return *record < MEETS_SRAM_SIZE - 0x100;
+  }
+  return false;
+}
+bool meetsFindPoints(uint32_t *at, uint32_t *most) {
+  constexpr int RECORD = 96, POINTS = 0x20, IN_USE = 12;
+  static uint32_t record = 0, limit = 0;
+  static bool looked = false, there = false;
+  if (!looked)
+    there = findRecord(&record, &limit);
+  looked = true;
+  // Until the player goes on from the start screen the record is an empty one: 7 of its bytes are set, 17 and more in one that is in use.
+  int set = 0;
+  for (int i = 0; there && i < RECORD; i++)
+    set += core->sram[record + i] != 0;
+  if (set < IN_USE)
+    return false;
+  *at = record + POINTS;
+  *most = limit;
+  return true;
+}
+uint32_t meetsPoints(uint32_t at) {
+  uint32_t value;
+  memcpy(&value, core->sram + at, sizeof value);
+  return value;
+}
+void meetsSetPoints(uint32_t at, uint32_t value) {
+  memcpy(core->sram + at, &value, sizeof value);
+}
+
 void meetsLoop() {
   static uint64_t lastKeyPollUs = 0, lastRenderUs = 0, nextTickUs = 0;
   uint64_t now = esp_timer_get_time();
@@ -631,6 +815,7 @@ void meetsLoop() {
   const uint64_t emulationStart = now;
   runDueTicks(&nextTickUs);
   meetsBleTick(millis());  // the game's Bluetooth module (meets_ble.h): what it and the radio have for each other
+  meetsLinkTick(core, millis());  // the game's infrared port (meets_link.h): the same with another device's game
   static bool scanReported = false;
   if (!scanReported && core->fw->sram_scanned) {  // the second search (SRAM) runs once the firmware has copied its routines there
     scanReported = true;
@@ -701,6 +886,7 @@ void meetsLoop() {
     }
     E->lcd.disp_on = level > 0;
     displayShowWhenLit();
+    petPoll(level > 0 && pettingOn());
     // The picture goes to the panel on the other core (display.cpp) and the toy's ticks carry on meanwhile: a whole picture takes about
     // 23 ms, in which the ticks used to wait and then make up with the least they may run. Nothing else may draw until it is out, so the
     // rest of this pass waits here.
@@ -708,6 +894,7 @@ void meetsLoop() {
     while (displayPushBusy()) {
       const uint64_t t0 = esp_timer_get_time();
       runDueTicks(&nextTickUs);
+      meetsLinkService(core);  // (a pass with no tick due: the link is looked after all the same)
       E->emu_secs = wallSeconds();
       const uint64_t t1 = esp_timer_get_time();
       stats.wallUs += t1 - t0;
@@ -902,6 +1089,9 @@ bool meetsConsole(int command) {
     case 'M':
       speedTest();
       return true;
+    case 'Q':
+      meetsLinkReport(core);
+      return true;
     case 'N':  // native functions: on, verify (the real code runs and is compared), off
       if (core->native_found) {
         core->native = core->native == 1 ? 2 : core->native == 2 ? 0 : 1;
@@ -942,9 +1132,8 @@ bool meetsConsole(int command) {
         for (int o = 0; o < 65536; o += 64) {
           const uint8_t *paged = meets_rom_page(core, ((uint32_t)g << MEETS_GRAN_SHIFT) + (uint32_t)o);
           const uint8_t *q = core->rom[g] ? core->rom[g] + o : paged ? paged + (o & 4095) : rom_ff_page;
-          while (Serial.availableForWrite() < 64)
-            delay(1);
-          Serial.write(q, 64);
+          if (!boardSerialSend(q, 64))
+            return true;
         }
       }
       return true;

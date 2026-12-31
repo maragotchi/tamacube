@@ -23,6 +23,9 @@ void batteryMeterPaint();
 // The icon (and the card mark) over a stretched picture: `rows` are whole panel rows, `count` of them from panel row y0. For display.cpp,
 // on the panel task: it only copies what the main loop made ready between two pictures.
 void batteryMeterOverStretched(uint16_t *rows, int y0, int count);
+// The same for the panel's column x: `column` is its pixels from the panel's first row on, the high byte first. True when there was something of it.
+bool batteryMeterOverColumn(uint16_t *column, int x);
+constexpr int BATTERY_OVER_X = 292, BATTERY_OVER_W = 144;  // the columns they may be in
 
 // The strip was painted over (a menu closed, the frame was redrawn): draw it again at the next tick.
 void batteryMeterInvalidate();

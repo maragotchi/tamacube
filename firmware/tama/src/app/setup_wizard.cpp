@@ -54,6 +54,7 @@ static void chooseDirection(uint16_t *canvas) {
     // still down is neither a new press nor a hold.
     MenuKeys keys;
     menuKeysBegin(&keys);
+    keys.upOnRelease = true;  // C held to go back must not turn the screen round first
     for (;;) {
       menuServiceSerial(canvas);
       const uint8_t events = menuKeysPoll(&keys);
@@ -67,6 +68,7 @@ static void chooseDirection(uint16_t *canvas) {
         menuHoldReset();  // a short C press may have shown its box part full: the new screen is drawn without it
         flipDirection(canvas);
         menuKeysBegin(&keys);  // after the flip: the keys have changed places
+        keys.upOnRelease = true;
       }
       delay(10);
     }

@@ -16,6 +16,7 @@
 #include "lifecycle.h"
 #include "link.h"
 #include "meets_ble.h"
+#include "replay.h"
 #include "shake.h"
 #include "ui.h"
 
@@ -239,6 +240,7 @@ static void updateDimming(bool onBattery, uint32_t ms) {
 
 void powerSaveTick() {
   shakeStep(millis());  // shake for a screenshot (shake.cpp): every game loop passes through one of the three power steps
+  replayStep(millis());  // the Replay mod (replay.cpp): here, in powerIdleStep and in powerMonoStep
   static uint32_t bootMs = millis(), batteryCheckedAt = 0, lowLoadSince = 0, naps = 0, sleeps = 0, lastLogSave = 0, lastBatteryLog = 0;
   static bool slow = false, onBattery = false;
   static uint64_t totalIdleUs = 0, napUs = 0, sleepUs = 0, reportStart = 0, windowStart = 0, windowIdleStart = 0;
@@ -288,6 +290,8 @@ void powerSaveTick() {
     const uint8_t status = pmuRead(0x00);
     onBattery = (status & 0x08) && !(status & 0x20);
     updateDimming(onBattery, ms);
+    if (onBattery)
+      linkCableOut();
     if (onBattery && ms > 60000 && (!lastBatteryLog || ms - lastBatteryLog > BATTERY_LOG_MS)) {
       const BatteryStatus b = pmuReadBattery();
       if (b.present && b.percent >= 0) {
@@ -506,6 +510,7 @@ constexpr uint32_t MEETS_SETTLE_MS = 300;
 
 void powerIdleStep(bool toyAsleep, bool rest) {
   shakeStep(millis());
+  replayStep(millis());
   static uint32_t bootMs = millis(), batteryCheckedAt = 0, asleepSince = 0;
   static bool slow = false, onBattery = false;
   const uint32_t ms = millis();
@@ -572,6 +577,7 @@ void powerIdleStep(bool toyAsleep, bool rest) {
 // of toy time per pass, so nothing is lost. With the screen on nothing changes: 240 MHz and delay(1), as before.
 void powerMonoStep(bool dark, bool caughtUp) {
   shakeStep(millis());
+  replayStep(millis());
   static uint32_t bootMs = millis(), batteryCheckedAt = 0, darkSince = 0, behindAt = 0;
   static bool slow = false, onBattery = false;
   static uint64_t windowStart = 0, windowIdleUs = 0;
