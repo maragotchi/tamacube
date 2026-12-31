@@ -402,6 +402,14 @@ export async function latestRelease(device) {
   }
 }
 
+// What is new, from the manifest: plain text, in which [words](https://...) is a link.
+function showNote(box, text) {
+  box.replaceChildren(...text.split(/(\[[^\]]+\]\(https:\/\/[^\s)]+\))/).filter(Boolean).map((part) => {
+    const link = part.match(/^\[([^\]]+)\]\((https:\/\/[^\s)]+)\)$/);
+    return link ? Object.assign(document.createElement("a"), { textContent: link[1], href: link[2], target: "_blank", rel: "noopener" }) : part;
+  }));
+}
+
 // Compares the version the board runs with the latest release. The Install button is the coloured one while there may be something to
 // install (no board read yet, a new version, or the check failed) and a plain one once the board is known to be up to date. With a new
 // version for a board that runs an older one it says "Update Tamacube".
@@ -422,7 +430,7 @@ async function showUpdateStatus(board) {
       const { manifest } = await latestRelease(null);
       if (check !== updateCheck) return;
       line.textContent = `New version ${manifest.version} is now available.`;
-      note.textContent = manifest.note || "";
+      showNote(note, manifest.note || "");
       note.hidden = !note.textContent;
     } catch (error) { /* offline: the line asks for the device as before */ }
     return;
@@ -432,7 +440,7 @@ async function showUpdateStatus(board) {
     if (check !== updateCheck) return;
     const behind = compareFirmware(board, manifest) < 0;
     line.textContent = behind ? `New version ${manifest.version} is now available.` : "Currently up to date.";
-    note.textContent = behind && manifest.note ? manifest.note : "";
+    showNote(note, behind && manifest.note ? manifest.note : "");
     note.hidden = !note.textContent;
     needsInstall(behind, behind);
   } catch (error) {

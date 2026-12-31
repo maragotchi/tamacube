@@ -2,7 +2,7 @@
   "version": "0.9.12",
   "built": "2026-12-30 18:36",
   "device": "amoled216",
-  "note": "Mod support, Pix and Party addition and performance improvements (INCLUDING BATTERY! :D)",
+  "note": "Mod support, Pix addition, Smart addition and various performance improvements. [Click here for the release notes!](https://github.com/maragotchi/tamacube/releases/tag/0.9.12)",
   "offsets": {
     "bootloader": "0x0",
     "partitions": "0x8000",

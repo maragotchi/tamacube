@@ -5,7 +5,7 @@
 
 Run it after tools/build.py (and tools/build.py --board lcd154, whose builds are in build/<app>_lcd154).
 A build made for the other device is refused, and so are two devices with different version numbers: the page knows one number. Raise the number in firmware/tama/src/app/version.h first: the page only sees that number.
-Write what is new in tools/release_note.txt, a sentence or two: the page shows it under the new version's number.
+Write what is new in tools/release_note.txt, a sentence or two: the page shows it under the new version's number. A link in it: [words](https://...).
 A Smart build with code generated from a dump (tools/build.py smart --speed-files) is refused.
 """
 import hashlib
