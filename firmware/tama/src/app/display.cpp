@@ -153,6 +153,7 @@ static void columnsBegin() {
   device.spics_io_num = -1;  // the library drives the chip select by hand: so does board_push.h
   device.flags = SPI_DEVICE_HALFDUPLEX;
   device.queue_size = 1;
+  device.pre_cb = boardRestBefore;  // a rest before every line: board_rest.h
   if (spi_bus_add_device(ESP32QSPI_SPI_HOST, &device, &pixelDevice) != ESP_OK)
     fatalScreen("No SPI device for the picture.");
 }

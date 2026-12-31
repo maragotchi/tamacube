@@ -64,6 +64,7 @@ bool screenBegin() {
   device.spics_io_num = -1;  // the library drives the chip select by hand: so do we
   device.flags = SPI_DEVICE_HALFDUPLEX;
   device.queue_size = 1;
+  device.pre_cb = boardRestBefore;  // a rest before every line: board_rest.h
   if (spi_bus_add_device(ESP32QSPI_SPI_HOST, &device, &bandDevice) != ESP_OK)
     Serial.println("[pix] no SPI device for the picture");
 #endif

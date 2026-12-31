@@ -20,6 +20,7 @@ typedef Lcd154Panel BoardPanel;
 #include "TamaBoard.h"
 #include "board_loading.h"
 #include "board_pins.h"
+#include "board_rest.h"
 
 class BoardPanel : public Arduino_CO5300 {
  public:
@@ -71,7 +72,8 @@ class BoardPanel : public Arduino_CO5300 {
 };
 
 // Lines of the panel on their way to its memory, one after the other: begin(), then room() and send() as often as it takes, then end(). While one
-// half of the band goes out the other is filled.
+// half of the band goes out the other is filled. Before each line the clock rests for a moment (board_rest.h); short ones, as a few rows of the frame
+// are, go out together: at 168 dots nothing was lost.
 class BoardLines {
  public:
   BoardLines(BoardPanel *panel, spi_device_handle_t device, uint16_t *band, size_t bandBytes) : panel(panel), device(device), band(band), half(bandBytes / 4 & ~(size_t)1) {}
@@ -82,28 +84,26 @@ class BoardLines {
     digitalWrite(LCD_CS, LOW);
     started = onItsWay = false;
     k = 0;
+    this->dots = dots;
   }
   uint16_t *room() { return band + k * half; }
   void send(size_t count) {
-    finish();
-    spi_transaction_ext_t &t = sent[k];
-    t = {};
-    t.base.flags = SPI_TRANS_MODE_QIO;
-    if (!started) {
-      t.base.cmd = 0x32;       // quad pixel write
-      t.base.addr = 0x003c00;  // to the panel's memory
-    } else {                   // the pixels go on where the last ones ended: no command, no address
-      t.base.flags |= SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
-    }
-    t.base.tx_buffer = room();
-    t.base.length = count * 16;
-    spi_device_polling_start(device, &t.base, portMAX_DELAY);
-    started = onItsWay = true;
+    const uint16_t *from = room();
     k ^= 1;
+    if (dots <= LONGEST_WITHOUT_REST || count % dots) {
+      transfer(from, count, 0);
+      return;
+    }
+    for (size_t lines = count / dots, n; lines; lines -= n, from += n * dots) {
+      n = min(lines, (size_t)BOARD_REST_LINES);
+      transfer(from, n * dots, n);
+    }
   }
   void finish() {
-    if (onItsWay)
+    if (onItsWay) {
+      boardRestWait(rest[turn]);
       spi_device_polling_end(device, portMAX_DELAY);
+    }
     onItsWay = false;
   }
   void end() {
@@ -113,12 +113,36 @@ class BoardLines {
   }
 
  private:
+  static constexpr int LONGEST_WITHOUT_REST = 168;  // dots of a line
+
+  void transfer(const uint16_t *from, size_t count, int lines) {
+    finish();
+    turn ^= 1;
+    spi_transaction_ext_t &t = sent[turn];
+    t = {};
+    t.base.flags = SPI_TRANS_MODE_QIO;
+    if (!started) {
+      t.base.cmd = 0x32;       // quad pixel write
+      t.base.addr = 0x003c00;  // to the panel's memory
+    } else {                   // the pixels go on where the last ones ended: no command, no address
+      t.base.flags |= SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
+    }
+    t.base.tx_buffer = from;
+    t.base.length = count * 16;
+    rest[turn] = {from, dots, lines, !started, (uint8_t)turn, false};
+    if (lines > 1)
+      t.base.user = &rest[turn];
+    spi_device_polling_start(device, &t.base, portMAX_DELAY);
+    started = onItsWay = true;
+  }
+
   BoardPanel *panel;
   spi_device_handle_t device;
   uint16_t *band;
   size_t half;
   spi_transaction_ext_t sent[2] = {};
+  BoardRest rest[2] = {};
   bool started = false, onItsWay = false;
-  int k = 0;
+  int k = 0, dots = 0, turn = 0;
 };
 #endif
