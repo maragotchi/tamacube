@@ -629,14 +629,15 @@ const isTornSmart = (bytes) => new TextDecoder("latin1").decode(bytes.subarray(-
 const PIX_SIZE = 0x800000, PIX_HEADER = "SNC7320A", PIX_CODE = [0x1000, 0x21000];
 const PIX_KNOWN = { "58dbbbd0": "/pix_party.bin", "81450a54": "/pix_v3.bin" };
 const PIX_OTHER_CHIP = ["PGpssiipps", 0x80000, "YKP_HEAD"];   // how a dump of that one begins, and what stands further on
+const PIX_UNSUPPORTED = "This version of the Pix is not supported. Pix Party and Pix wave 2 work.";
 function pixOf(bytes) {
   const has = (at, word) => String.fromCharCode(...bytes.subarray(at, at + word.length)) === word;
   const [start, at, mark] = PIX_OTHER_CHIP;
-  if (has(0, start) && has(at, mark)) return { problem: "This version of the Pix is not supported." };
+  if (has(0, start) && has(at, mark)) return { problem: PIX_UNSUPPORTED };
   if (!has(0, PIX_HEADER)) return null;
   if (bytes.length !== PIX_SIZE) return { problem: "This Pix ROM is damaged, pieces of it are missing. Dump it again." };
   const path = PIX_KNOWN[hex32(crc32(bytes.subarray(...PIX_CODE)))];
-  return path ? { path } : { problem: "This version of the Pix is not supported." };
+  return path ? { path } : { problem: PIX_UNSUPPORTED };
 }
 
 // Downloads, TamaSma Cards and Tama-Go figures are not games: Upload ROM leaves them out and says where they go. After what stands there already.

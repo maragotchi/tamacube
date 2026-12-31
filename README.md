@@ -23,7 +23,7 @@
 - Tamagotchi Connection v3
 - Ura Jinsei Enjoi Tamagotchi (Uratama)
 - Tamagotchi Smart (English, and the Japanese Mint and Niziu; needs a touch screen)
-- Tamagotchi Pix, Pix Party (needs a touch screen)
+- Tamagotchi Pix (wave 2), Pix Party (needs a touch screen)
 
 No ROMs are included.
 
