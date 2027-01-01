@@ -3,7 +3,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        A request is a wish. Nobody has promised to make it, and some ideas can't be done in every game.
+        Mods are made by volunteers, so a request may not get made.
         Want to try it yourself? [Make a mod](https://maragotchi.github.io/tamacube/#make-mod) shows how.
 
         Please don't attach ROM files.
@@ -39,21 +39,14 @@ body:
     id: what
     attributes:
       label: What should the mod do?
-      description: One or two sentences are enough.
     validations:
       required: true
-  - type: textarea
-    id: now
-    attributes:
-      label: What does the game do now?
-      description: What happens today, and when. This helps to find the right place in the game.
   - type: input
     id: others
     attributes:
       label: Do you use other mods?
-      description: Name them if the new mod should work together with them.
   - type: textarea
-    id: pictures
+    id: more
     attributes:
-      label: Pictures or video
-      description: Anything that shows what you mean. Shake the device twice to save a screenshot to the microSD card.
+      label: Anything else we should know about your request?
+      description: Pictures or a video are welcome too.
