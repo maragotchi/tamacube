@@ -1,0 +1,59 @@
+title: "Mod request: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A request is a wish. Nobody has promised to make it, and some ideas can't be done in every game.
+        Want to try it yourself? [Make a mod](https://maragotchi.github.io/tamacube/#make-mod) shows how.
+
+        Please don't attach ROM files.
+  - type: dropdown
+    id: game
+    attributes:
+      label: Which game?
+      description: You can pick more than one.
+      multiple: true
+      options:
+        - All games
+        - Plus Color, Hexagontchi
+        - iD
+        - iD L
+        - P's
+        - 4U, 4U+
+        - m!x
+        - Meets, On, Some
+        - Smart
+        - Pix, Pix Party
+        - Tama-Go, Friends
+        - Connection v3, Uratama
+        - Classic games (P1, P2, Angel and others)
+        - Other or not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Which version or language?
+      description: For example "Japanese", "English patch", "iD L 15th" or "m!x Dream". Leave empty if you aren't sure.
+  - type: textarea
+    id: what
+    attributes:
+      label: What should the mod do?
+      description: One or two sentences are enough.
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: What does the game do now?
+      description: What happens today, and when. This helps to find the right place in the game.
+  - type: input
+    id: others
+    attributes:
+      label: Do you use other mods?
+      description: Name them if the new mod should work together with them.
+  - type: textarea
+    id: pictures
+    attributes:
+      label: Pictures or video
+      description: Anything that shows what you mean. Shake the device twice to save a screenshot to the microSD card.

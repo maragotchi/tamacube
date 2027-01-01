@@ -1,1 +1,5 @@
 blank_issues_enabled: true
+contact_links:
+  - name: Request a mod
+    url: https://github.com/maragotchi/tamacube/discussions/new?category=mod-requests
+    about: An idea for a mod you'd like to see in a game. Requests are collected in Discussions.
