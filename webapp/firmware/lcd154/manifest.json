@@ -2,7 +2,7 @@
   "version": "0.9.13",
   "built": "2027-01-01 12:28",
   "device": "lcd154",
-  "note": "Battery fix, bug fixes, more DLC and a faster Pix. [Click here for the release notes!](https://github.com/maragotchi/tamacube/releases/tag/0.9.13)",
+  "note": "Battery improvements, bug fixes and more! [Click here for the release notes.](https://github.com/maragotchi/tamacube/releases/tag/0.9.13)",
   "offsets": {
     "bootloader": "0x0",
     "partitions": "0x8000",

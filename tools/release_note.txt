@@ -1,1 +1,1 @@
-Battery fix, bug fixes, more DLC and a faster Pix. [Click here for the release notes!](https://github.com/maragotchi/tamacube/releases/tag/0.9.13)
+Battery improvements, bug fixes and more! [Click here for the release notes.](https://github.com/maragotchi/tamacube/releases/tag/0.9.13)
