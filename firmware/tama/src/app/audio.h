@@ -12,6 +12,11 @@ bool audioStarted();
 // Stops a tone that is still sounding (the game was paused in the middle of a note).
 void audioSilence();
 
+// The game in memory is replaced by another state of it while the sound task runs (the toy's LOAD, emulation.cpp). true: the task plays
+// silence and reads nothing of the game, from the moment this returns. false: it goes on from the game as it is now, none of its old
+// notes played.
+void audioGameSwap(bool swapping);
+
 // Is a sound playing or about to play? Keeps the CPU from sleeping.
 bool audioBusy();
 
@@ -27,9 +32,9 @@ void audioSetClock(double (*clock)());
 // A key was just pressed: the next tone is its click beep.
 void audioKeyPressed();
 
-// Volume (menu Settings): Off, Low, Medium or High, the Smart and Pix apps' steps; one setting for the board.
-const char *audioVolumeName();
-void audioNextVolume();  // the next step, saved, with a short beep at the new loudness
+// Volume (menu Settings): 0 to 10, one setting for every app (board_volume.h).
+int audioVolume();
+void audioSetVolume(int steps);  // saved, with a short beep at the new loudness
 
 // ---- extra jingles played by the app itself (the petting scene) -------------------------------------------------------
 struct JingleNote {

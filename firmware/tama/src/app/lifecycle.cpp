@@ -186,13 +186,18 @@ static bool saveGame(bool withSnapshot, bool ask = true) {
     return false;
   cardLook(true);  // a card that had stopped answering: looked for now, not when its next look is due
   previewSave();   // its picture in the game list: as it was left
-  if (withSnapshot && !game.isTamago && !game.isE0c6 && !game.isMeets)
-    snapshotSaveBlocking(SAVE_TIMEOUT_MS);
+  // A colour game left at its own LOAD / RESET menu (emulation.h): the saved game stays the one that was left, mark and all.
+  bool savedAsLeft = false;
+  if (withSnapshot && !game.isTamago && !game.isE0c6 && !game.isMeets && !emulationStartMenuUp())
+    savedAsLeft = snapshotSaveBlocking(SAVE_TIMEOUT_MS);
   if (game.isMeets)
     meetsSaveClock();  // its clock chip goes on counting while it is away
   saveToCard(withSnapshot);
-  if (!saveStuck())
+  if (!saveStuck()) {
+    if (savedAsLeft)  // the saved game and the file on the card are the game as it is now: the toy's LOAD may bring it back (snapshot.h)
+      snapshotMarkLeft(romImageCrc());
     return false;
+  }
   if (!ask) {
     Serial.println("[save] the card does not answer: going on without the save");
     return false;
@@ -277,6 +282,14 @@ void lifecycleSwitch(const SwitchRequest &request) {
   ESP.restart();
   for (;;)
     delay(1000);
+}
+
+void lifecycleResetButton() {
+  Serial.printf("[reset] the reset button of %s\n", gameName());
+  prefs.putString("rstown", game.path);  // only this game's next start is the toy's own (tama.ino)
+  SwitchRequest request = {SWITCH_ROM, {0}};
+  strlcpy(request.path, game.path, sizeof request.path);
+  lifecycleSwitch(request);
 }
 
 #ifndef TAMA_APP_MEETS  // (the Meets / On app has no USB drive: it hands over to this one, below)
@@ -371,6 +384,24 @@ void lifecycleResume() {
   emuReanchorClock();
   renderLcd(true);
   batteryMeterInvalidate();
+}
+
+void lifecyclePutBack() {
+  audioSilence();
+  prefs.putBool("rst", false);  // the same game ("sdpath" names it), resumed as it was left: no reset-button press this time
+  char name[32];
+  strlcpy(name, gameName(), sizeof name);
+  prefs.putString("ldname", name);
+  boardLoadingForget();
+  boardLoadingShow(gfx, name);
+  boardLoadingProgress(gfx, 5);
+  romClose();  // (the toy wrote nothing: the file is as it was)
+  boardAudioOff();
+  delay(100);
+  boardLoadingBeforeRestart();  // the loading screen stays on the panel through the restart
+  ESP.restart();
+  for (;;)
+    delay(1000);
 }
 
 void lifecycleRestart() {

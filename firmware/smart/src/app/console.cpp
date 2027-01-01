@@ -97,7 +97,7 @@ static bool pageCommand(const String &line, bool romReady) {
     menuAwaitGames();
   busy = true;
   romCacheLock();
-  const BoardFilesHost host = {romReady ? "Smart" : "", romReady ? "/smart.bin" : "", prefs};
+  const BoardFilesHost host = {romReady ? "Smart" : "", romReady ? romCachePath() : "", prefs};
   bool changed;
   const bool mine = boardFilesCommand(line[0], line.substring(1), host, &changed);
   romCacheUnlock();

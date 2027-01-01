@@ -12,6 +12,7 @@ enum class RomStatus { Ready, NoCard, FileMissing };
 // Mounts the card and opens /smart.bin, else opens the ROM in flash. NoCard / FileMissing: neither is there.
 RomStatus romCacheBegin();
 
+const char *romCachePath();  // the ROM's file on the card: /smart.bin, or where it was found
 // The ROM is the card's /smart.bin (not the copy in flash).
 bool romCacheOnCard();
 

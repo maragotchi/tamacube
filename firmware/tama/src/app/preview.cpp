@@ -47,6 +47,8 @@ bool gameCopyPicture(uint16_t *image, int *w, int *h) {
 }
 
 void previewSave() {
+  if (emulationStartMenuUp())
+    return;  // the toy's LOAD / RESET: the picture in the list stays the game as it was left
   static uint16_t *image = nullptr;
   if (!image)
     image = (uint16_t *)heap_caps_malloc(GRAM_W * GRAM_H * 2, MALLOC_CAP_SPIRAM);

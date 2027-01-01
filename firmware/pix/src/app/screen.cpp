@@ -23,6 +23,8 @@ constexpr int64_t FRAME_US = 26000;  // the toy has 75 frames a second and its g
 constexpr int64_t INPUT_POLL_US = 10000, DRAWING_POLL_US = 3000;  // while a picture goes out the keys are looked at more often: it was always so
 constexpr uint16_t COLOUR_PILL = uiRgb(44, 40, 70), COLOUR_PILL_LIT = uiRgb(110, 84, 214), COLOUR_TEXT_DIM = uiRgb(150, 146, 180);
 constexpr const char *STRETCH_KEY = "stretch";
+constexpr const char *NO_SHUTTER_KEY = "pxnoshut", *NO_KEYS_KEY = "pxnoabc";  // true: hidden
+static volatile bool shutterShown = true, keysShown = true;
 
 #ifdef TAMA_BOARD_LCD154
 BoardPanel *gfx = new BoardPanel();  // the 1.54's LCD: it halves what is drawn, and needs no device of its own for the bands
@@ -257,7 +259,7 @@ bool screenCameraIconAt(int x, int y) {
   return x < edge + 27 * side / PICTURE_SIZE && y >= edge + 104 * side / PICTURE_SIZE && y < edge + side;
 }
 
-// The strip above the picture, or the one below: the border (or black), and on it at the top the "Photo" button if there is one now, and
+// The strip above the picture, or the one below: the border (or black), and on it at the top the "Photo" button unless it is hidden, and
 // at the bottom A, B and C, each under the third of the panel that is its touch zone, with what B and C do while the toy's camera is on.
 // The battery icon over it.
 static void drawStrip(bool bottom, unsigned mask, const PhotoKeys &photo, int white) {
@@ -268,13 +270,13 @@ static void drawStrip(bool bottom, unsigned mask, const PhotoKeys &photo, int wh
     boardFrameRow(row, 0, y0 + y, UI_W, 0, white);
     boardSwapPixels(row, row, UI_W);  // the drawing kit's order
   }
-  if (bottom) {
+  if (bottom && keysShown) {
     const char *const labels[3] = {"A", photo.onB ? "B Photo" : "B", photo.backOnC ? "C Back" : "C"};
     const bool lit[3] = {(mask & PIX_KEY_A) != 0, (mask & (photo.onB ? PIX_KEY_SHUTTER : PIX_KEY_B)) != 0, (mask & PIX_KEY_C) != 0};
     for (int i = 0; i < 3; i++)
       pill(LCD_WIDTH / 6 + i * LCD_WIDTH / 3, 6, 96, labels[i], lit[i], labels[i][1]);  // (with a word it is brighter)
-  } else if (photo.button) {
-    pill(LCD_WIDTH / 2, 12, PHOTO_BUTTON_W, "Photo", (mask & PIX_KEY_SHUTTER) != 0, true);
+  } else if (!bottom && shutterShown) {
+    pill(LCD_WIDTH / 2, 12, PHOTO_BUTTON_W, "Photo", (mask & PIX_KEY_SHUTTER) != 0, false);
   }
   screenFill(0, y0, UI_W, STRIP_H, [=](uint16_t *out, int row, int rows) {
     for (; rows > 0; rows--, row++, out += UI_W) {
@@ -411,7 +413,24 @@ static void rendererTask(void *) {
   }
 }
 
+bool screenShutterShown() {
+  return shutterShown;
+}
+bool screenKeysShown() {
+  return keysShown;
+}
+void screenShowShutter(bool on) {
+  shutterShown = on;
+  prefs.putBool(NO_SHUTTER_KEY, !on);
+}
+void screenShowKeys(bool on) {
+  keysShown = on;
+  prefs.putBool(NO_KEYS_KEY, !on);
+}
+
 void screenStartTask() {
+  shutterShown = !prefs.getBool(NO_SHUTTER_KEY, false);
+  keysShown = !prefs.getBool(NO_KEYS_KEY, false);
   stretched = prefs.getBool(STRETCH_KEY, false);
   xTaskCreatePinnedToCore(rendererTask, "gfx", 8192, NULL, 1, &rendererHandle, 0);  // 8 KB since the survey: it wakes the sound chip from here
 }

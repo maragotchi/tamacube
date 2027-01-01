@@ -533,6 +533,7 @@ int tamagoListFigures(FigureEntry *out, int max, void (*progress)(int seen, int 
   figureMax = max;
   figureProgress = progress;
   scanFigureDir("/figures", 2);
+  scanFigureDir("/dlc/TAMAGO", 2);
   scanFigureDir("/roms/figures", 2);
   scanFigureDir("/roms", 0);
   scanFigureDir("/", 0);

@@ -34,6 +34,7 @@
 #include <board_mods.h>
 #include <board_serial.h>
 #include <board_touch.h>
+#include <board_volume.h>
 
 // ---- layout ------------------------------------------------------------------------------------------------------------------
 
@@ -485,7 +486,7 @@ static void drawLoading(uint16_t *canvas, int seen, int found, uint32_t elapsedM
   drawPanel(canvas, full);
   menuLookTitle(loading.title);
   char text[40] = "";
-  if (loading.one)
+  if (loading.one && found > 0)  // no "0 ROMs found" while the card is still being started or waited for (the owner, 1 January: it stood there until all came at once)
     snprintf(text, sizeof text, "%d %s found", found, found == 1 ? loading.one : loading.many);
   menuLookLoading(loading.line, seen, loading.expected, elapsedMs, text);
 }
@@ -544,6 +545,7 @@ static void redrawMoved(DrawList draw, uint16_t *canvas, int before, int scrollB
 
 static void askFor(const BoardGame &e, SwitchRequest *request) {
   request->kind = e.app == BOARD_APP_SMART ? SWITCH_SMART : e.app == BOARD_APP_PIX ? SWITCH_PIX : (isRunning(e) ? SWITCH_RELOAD : SWITCH_ROM);
+  boardAppRomChoose(e, prefs);
   if (e.app == BOARD_APP_PIX && e.version != BOARD_PIX_AS_LEFT)
     prefs.putUChar(PIX_GAME_KEY, e.version);  // which of its games the Pix app starts
   strlcpy(request->path, e.path, sizeof request->path);
@@ -994,15 +996,17 @@ enum SettingsRow {
   ROW_MOD_EZGOTCHI,
   ROW_MOD_REPLAY,
   ROW_EZGOTCHI,
+  ROW_RESET,     // "Reset device". The classic games: the pet is erased and the game starts from a new egg (the owner, 31 December). The colour
+                 // games: the toy's reset button, its own LOAD / RESET with its own last save, the way out of a game that hangs (1 January)
   ROW_CARD_MOD,  // a mod added by the player (card_mods.h); the next ones follow it
   ROW_COUNT = ROW_CARD_MOD + CARD_MODS_MAX
 };
 // The pages, and the rows on each in order: the menu (hold C), "Game specific settings", Settings, and Settings' four short pages.
 enum MenuPage { PAGE_MAIN, PAGE_GAME, PAGE_SETTINGS, PAGE_SCREEN, PAGE_BORDER, PAGE_DEVICE, PAGE_MODS, PAGE_COUNT };
-constexpr int PAGE_ROWS_MAX = 9;
+constexpr int PAGE_ROWS_MAX = 10;
 static const int8_t PAGE_ROWS[PAGE_COUNT][PAGE_ROWS_MAX] = {
     {ROW_GAME, ROW_THIS_GAME, ROW_SETTINGS, ROW_USB, ROW_POWER_OFF, ROW_CLOSE, -1},
-    {ROW_DOWNLOADS, ROW_FIGURE, ROW_LCD_STYLE, ROW_LANGUAGE, ROW_CPU_SPEED, ROW_TOUCH_OFF, ROW_EZGOTCHI, ROW_BACK, -1},
+    {ROW_DOWNLOADS, ROW_FIGURE, ROW_LCD_STYLE, ROW_LANGUAGE, ROW_CPU_SPEED, ROW_TOUCH_OFF, ROW_EZGOTCHI, ROW_RESET, ROW_BACK, -1},
     {ROW_GROUP_SCREEN, ROW_GROUP_BORDER, ROW_GROUP_DEVICE, ROW_GROUP_MODS, ROW_BACK, -1},
     {ROW_BRIGHTNESS, ROW_SCREEN, ROW_VOLUME, ROW_STRETCH, ROW_BATTERY_ICON, ROW_DIRECTION, ROW_BACK, -1},
     {ROW_BEZEL, ROW_BEZEL_LEVEL, ROW_BEZEL_SHARED, ROW_BACK, -1},
@@ -1017,6 +1021,7 @@ static MenuPage menuPage = PAGE_MAIN;
 #define onSettingsPage (menuPage != PAGE_MAIN)
 static int scrollTop = 0;  // the first row shown when the page has more rows than fit
 static bool powerOffArmed = false;  // "Power off" was pressed once: B again does it
+static bool resetArmed = false;     // the same for "Reset device"
 static bool downloadsAvailable = false;  // looked up once each time the menu opens: it asks the card
 
 // The mod a row of the Mods page switches, MOD_COUNT for every other row.
@@ -1050,9 +1055,9 @@ static void buildVisibleRows() {
     if (r == ROW_THIS_GAME) {
       int only = -1;
       const int n = gamePageRows(&only);
-      if (n == 1 && only != ROW_EZGOTCHI)
+      if (n == 1 && only != ROW_EZGOTCHI && only != ROW_RESET)
         visibleRows[visibleCount++] = only;
-      if (n < 2 && only != ROW_EZGOTCHI)
+      if (n < 2 && only != ROW_EZGOTCHI && only != ROW_RESET)  // (nor "Reset device": it is not a row for the menu itself)
         continue;
     }
     if (r == ROW_BACK && menuPage == PAGE_MODS)  // the player's own mods, after the two of the firmware
@@ -1075,6 +1080,8 @@ static bool rowShown(int r) {
     if (r == ROW_LANGUAGE && !(game.isE0c6 && e0c6HasEnglish()))
       return false;
     if (r == ROW_CPU_SPEED && !(game.isE0c6 && e0c6HasFastMenus()))
+      return false;
+    if (r == ROW_RESET && !(game.isE0c6 || (game.profile >= 0 && !game.isTamago && !game.isMeets)))
       return false;
     if (r == ROW_TOUCH_CAL && !TOUCH_FEATURE)
       return false;
@@ -1100,7 +1107,7 @@ static void openPage(MenuPage page, int *selected) {
     cardModCount = cardModsList();
   buildVisibleRows();
   scrollTop = 0;
-  powerOffArmed = false;
+  powerOffArmed = resetArmed = false;
   *selected = 0;
   for (int i = 0; i < visibleCount && goingBack; i++) {
     if (visibleRows[i] == PAGE_OPENED_BY[from])
@@ -1197,7 +1204,7 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
       "Screen", "Brightness", "Volume", "Language", "Processor speed", "Disable touch screen", "Stretch to fit", "Battery icon", "Border", "Border brightness", "Border for", "Menu colour",
       "Shake screenshot", "Screen direction", "Touch calibration", "Tutorial", "Back",
       "Game specific settings", "Screen & sound", "Border", "Device", "Shake calibration",
-      "Mods", MOD_NAMES[MOD_TAP_TO_PET], MOD_NAMES[MOD_EZGOTCHI], MOD_NAMES[MOD_REPLAY], EZGOTCHI_ROW};
+      "Mods", MOD_NAMES[MOD_TAP_TO_PET], MOD_NAMES[MOD_EZGOTCHI], MOD_NAMES[MOD_REPLAY], EZGOTCHI_ROW, "Reset device"};
   keepSelectionShown(selected);
   const int rowH = settingsRowH();
   menuLookScrollBar(SETTINGS_ROW_TOP, shownRows() * rowH, shownRows(), visibleCount, scrollTop);
@@ -1232,7 +1239,7 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
         snprintf(value, sizeof value, "%d%%", gameSettings.brightness * 20);
         break;
       case ROW_VOLUME:
-        snprintf(value, sizeof value, "%s", audioVolumeName());
+        boardVolumeText(audioVolume(), value, sizeof value);
         break;
       case ROW_TOUCH_OFF:
         snprintf(value, sizeof value, "%s", gameSettings.touchOff ? "Yes" : "No");
@@ -1241,7 +1248,7 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
         snprintf(value, sizeof value, "%s", e0c6English() ? "English" : "Japanese");
         break;
       case ROW_CPU_SPEED:
-        snprintf(value, sizeof value, "%s", e0c6FastMenus() ? "Fast menus" : "Normal");
+        snprintf(value, sizeof value, "%s", e0c6FastMenus() ? "Fast menus" : "Original");  // the toy's own speed has one name in every app (the owner, 1 January; "Normal" before)
         break;
       case ROW_BEZEL:
         snprintf(value, sizeof value, "%s", bezelName());
@@ -1274,9 +1281,13 @@ static void drawSettings(uint16_t *canvas, int selected, bool full) {
         if (powerOffArmed)
           snprintf(value, sizeof value, "Press B again");
         break;
+      case ROW_RESET:
+        if (resetArmed)
+          snprintf(value, sizeof value, "Press B again");
+        break;
     }
     // (a long value, a figure's file name, is cut to the room right of the label: menuLookRow)
-    menuLookRow(SETTINGS_ROW_TOP + (i - scrollTop) * rowH, rowH, i == selected, label, value, row == ROW_POWER_OFF && powerOffArmed);
+    menuLookRow(SETTINGS_ROW_TOP + (i - scrollTop) * rowH, rowH, i == selected, label, value, (row == ROW_POWER_OFF && powerOffArmed) || (row == ROW_RESET && resetArmed));
     if (rowBoardMod(row) != MOD_COUNT)
       menuLookTickBox(SETTINGS_ROW_TOP + (i - scrollTop) * rowH, rowH, i == selected, boardModOn(rowBoardMod(row)));
     if (rowMod(row))
@@ -1525,6 +1536,37 @@ static void runLcdStyle(uint16_t *canvas) {
   }
 }
 
+static void drawVolume(uint16_t *canvas) {
+  UiDrawScope again([](uint16_t *c) { drawVolume(c); });
+  uiSetTarget(canvas);
+  drawPanel(canvas, false);
+  char text[8];
+  boardVolumeText(audioVolume(), text, sizeof text);
+  menuLookVolume(audioVolume(), text);
+}
+static void runVolume(uint16_t *canvas) {
+  MenuKeys keys;
+  menuKeysBegin(&keys);
+  drawVolume(canvas);
+  pushWithTitle(canvas);
+  for (;;) {
+    serviceSerial(canvas);
+    const uint8_t events = menuKeysPoll(&keys);
+    int x, y;
+    if ((events & (MENU_BACK | MENU_UP)) || (pollTap(&x, &y) && tapOutsidePanel(y)))
+      return;
+    const int steps = menuVolumeStep(audioVolume(), events);
+    if (steps != audioVolume()) {
+      audioSetVolume(steps);
+      uiClipRows(MENU_VOLUME_ROWS_TOP, MENU_VOLUME_ROWS_BOTTOM);
+      drawVolume(canvas);
+      pushSheet(canvas, MENU_VOLUME_ROWS_TOP, MENU_VOLUME_ROWS_BOTTOM);
+      uiClipRows(0, UI_H);
+    }
+    delay(6);
+  }
+}
+
 static bool changeSetting(int row) {
   switch (row) {
     case ROW_SCREEN:
@@ -1539,9 +1581,6 @@ static bool changeSetting(int row) {
       gfx->setBrightness(displayBrightnessFull());
       gameSaveSetting("brt", gameSettings.brightness);
       Serial.printf("[settings] brightness: %d%%\n", gameSettings.brightness * 20);
-      return false;
-    case ROW_VOLUME:
-      audioNextVolume();
       return false;
     case ROW_LANGUAGE:
       e0c6SetEnglish(!e0c6English());
@@ -1641,7 +1680,7 @@ bool menuRun(SwitchRequest *request) {
   if (!canvas)
     return false;
   audioSilence();
-  powerOffArmed = false;
+  powerOffArmed = resetArmed = false;
   menuNote = nullptr;
   const char *noteShown = nullptr;  // as on the panel
   downloadsAvailable = dlcAvailable();  // before the rows are chosen: the Downloads row needs it
@@ -1684,7 +1723,7 @@ bool menuRun(SwitchRequest *request) {
     if (events & (MENU_DOWN | MENU_UP)) {
       selected = menuStep(selected, events, visibleCount);
       redraw = true;
-      powerOffArmed = false;
+      powerOffArmed = resetArmed = false;
       menuNote = nullptr;
     }
     if (tapped) {
@@ -1698,6 +1737,8 @@ bool menuRun(SwitchRequest *request) {
     if (change) {
       const int row = visibleRows[selected];
       menuNote = nullptr;
+      if (row != ROW_RESET)
+        resetArmed = false;  // (another row was tapped)
       if (row == ROW_FIGURE) {
         if (runFigureList())
           done = true;  // the game goes on with the figure on the stage
@@ -1738,6 +1779,23 @@ bool menuRun(SwitchRequest *request) {
           powerOffArmed = true;  // the first press asks, the second switches off
         else
           lifecyclePowerOff();
+      } else if (row == ROW_RESET) {
+        if (!resetArmed) {
+          resetArmed = true;
+          menuNote = game.isE0c6 ? "This erases your Tamagotchi." : "This goes back to the game's own last save.";
+        } else if (!game.isE0c6) {
+          Serial.println("[settings] reset device: the toy's reset button");
+          lifecycleResetButton();
+        } else {
+          Serial.println("[settings] reset device: the saved game goes, the game starts again");
+          request->kind = SWITCH_RELOAD;
+          strlcpy(request->path, game.path, sizeof request->path);
+          picked = done = true;
+        }
+      } else if (row == ROW_VOLUME) {
+        runVolume(canvas);
+        menuKeysBegin(&keys);
+        newTitle = true;
       } else if (row == ROW_LCD_STYLE) {
         runLcdStyle(canvas);
         menuKeysBegin(&keys);
@@ -1824,7 +1882,9 @@ static void drawNoGame(uint16_t *canvas, bool cardReadable) {
   uiSetTarget(canvas);
   drawPanel(canvas, true);
   menuLookTitle("Game selection");
-  if (cardReadable)
+  if (cardReadable && cardRomCount)  // there are games: loadRom waits a moment for the PC, which may be adding more (31 December: it said "No ROMs found")
+    menuLookEmpty("ROMs found", "A game starts in a moment.");
+  else if (cardReadable)
     menuLookEmpty("No ROMs found", "on the microSD card.", "Add them with the web app", "or Load files via USB.");  // one text on both screens, the tutorial's (the owner, 5 December)
   else
     drawCardMissing();
@@ -1865,7 +1925,7 @@ bool menuRunNoGame(SwitchRequest *request, bool cardReadable) {
     keysReady = true;
   }
   listCardSeen = cardReadable;
-  const int state = cardReadable ? 1 : cardFound() == CARD_FOUND_UNREADABLE ? 2 : 0;  // three texts (drawCardMissing)
+  const int state = cardReadable ? (cardRomCount ? 3 : 1) : cardFound() == CARD_FOUND_UNREADABLE ? 2 : 0;  // four texts (drawNoGame, drawCardMissing)
   auto show = [&]() {
     uint16_t *canvas = uiCanvasAlloc();
     if (canvas) {
@@ -1874,7 +1934,7 @@ bool menuRunNoGame(SwitchRequest *request, bool cardReadable) {
       uiPush(canvas, 0, UI_H);
       uiCanvasFree(canvas);
       shown = state;
-      Serial.printf("[launcher] no game: %s\n", state == 1 ? "no ROM on the card" : state == 2 ? "a card that cannot be read" : "no card");
+      Serial.printf("[launcher] no game: %s\n", state == 3 ? "ROMs found, one starts soon" : state == 1 ? "no ROM on the card" : state == 2 ? "a card that cannot be read" : "no card");
     }
   };
   if (shown != state)

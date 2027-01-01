@@ -37,6 +37,12 @@ bool screenMenuOpen();
 void screenMessage(const char *text, int y = 220);  // a line of text on the panel (with the renderer off it: before it runs, or menu open)
 const uint16_t *screenPicture();       // the last picture drawn, RGB565
 bool screenStretched();                // the picture over the whole panel: one setting for every app (the Tamagotchi app's "stretch")
+// What is drawn on the border: "Photo" (the menu's "Shutter button") and A, B, C ("Buttons"). Hidden, their places work all the same. The
+// setters: from the menu, while it has the panel.
+bool screenShutterShown();
+bool screenKeysShown();
+void screenShowShutter(bool on);
+void screenShowKeys(bool on);
 void screenSetStretched(bool on);      // from the menu, while it has the panel
 void screenApplyDirection();           // turns the panel the way boardRotationFlipped() says; what is on it has to be drawn again
 // Running on the cell with no USB power (two readings in a row say so), and the last reading of the power chip.

@@ -15,9 +15,7 @@
 
 // /pix_party.bin's are pix_party_0001.png and on: named after the game's file, as the Tamagotchi app's are
 static void pictureName(char (&name)[24]) {
-  strlcpy(name, game().romPath + 1, sizeof name);
-  if (char *dot = strrchr(name, '.'))
-    *dot = 0;
+  strlcpy(name, game().shotName, sizeof name);
 }
 
 // The flash cache leaves 1.4 MB of the PSRAM for the menu, and the menu has this back when it opens.

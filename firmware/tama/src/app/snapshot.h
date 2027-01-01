@@ -25,5 +25,12 @@ bool snapshotMayWait();  // the next step stops the game for a moment and may as
                          // quick), nor once the only slot this ROM has is being written (until that is done it has no saved state)
 void snapshotWipe();  // forgets this ROM's saved game
 
-// Begin + step until the write has finished or `timeoutMs` has passed (used before a restart or power-off).
-void snapshotSaveBlocking(uint32_t timeoutMs);
+// Begin + step until the write has finished or `timeoutMs` has passed (used before a restart or power-off). True: the game as it is
+// now is the newest slot.
+bool snapshotSaveBlocking(uint32_t timeoutMs);
+
+// The game as it was left, for the toy's own start menu (core/loadwatch.h, emulation.cpp): after a save that went through the newest
+// slot is marked with the checksum of the ROM it was made with (romImageCrc). At the next start the mark tells that the newest slot is
+// still that save and the ROM still that ROM. A slot made before this was built has no mark.
+void snapshotMarkLeft(uint32_t romCrc);
+bool snapshotLeftAsMarked(uint32_t romCrc);

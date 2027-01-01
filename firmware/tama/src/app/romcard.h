@@ -82,6 +82,9 @@ void romLabelOf(const char *path, char *out, size_t size);  // "/roms/My Tama.bi
 bool romLoad(const char *path, int *profileOut);
 bool romIsOpen();
 void romClose();  // flushes and closes the file
+// The ROM as it sits in memory now (the file, the toy's own saves in it, the patches and mods put in at the start), as one number: the same
+// again at the next start when the file, the patches and the mods are the same.
+uint32_t romImageCrc();
 // A Meets / On game's save area is loaded page by page (romcard.cpp): for such a granule E->ovl[g] is the shared blank page and this
 // gives its sixteen 4 KB pages (nullptr = a blank page); nullptr for a granule held whole. Granules below this one are always whole.
 constexpr int ROM_PAGED_FROM_GRANULE = 0x30;  // 3 MB: the Meets core's code searches (meets_fw.c) end here

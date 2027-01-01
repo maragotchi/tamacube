@@ -9,7 +9,7 @@
 - Tamagotchi iD L (Japanese and English), iD L Spacey, iD L 15th
 - Tamagotchi 4U, 4U+
 - Tamagotchi P's
-- Tamagotchi m!x: Melody, Spacy, 20th, Dream, Gift, Sanrio
+- Tamagotchi m!x: Melody, Spacy, 20th, Dream V1, Dream V2, Gift, Sanrio
 - Tamagotchi Meets: Fairy, Magic, Pastel, Sanrio, Fantasy, Sweets
 - Tamagotchi On: Fairy, Magic, Wonder Garden
 - Tamagotchi Some: Fairy, Magic
@@ -65,7 +65,8 @@ There are three buttons on the device, and they're coded to be as similar to the
 
 - Meets / On can connect to Mixing Meets and MyMeets. Only the official applications for Mixing Meets have been tested. Marriage (up to 25 generations), item transfer and gotchi transfer have been tested.
 - 4U/4U+ supports NFC touch spots by replacing the NFC requirement with a touch requirement instead. This can be turned on/off as needed in settings.
-- The iD, iD L, P's, 4U, 4U+ and Smart can have their DLC added to the device (via the web app) and installed directly without any Wi-Fi or Bluetooth required. Meets / On are excluded from this to respect MyMeets + Mixing Meets development.
+- The iD, iD L, P's, 4U, 4U+, m!x, Meets, On, Some and Smart can have their DLC added to the device (via the web app) and installed directly without any Wi-Fi or Bluetooth required.
+- The Smart's Speak mode uses the device's microphone, so your pet answers when you talk to it. The microphone is only on during Speak, and nothing is recorded.
 - **Two devices** can link with each other wirelessly, using the game's own connect menu. This works for the Plus Color, Hexagontchi, iD, iD L, P's, 4U, m!x, Meets, On, Some, Tama-Go, Friends, Connection v3 and Uratama.
 - **Mods** are optional extras, off until you switch them on (*Settings*, *Mods*, or the Mods tab of the web app). *Tap to pet*: tap the screen and your Tamagotchi comes up to the glass to be stroked. *Ezgotchi*: 9,999 Gotchi Points at a time. *Replay*: draw a circle anti-clockwise on the screen to save the last 10 seconds as a GIF. For the color games, Meets, On and Some you can also add mods that people have made. The Mods tab says which of them we have tested. More in [`docs/MODS.md`](docs/MODS.md).
 - On classic monochrome games, Tama-Go and Friends, **hold C → LCD style** (under *Game specific settings* for a game with

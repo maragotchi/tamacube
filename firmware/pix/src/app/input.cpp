@@ -29,6 +29,20 @@ unsigned inputMask() {
   return currentMask;
 }
 
+static volatile unsigned downNow = 0;
+static volatile uint8_t presses[3];
+unsigned inputDown() {
+  return downNow;
+}
+uint8_t inputPresses(int button) {
+  return presses[button];
+}
+
+static volatile bool sliding = false;
+bool inputSliding() {
+  return sliding;
+}
+
 static bool menuTapped = false;
 static int menuTapX = 0, menuTapY = 0;
 bool inputMenuTap(int *x, int *y) {
@@ -65,7 +79,7 @@ static bool shutterOnB(int photo) {
 PhotoKeys inputPhotoKeys() {
   const int photo = photoNow;
   const bool view = photo == PIX_PHOTO_VIEW || photo == PIX_PHOTO_BUSY;
-  return {view || photo == PIX_PHOTO_FIRST, view, photo == PIX_PHOTO_ICON || photo == PIX_PHOTO_KEYS || photo == PIX_PHOTO_UNKNOWN};
+  return {view || photo == PIX_PHOTO_FIRST, view};
 }
 bool inputBackKept() {
   return backKept;
@@ -144,6 +158,8 @@ struct Hold {
 // one resting on the line presses one button, not two in turn.
 constexpr uint32_t SLIDE_STEP_MS = 48;
 constexpr int ZONE_EDGE_PX = LCD_WIDTH / 34;
+constexpr int SLIDE_BEGINS_PX = LCD_WIDTH / 20;  // a finger that has moved this far is no longer a still one
+constexpr uint32_t SLIDE_OVER_MS = 400;          // and this long after it lifted, the zones it crossed have all been with the toy
 
 struct Slide {
   int finger = -1;  // the zone the finger is in (0 A, 1 B, 2 C), -1 without one
@@ -258,9 +274,10 @@ void inputPoll(bool touch) {
   static int zoneX = -1;  // in a camera view the finger stays in the zone it came down in: the middle one is the shutter there
   if (touched && !touchWas) {
     const bool menu = screenMenuOpen(), icon = photo == PIX_PHOTO_ICON;
-    // (The picture over the whole panel leaves no room for the button. Where the toy shows no camera of its own its place works all the same.)
-    // (And with the dots there, what is above them is theirs, but for a button that shows.)
-    const bool dots = screenColourDots() && !menu, button = inputPhotoKeys().button && !((icon || dots) && screenStretched());
+    // The button is there in every scene, as the toy's own is (the owner, 31 December). The picture over the whole panel leaves no room for it, and
+    // the owner can hide it: its place then works only where the toy may take a photo and shows no camera of its own, and never above the dots.
+    const bool dots = screenColourDots() && !menu, shows = screenShutterShown() && !screenStretched();
+    const bool button = shows || (!dots && (photo == PIX_PHOTO_KEYS || photo == PIX_PHOTO_UNKNOWN));
     const bool onButton = !menu && button && screenPhotoButtonAt(x, y);
     const bool dotsAway = !dots && !menu && (photo == PIX_PHOTO_VIEW || photo == PIX_PHOTO_BUSY);
     const int dot = (dots || dotsAway) && !onButton ? screenDotAt(x, y) : -1;
@@ -284,6 +301,15 @@ void inputPoll(bool touch) {
   }
   if (now - iconShutterMs >= INPUT_TAP_MS)
     iconShutter = false;
+  static int beganX = 0;
+  if (touched && !touchWas) {
+    beganX = x;
+    sliding = false;
+  } else if (touched && abs(x - beganX) >= SLIDE_BEGINS_PX) {
+    sliding = true;
+  } else if (now - touchedAtMs > SLIDE_OVER_MS) {
+    sliding = false;
+  }
   touchWas = touched;
   // the zone the finger presses now: sliding to another one moves the press (with two fingers down there is no one zone)
   static Slide slide;
@@ -323,11 +349,17 @@ void inputPoll(bool touch) {
   const bool pressKept = backKept && viewMs % KEPT_TURN_MS >= KEPT_WAIT_MS;
   const bool down[4] = {keys.a || zone == PIX_KEY_A || all || (simulated & PIX_KEY_A), (b && !bIsShutter) || all || (simulated & PIX_KEY_B),
                         (c && !backKept) || all || pressKept || (simulated & PIX_KEY_C), shutter || (simulated & PIX_KEY_SHUTTER)};
-  unsigned mask = 0;
+  unsigned mask = 0, plain = 0;
   for (int i = 0; i < 4; i++) {
     if (holds[i].step(down[i], now))
       mask |= 1u << i;  // PIX_KEY_A, _B, _C, _SHUTTER in that order
+    if (i < 3 && down[i] && !holds[i].ignore)
+      plain |= 1u << i;
   }
+  for (int i = 0; i < 3; i++)
+    if (plain & ~downNow & (1u << i))
+      presses[i] = presses[i] + 1;
+  downNow = plain;
   if (mask != currentMask)
     Serial.printf("[input] toy sees %s%s%s%s\n", mask & PIX_KEY_A ? "A " : "", mask & PIX_KEY_B ? "B " : "",
                   mask & PIX_KEY_C ? "C " : "", mask & PIX_KEY_SHUTTER ? "shutter" : mask ? "" : "nothing");

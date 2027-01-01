@@ -49,7 +49,8 @@ const RomProfile ROM_PROFILES[] = {
     {"meets", "Meets", 0x49495053u, 0, CONFIG_MEETS},
     // The m!x: an S1C33L27 (core/inc/l27.h), its vector table at the start of the 8 MB image. One per version (their reset vectors differ).
     {"mix", "m!x 20th", 0x02119334u, 0, CONFIG_MIX},
-    {"mix", "m!x Dream", 0x0211C794u, 0, CONFIG_MIX},
+    {"mix", "m!x Dream V1", 0x0211C794u, 0, CONFIG_MIX},
+    {"mix", "m!x Dream V2", 0x0211DC7Cu, 0, CONFIG_MIX},
     {"mix", "m!x Gift", 0x02131190u, 0, CONFIG_MIX},
     {"mix", "m!x Melody", 0x02112D94u, 0, CONFIG_MIX},
     {"mix", "m!x Sanrio", 0x0211D2D8u, 0, CONFIG_MIX},
@@ -355,7 +356,7 @@ static bool probeRead(uint8_t command, uint8_t *out, int count) {
 }
 
 // A card that answers but would not start at any speed: its start-up by hand, slowly (400 kHz), one step at a time, to say which step
-// fails (testers' cards that TamaNest reads over the native SD bus, 12 December). Unlike the card library it goes on whatever a step
+// fails (testers' cards that another firmware reads over the native SD bus, 12 December). Unlike the card library it goes on whatever a step
 // answers. cardCheckLine, after "2" (this second version): the answers to reset, to "checksums on", to the voltage question (/ its echo),
 // to the first capacity question (/ its voltage byte), to the start command (/ how long it took, ms), to the second capacity question
 // (/ its first byte), then y or n: the card's own data read, sector 0 read slowly, sector 0 read at 20 MHz.
@@ -677,7 +678,7 @@ struct ScanMemo {
   uint32_t key;  // the file's path, size and time written in one number
   uint32_t build;
   uint8_t head[4];
-  int8_t profile;  // -1: not a ROM we know
+  int8_t profile;  // -1: not a ROM we know; below: the Smart's or a Pix's, -1 - its bit (boardAppRomLook)
   bool onCard;     // this scan passed it
   bool sure;       // the card gave every sector asked for while it was looked at
 };
@@ -773,6 +774,9 @@ static bool listRomFile(const BoardFile &listed, void *) {
           f.read((uint8_t *)&found.build, 4);
         }
       }
+      f.close();
+      if (found.profile < 0 && ending == 4)
+        found.profile = (int8_t)(-1 - boardAppRomLook(listed.path, listed.size));
       found.sure = sdReadFails == failsBefore;
       if (scanMemo && scanMemoCount < SCAN_MEMO_MAX) {  // (full: those that found no place are looked at after each start)
         scanMemo->of[scanMemoCount++] = found;
@@ -780,6 +784,8 @@ static bool listRomFile(const BoardFile &listed, void *) {
       }
     }
     const int profile = found.profile;
+    if (profile < -1)
+      boardAppRomSeen((uint8_t)(-1 - profile), listed.path);
     if (profile >= 0) {  // files that are not a ROM we know are not listed
       CardRom &r = cardRoms[cardRomCount++];
       strcpy(r.path, listed.path);
@@ -834,6 +840,7 @@ bool cardScan(void (*progress)(int filesSeen, int romsFound)) {
     scanMemo->of[i].onCard = false;
   scanLearned = false;
   bool whole = false;
+  boardAppRomsForget();
   if (cardRomCount < CARD_ROM_MAX)
     whole = boardScanCard(listRomFile, nullptr, ".bin");  // the top folder, /roms and the folders in it (they are the list's own folders);
                                                           // tamaemu's ".bin.sav" files come with the ".bin" ones (board_games.h)
@@ -1260,6 +1267,26 @@ static bool romLoadGranules(const char *path, int profile, size_t size, int *pro
 
 bool romIsOpen() {
   return romOpened;
+}
+
+uint32_t romImageCrc() {
+  uint32_t crc = 0, blank = 0;
+  bool haveBlank = false;
+  for (int g = 0; g < GRANULES; g++) {
+    const uint8_t *granule = E->ovl[g];
+    uint32_t one = 0;
+    if (granule == rom_ff_page) {  // an erased granule, as the loader keeps it: worked out once
+      if (!haveBlank) {
+        blank = esp_rom_crc32_le(0, rom_ff_page, ROM_GRAN_SIZE);
+        haveBlank = true;
+      }
+      one = blank;
+    } else if (granule) {
+      one = esp_rom_crc32_le(0, granule, ROM_GRAN_SIZE);  // (one the toy erased itself comes out as a blank one)
+    }
+    crc = esp_rom_crc32_le(crc, (const uint8_t *)&one, sizeof one);
+  }
+  return crc;
 }
 
 void romClose() {

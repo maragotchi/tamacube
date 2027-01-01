@@ -223,6 +223,11 @@ static void cmdRomList(int) {
     if (folder)
       listLine("[family] %s = %s\n", cardRoms[i].path, folder);
   }
+  char app[BOARD_PATH_BYTES + 24];
+  for (int i = 0; i < 3; i++) {
+    if (boardAppRomLine(i, app, sizeof app))
+      listLine("%s", app);
+  }
   cardPrintFiles();
 }
 static void cmdVersion(int) {
@@ -291,6 +296,13 @@ static void cmdLinkMode(int) {
   Serial.println(linkMode() == LINK_ESPNOW ? "[link] mode ESP-NOW" : "[link] mode USB serial");
 }
 static void cmdSnapshot(int) {
+  // The toy's own start menu is up after a reset-button press: the saved game is the game as it was left, and a save now would put the
+  // toy at its start menu in its place (1 January, the 1.54: an S at the Plus Color's LOAD / RESET did). The web page sends S before an
+  // update and waits for a "[state] saved" line: it gets one, and what it says is true.
+  if (emulationStartMenuUp()) {
+    Serial.println("[state] saved already: the game as it was left is kept while the toy's start menu is up");
+    return;
+  }
   snapshotBegin();
 }
 static void cmdLinkTolerance(int) {  // y<slack us> <lead us>
@@ -546,7 +558,7 @@ static void cmdCardSend(int) {
 static void cmdCardDeleteJpeg(int) {
   String path = Serial.readStringUntil('\n');
   path.trim();
-  const bool ok = (path.endsWith(".jpg") || (path.startsWith("/dlc") && path.endsWith(".bin"))) && SD.remove(path.c_str());
+  const bool ok = (path.endsWith(".jpg") || (path.startsWith("/dlc") && (path.endsWith(".bin") || path.endsWith(".txt")))) && SD.remove(path.c_str());
   Serial.printf("[dlc] delete %s: %s\n", path.c_str(), ok ? "ok" : "not done");
 }
 
@@ -642,7 +654,7 @@ static const struct Command {
     {'D', EPSON, cmdCpuDump, "CPU and interrupt state"},
     {'d', EPSON, cmdDlcDump, "iD L: dump the download stores"},
     {'<', EPSON, cmdCardSend, "</path: send a file from the card"},
-    {'-', EPSON, cmdCardDeleteJpeg, "-/path: delete a picture, or a download's .bin under /dlc*, from the card (never a ROM)"},
+    {'-', EPSON, cmdCardDeleteJpeg, "-/path: delete a picture, or a download's .bin or .txt under /dlc*, from the card (never a ROM)"},
     {'&', EPSON, cmdDlcInstall, "P's, iD L, iD, 4U: &/path installs the download in that file on the card"},
     {'=', EPSON, [](int) { dlcPrintStores(); }, "P's, iD L, iD, 4U: the download stores, how full they are and what is in them"},
     {'*', ANY, cmdMods, "Mods: * how they stand, *11 / *10 Tap to pet on / off, *21 / *20 Ezgotchi, *31 / *30 Replay on / off, *32 saves a replay now, *33 what it costs, *3 the ones on the card"},

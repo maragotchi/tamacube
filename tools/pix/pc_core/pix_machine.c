@@ -33,10 +33,10 @@ static const uint32_t party_points[] = {0xC92, 0x9BA};
 static const uint32_t v3_points[] = {0xC8A, 0x9BA};     // v3: the same two loops (README "A second ROM")
 // deleted: FreeRTOS's uxDeletedTasksWaitingCleanUp, which the idle loop's first instruction (bl 0x6204 / 0x62E4) works
 // off; while it is not 0 the idle loop runs (arm_idle_unless).
-typedef struct { uint32_t id, idle_loop; const uint32_t *points; unsigned npoints; int (*natives)(void); uint32_t deleted; } RomInfo;
+typedef struct { uint32_t id, idle_loop; const uint32_t *points; unsigned npoints; int (*natives)(void); uint32_t deleted; uint32_t taps, pads; } RomInfo;
 static const RomInfo roms[] = {
-    {PIX_ROM_ID_PARTY, 0x6258u, party_points, 2, arm_natives_pix_party, 0x300012e8u},
-    {PIX_ROM_ID_V3, 0x6338u, v3_points, 2, arm_natives_pix_v3, 0x300011e4u},
+    {PIX_ROM_ID_PARTY, 0x6258u, party_points, 2, arm_natives_pix_party, 0x300012e8u, 0x300029e0u, 0x30002a64u},
+    {PIX_ROM_ID_V3, 0x6338u, v3_points, 2, arm_natives_pix_v3, 0x300011e4u, 0x300027dcu, 0x30002854u},
 };
 static const RomInfo *rom_info(void) {
     for (unsigned i = 0; i < sizeof roms / sizeof roms[0]; i++) if (roms[i].id == M.rom_id) return &roms[i];
@@ -307,6 +307,43 @@ static int run_frame(void) {
     return why;
 }
 
+// Quick taps (pix_quick_taps). The firmware looks at its three buttons 100 times a second and gives every gesture a detector of 6 bytes:
+// its step, a count of looks, and flags (bit 1 = seen, taken by the game with its next frame). The first three are the taps of A, B and C:
+// step 1 from the press on, step 2 after 16 looks (until then it may still become a slide, which has detectors of its own and ends the tap's),
+// and with the button let go "seen" and step 3. So nothing answers a tap for the first 0.16 s, however short it was, nor before it is let go.
+// Here step 2 comes with the letting go, and one button held alone is a tap after TAP_HELD looks, unless the host says it is a finger that
+// moves. What the looks saw is at `pads`: now, four words (the first is not one of the three), and then the same of the look before.
+#define TAP_HELD 4
+#define TAP_LET_GO 2
+static int quick_taps;
+static uint8_t taps_taken;          // a bit for each of A, B and C
+void pix_quick_taps(int how) { quick_taps = how; }
+int pix_tap_taken(int i) { const int was = taps_taken >> i & 1; taps_taken &= ~(1u << i); return was; }
+static int tap_look(int i, uint16_t tap[3], uint32_t *now, uint32_t *before) {
+    const RomInfo *r = rom_info();
+    return r && !arm_read(r->taps + 6u * (uint32_t)i, (uint8_t *)tap, 6) && !arm_read(r->pads + 4 + 4u * (uint32_t)i, (uint8_t *)now, 4)
+        && !arm_read(r->pads + 20 + 4u * (uint32_t)i, (uint8_t *)before, 4);
+}
+int pix_tap_pending(int i) { uint16_t t[3]; uint32_t now, before; return !tap_look(i, t, &now, &before) ? 0 : t[0] ? 2 : !now; }
+int pix_tap_ready(int i) { uint16_t t[3]; uint32_t now, before; return tap_look(i, t, &now, &before) && !now && !t[0] && !(t[2] & 2); }      // (`before` follows with its next look)
+static void tap_sooner(void) {
+    const RomInfo *r = rom_info();
+    uint16_t tap[3][3]; uint32_t pads[8];
+    if (!r || arm_read(r->taps, (uint8_t *)tap, sizeof tap) || !(tap[0][0] | tap[1][0] | tap[2][0])) return;
+    if (arm_read(r->pads, (uint8_t *)pads, sizeof pads)) return;
+    const int down = (pads[1] != 0) + (pads[2] != 0) + (pads[3] != 0);
+    for (int i = 0; i < 3; i++) {
+        uint16_t *t = tap[i];
+        if (t[0] == 1 && !down && !pads[5 + i] && t[1] >= TAP_LET_GO) t[0] = 2;
+        else if ((t[0] == 1 || t[0] == 2) && down == 1 && pads[1 + i] && ((quick_taps == PIX_TAPS_QUICK && t[1] >= TAP_HELD) || quick_taps == PIX_TAPS_NOW)) {
+            t[0] = 3; t[2] |= 2; taps_taken |= 1u << i;
+        }
+        else if (t[0] == 3 && !(t[2] & 2)) t[2] |= 2;           // the game was just taking the flags when they were set: once more
+        else continue;
+        arm_write(r->taps + 6u * (uint32_t)i, (const uint8_t *)t, 6);
+    }
+}
+
 int pix_frame(void) {
     M.clock += PIX_FRAME_TICKS;
     M.frames++;
@@ -314,6 +351,7 @@ int pix_frame(void) {
         if (!(M.down || M.shutter || hw_rtc_interrupt())) { snd_frame_off(); return 0; }
         power_up();
     }
+    if (quick_taps) tap_sooner();
     int why = run_frame();
     snd_trim();
     return M.power_on ? why : 0;        // the stop that switching off causes is not an error
@@ -425,6 +463,18 @@ void pix_set_clock(int64_t ticks) { M.clock = ticks; }
 void pix_rtc_get(uint8_t *regs16, int64_t *offset) {
     if (regs16) memcpy(regs16, M.rtc.regs, 16);
     if (offset) *offset = M.rtc.offset;
+}
+int pix_since_save(int64_t *ticks) {
+    const uint32_t most = 40u * 366u * 86400u;      // (a blank or half-written copy reads as more)
+    uint32_t saved = 0;
+    if (M.rom_id != PIX_ROM_ID_V3) return 0;
+    for (uint32_t a = 0x607FE020u; a <= 0x607FF020u; a += 0x1000u) {     // the settings' two copies: seconds since 2021, 0 without a save
+        uint32_t s = 0;
+        if (!arm_read(a, (uint8_t *)&s, 4) && s < most && s > saved) saved = s;
+    }
+    if (!saved) return 0;
+    *ticks = M.clock + M.rtc.offset - ((int64_t)saved + 1609459200) * (int64_t)PIX_TICKS_PER_SECOND;
+    return 1;
 }
 void pix_rtc_set(const uint8_t *regs16, int64_t offset) {   // as play_pix.py does on start: the countdown restarts now
     if (regs16) memcpy(M.rtc.regs, regs16, 16);

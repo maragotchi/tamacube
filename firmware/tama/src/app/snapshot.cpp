@@ -6,6 +6,7 @@
 #include <esp_rom_crc.h>
 
 #include "app.h"
+#include "emulation.h"
 #include "romcard.h"
 
 constexpr uint32_t SLOT_SIZE = 0x20000;
@@ -40,6 +41,16 @@ struct HostPointers {
 static const esp_partition_t *statePartition;
 static uint32_t placeBase = PLACE_BASE;
 static int placeSlots = SLOT_COUNT;
+static uint32_t gameNow = 0;     // the path hash of the ROM that runs
+static uint32_t writtenSeq = 0;  // the last slot whose header went into the flash
+
+// The mark on a game as it was left (snapshot.h): kept by the game, not by its place, so it is still there when the game's snapshot
+// comes back from the card. One value: which slot it was (its CRC and number) and the ROM's checksum.
+static const char *leftKey(uint32_t pathHash) {
+  static char key[12];
+  snprintf(key, sizeof key, "lf%08x", (unsigned)pathHash);
+  return key;
+}
 
 static void saveHostPointers(Emu *e, HostPointers *k) {
   k->rom = e->rom;
@@ -312,6 +323,7 @@ void snapshotSelectGame(uint32_t pathHash) {
   prefs.putUInt(key, stamp);
   placeBase = placeOffset(place);
   placeSlots = place < FIRST_ONE_SLOT_PLACE ? SLOT_COUNT : 1;
+  gameNow = pathHash;
   if (fresh)
     copyCardToPlace(pathHash);
 }
@@ -327,6 +339,11 @@ bool snapshotRenameGame(uint32_t fromHash, uint32_t toHash) {
     snprintf(key, sizeof key, "sdh%d", i);
     if (prefs.getUInt(key, 0) == fromHash) {
       prefs.putUInt(key, toHash);
+      if (prefs.isKey(leftKey(fromHash))) {  // the mark goes with it
+        const uint64_t mark = prefs.getULong64(leftKey(fromHash), 0);
+        prefs.remove(leftKey(fromHash));
+        prefs.putULong64(leftKey(toHash), mark);
+      }
       return true;
     }
   }
@@ -390,6 +407,8 @@ constexpr size_t PACK_PIECE_BYTES = 8 * 1024;  // in one step; the whole state (
 void snapshotBegin() {
   if (job.active)
     return;
+  if (emulationStartMenuUp())  // the game as it was left stays the saved one until the toy has left its start menu (emulation.h); every
+    return;                    // caller asks this itself, and this is for the one that forgets (the console's S did, 1 January)
   uint32_t seq;
   const int newest = newestSlot(&seq);
   const int target = (newest < 0) ? 0 : (newest + 1) % placeSlots;
@@ -466,7 +485,8 @@ void snapshotStep() {
     return;
   }
   // the header goes last: the slot is valid only once everything else is in place
-  esp_partition_write(statePartition, base, &job.header, sizeof job.header);
+  if (esp_partition_write(statePartition, base, &job.header, sizeof job.header) == ESP_OK)
+    writtenSeq = job.header.seq;
   Serial.printf("[state] saved slot %d, %u bytes\n", job.slot, (unsigned)job.length);
   free(job.data);
   job.data = NULL;
@@ -482,9 +502,31 @@ bool snapshotMayWait() {
 
 void snapshotWipe() {
   esp_partition_erase_range(statePartition, placeBase, placeSlots * SLOT_SIZE);
+  if (prefs.isKey(leftKey(gameNow)))
+    prefs.remove(leftKey(gameNow));
 }
 
-void snapshotSaveBlocking(uint32_t timeoutMs) {
+// ---- the game as it was left ------------------------------------------------------------------------------------------------
+// The slot (its CRC, stirred with its number) in the upper half, the checksum of the ROM in memory when it was made in the lower.
+static uint64_t leftMark(const SnapshotHeader &h, uint32_t romCrc) {
+  return (uint64_t)(h.crc ^ (h.seq * 0x9E3779B1u)) << 32 | romCrc;
+}
+
+void snapshotMarkLeft(uint32_t romCrc) {
+  SnapshotHeader h;
+  if (newestSlotAt(placeBase, placeSlots, &h) < 0)
+    return;
+  prefs.putULong64(leftKey(gameNow), leftMark(h, romCrc));
+}
+
+bool snapshotLeftAsMarked(uint32_t romCrc) {
+  SnapshotHeader h;
+  if (!prefs.isKey(leftKey(gameNow)) || newestSlotAt(placeBase, placeSlots, &h) < 0)
+    return false;
+  return prefs.getULong64(leftKey(gameNow), 0) == leftMark(h, romCrc);
+}
+
+bool snapshotSaveBlocking(uint32_t timeoutMs) {
   if (job.active) {  // one that waited for a quiet moment has the game as it was then: this save is of now
     free(job.copy);
     free(job.data);
@@ -492,7 +534,10 @@ void snapshotSaveBlocking(uint32_t timeoutMs) {
     job.active = false;
   }
   snapshotBegin();
-  const uint32_t t0 = millis();
+  if (!job.active)
+    return false;
+  const uint32_t seq = job.header.seq, t0 = millis();
   while (job.active && millis() - t0 < timeoutMs)
     snapshotStep();
+  return !job.active && writtenSeq == seq;
 }

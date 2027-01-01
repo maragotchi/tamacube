@@ -16,6 +16,7 @@
 #include <board_motion.h>
 #include <board_serial.h>
 #include <board_shake.h>
+#include <board_volume.h>
 
 #include <atomic>
 
@@ -32,13 +33,14 @@ struct AppMenu {
   const AppMenuRow *rows;                 // its own settings: on "Game specific settings", or on the menu itself when there is only one
   int rowCount;
   const char *brightnessKey;              // NVS
-  const char *(*volumeName)();
-  void (*nextVolume)();
+  int (*volume)();                        // board_volume.h: 0 to VOLUME_STEPS
+  void (*setVolume)(int steps);           // saved, with a short beep at it
   bool (*takeCard)();                     // the card is the caller's until giveCard(). False: there is none to read
   void (*giveCard)();
   bool (*isPlaying)(const BoardGame &g);  // is this the game being played?
   const char *(*romPath)();               // its file: its picture in the list goes by that name
   void (*save)();                         // all of the game, before the board restarts into another app
+  void (*forGame)();              // may be null: called before save when another game was picked, not for the USB drive
   void (*beforeRestart)();                // the sound and the sensor off
   void (*powerOff)();                     // saves and switches off
   BoardUsbFrom usbFrom;
@@ -339,6 +341,8 @@ static void readGames() {
     return;
   gamesStale = false;
   gamesBeingRead = true;
+  filesSeen = 0;  // (a second read does not start with the first one's numbers on the loading screen)
+  gamesFound = 0;
   const uint32_t t0 = millis();
   static bool card;
   card = app->takeCard();
@@ -691,6 +695,8 @@ static void startGame(const BoardGame &g) {
     note = "That game could not be started.";
     return;
   }
+  if (app->forGame)
+    app->forGame();
   const bool named = g.app == BOARD_APP_TAMA;  // the Tamagotchi app is told the name; the others go by their own
   prefs.putString("ldname", named ? g.tag : "");
   leaveFor(named ? g.tag : g.name);  // the words the Tamagotchi app shows for the same pick (its lifecycle.cpp, targetName)
@@ -698,8 +704,10 @@ static void startGame(const BoardGame &g) {
 
 static uint32_t loadingSince = 0;
 static void drawLoading() {
-  char found[32];
-  snprintf(found, sizeof found, "%d %s found", (int)gamesFound, gamesFound == 1 ? "ROM" : "ROMs");
+  char found[32] = "";
+  const int n = gamesFound;
+  if (n > 0)  // no "0 ROMs found" while the reader still waits for the card (the owner, 1 January: it stood there until all came at once)
+    snprintf(found, sizeof found, "%d %s found", n, n == 1 ? "ROM" : "ROMs");
   menuLookTitle("Game selection");
   menuLookLoading("Looking for ROMs", filesSeen, filesLastTime, millis() - loadingSince, found);
 }
@@ -1067,7 +1075,7 @@ static List pageList;
 static void rowValue(uint8_t row, char *out, size_t size) {
   switch (row) {
     case ROW_BRIGHTNESS: snprintf(out, size, "%d%%", brightness * 100 / BRIGHTNESS_STEPS); break;
-    case ROW_VOLUME: strlcpy(out, app->volumeName(), size); break;
+    case ROW_VOLUME: boardVolumeText(app->volume(), out, size); break;
     case ROW_STRETCH: strlcpy(out, screenStretched() ? "On" : "Off", size); break;
     case ROW_BATTERY_ICON: strlcpy(out, boardMeterModeName(), size); break;
     case ROW_DIRECTION: strlcpy(out, boardRotationFlipped() ? "Flipped" : "Normal", size); break;
@@ -1192,6 +1200,26 @@ static void showNote() {
   show(MENU_FOOT_TOP, MENU_KEPT_BOTTOM, drawPage);
 }
 
+static void drawVolume() {
+  char text[8];
+  boardVolumeText(app->volume(), text, sizeof text);
+  menuLookVolume(app->volume(), text);
+}
+static void runVolume() {
+  showSheet(drawVolume);
+  keysAfresh();
+  for (;;) {
+    const uint8_t events = look().events;
+    if (events & (MENU_BACK | MENU_UP))
+      return;
+    const int steps = menuVolumeStep(app->volume(), events);
+    if (steps == app->volume())
+      continue;
+    app->setVolume(steps);
+    show(MENU_VOLUME_ROWS_TOP, MENU_VOLUME_ROWS_BOTTOM, drawVolume);
+  }
+}
+
 // B on a row. False: the menu closes.
 static bool choose(uint8_t row) {
   const uint32_t sheetsBefore = sheetsShown;
@@ -1226,7 +1254,7 @@ static bool choose(uint8_t row) {
       armed = true;
       break;
     case ROW_BRIGHTNESS: nextBrightness(); break;
-    case ROW_VOLUME: app->nextVolume(); break;
+    case ROW_VOLUME: runVolume(); break;
     case ROW_STRETCH:
       screenSetStretched(!screenStretched());
       showFrame();

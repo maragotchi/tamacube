@@ -20,6 +20,14 @@ bool emulationCallPending();
 // A link is moving data, or the game sits in its link code waiting for one to start: writes to the card and the flash can wait.
 bool emulationLinkOpen();
 
+// The toy's own start menu after a reset-button press on a game that was left (core/loadwatch.h): its LOAD puts the game back exactly as
+// it was left, not the toy's own older save. emulationWatchStartMenu: the game in memory is that game, the reset button was just pressed.
+// emulationStartMenuUp: the choice is still open, and the saved game as it was left must stay the saved one (no snapshot, no preview).
+// `ownSave`: the owner pressed the reset button ("Reset device"), the toy's LOAD brings the toy's own last save; the game as it was left
+// stays the saved one while the choice is open, so leaving there and coming back still finds it.
+void emulationWatchStartMenu(bool ownSave = false);
+bool emulationStartMenuUp();
+
 // ---- diagnostics (serial) -------------------------------------------------------------------------------------------------
 void emulationPrintLinkReport();   // 'Q': link, audio and render health
 void emulationPrintIrByteLog();    // 'I': UART IR byte timeline

@@ -14,7 +14,7 @@ constexpr int BOARD_FRAME_W = 48, BOARD_FRAME_PICTURE = 384;  // the frame's wid
 // ---- the border --------------------------------------------------------------------------------------------------------------------------
 // /borders/<name>.bdr, put on the card by the web app: "TBDR", 480 and 48 as two little-endian 16-bit numbers, then the frame's four strips
 // in RGB565: top 480 x 48, bottom 480 x 48, left 48 x 384, right 48 x 384.
-constexpr int BOARD_BORDER_NAME = 32, BOARD_BORDER_MAX = 40;
+constexpr int BOARD_BORDER_NAME = 32, BOARD_BORDER_MAX = 250;  // (40 until 31 December: the owner; the web app's borderLimit knows both)
 
 // Reads the settings and the chosen border's file. `app` ends the names of this app's own settings ("smart", "pix"). Everything here that
 // reads the card (this, boardBorderUse, List and Picture) wants it mounted, and called by whoever may read it now (the app's own lock).

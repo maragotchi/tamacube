@@ -45,7 +45,7 @@ static void readSpeed() {
   useSpeed();
 }
 static void speedValue(char *out, size_t size) {
-  static const char *const NAMES[SPEEDS] = {"Fast menus", "Toy", "Fast"};
+  static const char *const NAMES[SPEEDS] = {"Fast menus", "Original", "Fast"};  // ("Toy" until 1 January: the owner)
   strlcpy(out, NAMES[speed], size);
 }
 static const char *nextSpeed() {
@@ -96,12 +96,24 @@ static const char *chooseCard() {
 }
 
 // ---- leaving the game --------------------------------------------------------------------------------------------------------------------------
+// Every page the game changed goes into /smart.bin, then its state into /smart.sav (it goes on from there next time), and the clocks into NVS.
+//
+// Another game and a power off leave no state on purpose: the game comes back restarted, at its CONTINUE / RESET ALL, from its own save, as the
+// Pix and the games of the Tamagotchi app do (the owner, 31 December 2026). It saves itself at every change of screen (PC, 31 December: both
+// save pages written on each of them, none while it idles), so what is lost is where it stood on the screen it was left on.
+// The USB drive and an update from the web page still go on from the same moment.
 static bool savedWhole;  // the last saveGame left nothing behind
-static void saveGame() {  // coming back, the Smart goes on where it was
+static bool restartNext = false;
+static void comeBackRestarted() {
+  restartNext = true;
+}
+static void saveGame() {
   while (boardShotWaiting() || boardReplaySaving())
     delay(2);  // a screenshot, or a replay, is still being written
   boardReplayStop();
-  savedWhole = resumeSave();
+  if (restartNext)
+    resumeDrop();
+  savedWhole = !restartNext && resumeSave();
   if (!savedWhole) {
     romCacheSaveAll();
     savedWhole = !romCacheDirty();
@@ -115,6 +127,7 @@ static void beforeRestart() {
 [[noreturn]] static void powerOff() {
   Serial.println("[smart] power off");
   boardAudioOff();
+  comeBackRestarted();
   saveGame();
   gfx->setBrightness(0);
   pmuSoftOff();  // B wakes it
@@ -141,13 +154,14 @@ static const AppMenu MENU = {
     .rows = ROWS,
     .rowCount = sizeof ROWS / sizeof ROWS[0],
     .brightnessKey = "smbrt",
-    .volumeName = soundVolumeName,
-    .nextVolume = soundNextVolume,
+    .volume = soundVolume,
+    .setVolume = soundSetVolume,
     .takeCard = takeCard,
     .giveCard = romCacheUnlock,
     .isPlaying = [](const BoardGame &g) { return g.app == BOARD_APP_SMART; },
-    .romPath = [] { return "/smart.bin"; },
+    .romPath = [] { return romCachePath(); },
     .save = saveGame,
+    .forGame = comeBackRestarted,
     .beforeRestart = beforeRestart,
     .powerOff = powerOff,
     .usbFrom = BOARD_USB_FROM_SMART,
@@ -194,16 +208,17 @@ void switchToTamagotchiApp(bool save) {
   const bool menuWasOpen = screenMenuOpen();
   screenSetMenuOpen(true);
   blackPanel();  // while it saves, as when the Tamagotchi app switches games
-  if (save)
+  if (save) {
+    comeBackRestarted();  // as Game selection with another game picked
     saveGame();
+  }
   prefs.putBool("pickgame", true);   // the Tamagotchi app opens its game list first (the same "tama" namespace)
   prefs.putBool("fromsmart", true);  // ... with the Smart marked as the game being played
   const esp_partition_t *app = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
   uint8_t first = 0;
   if (!app || esp_partition_read(app, 0, &first, 1) != ESP_OK || first != IMAGE_MAGIC || esp_ota_set_boot_partition(app) != ESP_OK) {
     Serial.println("[smart] the Tamagotchi app is not installed");
-    if (save)
-      resumeDrop();  // the game goes on here: the state just saved would soon be out of date
+    restartNext = false;  // the game goes on here
     prefs.putBool("pickgame", false);
     prefs.putBool("fromsmart", false);
     gfx->setTextSize(3);

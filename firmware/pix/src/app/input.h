@@ -31,14 +31,17 @@ uint32_t inputPolls();  // how many times so far: one more means the keys have b
 // task only, as inputPoll(): the two talk to the same chip.
 void inputTouchOn(bool on);
 unsigned inputMask();      // what the toy should see: PIX_KEY_* bits (core.h)
+unsigned inputDown();      // A, B and C as they are down at this moment, not kept down for the toy's sake
+uint8_t inputPresses(int button);  // how often A, B or C (0 to 2) has gone down, a running count
+bool inputSliding();       // the finger on the glass has moved since it came down: it may be drawing a slide
 int inputTakeColourTap();  // a colour dot tapped since the last call (screen.h: 0..4), else -1; such a touch is no button
 bool inputMenuTap(int *x, int *y);  // while a menu is open: a finger has come down since the last call, at (x, y) of the panel
 RawKeys inputKeys();       // the keys as they were at the last inputPoll()
 int inputZoneAt(int x);    // the PIX_KEY_ of the touch zone at panel column x
 void inputSetPhoto(int photo);  // what the shutter would do now, PIX_PHOTO_* of core.h: from the loop task, after every frame
-// How a photo is taken now, for the labels: B is the shutter; C goes back from the camera; the "Photo" button is there.
+// How a photo is taken now, for the labels: B is the shutter; C goes back from the camera.
 struct PhotoKeys {
-  bool onB, backOnC, button;
+  bool onB, backOnC;
   bool operator==(const PhotoKeys &) const = default;
 };
 PhotoKeys inputPhotoKeys();

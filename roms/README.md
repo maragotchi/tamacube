@@ -13,7 +13,7 @@ the Pix app each look for their own file by name, in the card's top folder.
 | `meets.bin` | Tamagotchi **Meets** (GeneralPlus GPEL3101A) | 8 MB | Tamagotchi app | |
 | `smart.bin` | Tamagotchi **Smart**: English, or the Japanese Mint or Niziu | 16 MB | Smart app | the card must hold it as `/smart.bin` (the web app puts it there). Another version runs without the native routines, too slowly |
 | `pix_party.bin` | Tamagotchi **Pix Party** (Sonix SNC7320) | 8 MB | Pix app | the card must hold it as `/pix_party.bin` (the web app puts it there); the Pix app does not start without it |
-| `pix_v3.bin` | Tamagotchi **Pix**, the earlier game on the same Sonix hardware (firmware of March 2022) | 8 MB | Pix app | optional, as `/pix_v3.bin`: *Pix version* in the Pix app's menu switches between the two. A Pix on its other, GeneralPlus chip is a different machine and does not run |
+| `pix_v3.bin` | Tamagotchi **Pix**, the earlier game on the same Sonix hardware (firmware of March 2022) | 8 MB | Pix app | optional, as `/pix_v3.bin`: both are listed under *Game selection*. A Pix on its other, GeneralPlus chip is a different machine and does not run |
 
 Also recognised by the Tamagotchi app if you have them: iD, iD Melody, iD L 15th Anniversary, Princess Spacey, 4U, 4U+, Hexagontchi (Plus
 Color v042), the TamaTown Tama-Go (640 KB) and the Tamagotchi Friends (768 KB, European; both are 6502 games), and the first-generation

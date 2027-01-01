@@ -8,6 +8,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <TamaBoard.h>
+#include <board_card.h>
 #include <board_frame.h>
 #include <board_serial.h>
 #include <board_replay.h>
@@ -261,6 +262,7 @@ void setup() {
   prefs.begin("tama", false);
   inputBegin();
   menuBegin();
+  boardMicOff();  // on only while the pet's SPEAK listens (sound.cpp)
   memMark("prefs+input");
   powerLastRun = psramText(LAST_RUN_BYTES, "no record");
   powerLastHang = psramText(LAST_HANG_BYTES, "none");
@@ -285,7 +287,7 @@ void setup() {
   } else {
     boardLoadingForget();  // the loading screen off for the message
     gfx->fillScreen(RGB565_BLACK);
-    screenMessage(romStatus == RomStatus::NoCard ? "No microSD card" : "/smart.bin missing");
+    screenMessage(romStatus == RomStatus::NoCard ? (boardCardAnswers() ? "Can't read the microSD card" : "No microSD card") : "/smart.bin missing");
     stoppedHint();
     return;
   }
@@ -295,7 +297,7 @@ void setup() {
   const int known = sm_version_known(&versionSum);
   Serial.printf("[smart] %s; the game is %s (%08x)\n", sm_code_kind, known == 1 ? "English" : known == 2 ? "Japanese" : "another version, played without the native routines: slow", (unsigned)versionSum);
   memMark("emulator");
-  resumeLoad();  // back from the Tamagotchi app or a power off: the game goes on where it was
+  resumeLoad();  // back from the USB drive or an update: the game goes on where it was (after another game or a power off there is no state)
   modsBegin();
   sm_set_audio_rate(SOUND_RATE);
   double clock = prefs.getDouble("smclk", 0.0);  // the clock chip keeps its time across restarts (not the time spent off)

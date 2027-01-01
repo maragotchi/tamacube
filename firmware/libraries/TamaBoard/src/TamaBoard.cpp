@@ -375,6 +375,9 @@ static bool codecConfigure() {
   ok = es8311_sample_frequency_config(codec, clock.mclk_frequency, clock.sample_frequency) == ESP_OK && ok;
   ok = es8311_microphone_config(codec, false) == ESP_OK && ok;
   ok = es8311_voice_volume_set(codec, codecVolume, NULL) == ESP_OK && ok;
+  // The codec keeps its registers through a restart and a flash (it has power as long as the cell does), and its reset leaves the mute as
+  // it was: firmware that had muted it would leave every game silent.
+  ok = es8311_voice_mute(codec, false) == ESP_OK && ok;
   return ok;
 }
 
@@ -456,10 +459,30 @@ int boardAudioSetVolume(uint8_t volume) {
   return now;
 }
 
+bool boardMicOn() {
+  // As Espressif's driver sets it up for 16-bit I2S, the clocks given to it (256 x the rate), with the first two microphones only.
+  static const uint8_t writes[][2] = {
+      {0x00, 0xFF}, {0x00, 0x32},                              // its reset
+      {0x01, 0x34},                                            // the clocks of microphones 1 and 2
+      {0x09, 0x30}, {0x0A, 0x30},                              // its start-up times
+      {0x23, 0x2A}, {0x22, 0x0A}, {0x21, 0x2A}, {0x20, 0x0A},  // the high-pass filters
+      {0x11, 0x60}, {0x12, 0x00},                              // 16 bits, plain I2S
+      {0x40, 0xC3}, {0x41, 0x70}, {0x42, 0x70},                // the references; 2.87 V for the microphones
+      {0x43, 0x1A}, {0x44, 0x1A}, {0x45, 0x00}, {0x46, 0x00},  // 30 dB for 1 and 2, 3 and 4 off
+      {0x47, 0x08}, {0x48, 0x08}, {0x49, 0xFF}, {0x4A, 0xFF},  // their power
+      {0x07, 0x20}, {0x02, 0xC1}, {0x04, 0x01}, {0x05, 0x00},  // the dividers for 256 clocks a sample
+      {0x06, 0x04}, {0x4B, 0x0F}, {0x4C, 0xFF},
+      {0x00, 0x71}, {0x00, 0x41}};                             // and go
+  bool ok = true;
+  for (const auto &w : writes)
+    ok = i2cWrite(0, ES7210_I2C_ADDRESS, w, sizeof w, 1000) == ESP_OK && ok;
+  return ok;
+}
+
 void boardMicOff() {
-  // The same register writes as the ES7210 driver's stop function: every channel's clock and power off.
-  static const uint8_t writes[][2] = {{0x47, 0xFF}, {0x48, 0xFF}, {0x49, 0xFF}, {0x4A, 0xFF},
-                                      {0x4B, 0xFF}, {0x4C, 0xFF}, {0x06, 0x07}};
+  // The same register writes as the ES7210 driver's stop function: every channel's power, the references and the clocks off.
+  static const uint8_t writes[][2] = {{0x47, 0xFF}, {0x48, 0xFF}, {0x49, 0xFF}, {0x4A, 0xFF}, {0x4B, 0xFF},
+                                      {0x4C, 0xFF}, {0x40, 0xC0}, {0x01, 0x7F}, {0x06, 0x07}};
   for (const auto &w : writes) {
     Wire.beginTransmission(ES7210_I2C_ADDRESS);
     Wire.write(w[0]);
@@ -530,6 +553,9 @@ bool boardAudioBegin(I2SClass &i2s, uint32_t rate, uint8_t volume, const char *t
 }
 
 void boardMicOff() {}
+bool boardMicOn() {
+  return false;
+}
 
 void boardAudioOff() {
   ledcWrite(PIN_PIEZO, 0);

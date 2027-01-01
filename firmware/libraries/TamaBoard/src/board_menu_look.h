@@ -208,6 +208,32 @@ inline void menuLookHints(const char *choose, bool list = true) {
   menuLookCKey(list ? "up" : nullptr, "hold: back", list ? MENU_FAINT : MENU_QUIET);
 }
 
+// The volume's own screen: ten bars, 10 percent each, and what they come to. A turns it down, B up (the owner, 31 December), C goes back.
+constexpr int MENU_VOLUME_COUNT = 10, MENU_VOLUME_BAR_W = 24, MENU_VOLUME_STEP = 32;
+#ifdef TAMA_BOARD_LCD154
+constexpr int MENU_VOLUME_X = 80;  // (a multiple of 8 from the sheet's edge: whole pixels on the small screen)
+#else
+constexpr int MENU_VOLUME_X = 84;
+#endif
+constexpr int MENU_VOLUME_BOTTOM = 304, MENU_VOLUME_TEXT_Y = 344;
+constexpr int MENU_VOLUME_ROWS_TOP = 120, MENU_VOLUME_ROWS_BOTTOM = 360;  // all that a press changes
+inline void menuLookVolume(int steps, const char *text) {
+  menuLookTitle("Volume");
+  for (int i = 0; i < MENU_VOLUME_COUNT; i++) {
+    const int h = 32 + 16 * i;
+    uiFillRound(MENU_VOLUME_X + i * MENU_VOLUME_STEP, MENU_VOLUME_BOTTOM - h, MENU_VOLUME_BAR_W, h, 4, i < steps ? MENU_ACCENT : MENU_TRACK);
+  }
+  uiTextCentered(UI_FONT_HEAD, UI_W / 2, MENU_VOLUME_TEXT_Y, text, MENU_TEXT);
+  uiTextCentered(UI_FONT_SMALL, MENU_KEY_A_X, MENU_HINT_Y, "down", MENU_QUIET);
+  uiTextCentered(UI_FONT_SMALL, MENU_KEY_B_X, MENU_HINT_Y, "up", MENU_QUIET);
+  menuLookCKey(nullptr, "back", MENU_QUIET);
+}
+// What the keys make of it there. (C, tapped or held, leaves.)
+inline int menuVolumeStep(int steps, uint8_t events) {
+  const int next = steps + ((events & MENU_CHOOSE) ? 1 : 0) - ((events & MENU_DOWN) ? 1 : 0);
+  return next < 0 ? 0 : next > MENU_VOLUME_COUNT ? MENU_VOLUME_COUNT : next;
+}
+
 // The mark of a row that opens (a folder of games): drawn, two pixels thick, its tip at (rightX, centreY).
 inline void menuLookChevron(int rightX, int centreY, uint16_t colour) {
   for (int k = 0; k < 6; k++) {

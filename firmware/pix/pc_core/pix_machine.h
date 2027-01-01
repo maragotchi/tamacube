@@ -100,6 +100,9 @@ PIX_API void pix_set_clock(int64_t ticks);
 // Keep both across runs of the host to keep the toy's time and alarm.
 PIX_API void pix_rtc_get(uint8_t *regs16, int64_t *offset_ticks);
 PIX_API void pix_rtc_set(const uint8_t *regs16, int64_t offset_ticks);
+// 1: *ticks is the clock chip's time less the time of the toy's last save (the earlier Pix with a save only; else 0). Below 0 the toy never
+// gets past its loading screen: it lives through the seconds from its save to now one by one, until the two are equal.
+PIX_API int pix_since_save(int64_t *ticks);
 
 // Flash pages the toy changed: the first changed page at or after `from`, or -1. pix_flash_clean(n) once the host has
 // written it back.
@@ -176,6 +179,16 @@ PIX_API uint32_t pix_state_bytes(void);
 // since 2026-11-12: waiting loops of this firmware (known by its ROM identity) that the CPU skips to the next tick, as it
 // does the FreeRTOS idle loop: on (1, the default) or off. pix_idle_points(): the loop addresses in use (none for an unknown ROM).
 PIX_API void pix_idle_skips(int on);
+// since 31 Dec 2026: how soon a tap of A, B or C acts. PIX_TAPS_TOY (the default): as on the toy, which waits 0.16 s and for the button to
+// be let go. PIX_TAPS_QUICK: after 0.05 s, held or not. PIX_TAPS_SLIDING: as soon as it is let go, while a finger moves over the buttons
+// (a slow slide is no tap). Slides, long presses and all three at once are the toy's own in each. Not part of the state.
+// PIX_TAPS_NOW: at the first look, when the next press waits already.
+enum { PIX_TAPS_TOY, PIX_TAPS_QUICK, PIX_TAPS_SLIDING, PIX_TAPS_NOW };
+PIX_API void pix_quick_taps(int how);
+// For a host that plays presses one after another (button 0 A, 1 B, 2 C; asked between frames):
+PIX_API int pix_tap_taken(int button);    // a tap held down has been taken since the last call
+PIX_API int pix_tap_pending(int button);  // held down: 1 the toy has not looked yet, 2 it has and may take it, 0 neither
+PIX_API int pix_tap_ready(int button);    // let go, and the toy has seen that: it takes the next press
 PIX_API int pix_idle_points(uint32_t *out, int max);
 // since 2026-11-12 (2): counts of the ways out of the CPU's fast path since the program started, for measuring: which =
 // one of ARM_COUNT_* (arm_core.h: slow-path entries by cause, instruction-page changes and their cache hits, page lookups,

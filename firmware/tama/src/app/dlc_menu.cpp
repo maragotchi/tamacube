@@ -3,6 +3,8 @@
 #include <SD.h>
 #include <dirent.h>
 #include <esp_heap_caps.h>
+#include <esp_rom_crc.h>
+#include <ff.h>
 extern "C" {
 #include <esp32s3/rom/tjpgd.h>
 }
@@ -15,6 +17,7 @@ extern "C" {
 #include "lifecycle.h"
 #include "menus.h"
 #include "ui.h"
+#include "version.h"
 #include <board_menu_look.h>
 
 // The positions, colours and pieces are TamaBoard's board_menu_look.h, as in the menu these lists open from.
@@ -26,7 +29,7 @@ struct ItemLayout {
 constexpr ItemLayout ITEM_LAYOUT = {112, 1, 216, ROW_H, 4};  // room for a 32 x 30 picture at three times its size
 constexpr ItemLayout PIERCE_LAYOUT = {112, 2, 216, ROW_H, 4};  // a Deco Pierce's 128 x 28 name banner at twice its size
 constexpr ItemLayout BIG_PICTURE_LAYOUT = {104, 3, 320, ROW_H, 1};  // the picture is the point: the sheet's whole width, and under it the one name
-constexpr int THUMB_MAX_W = 128, THUMB_MAX_H = 72, SMALL_THUMB = 32, SMALL_THUMB_SCALE = 3;
+constexpr int THUMB_MAX_W = 128, THUMB_MAX_H = 128, SMALL_THUMB = 32, SMALL_THUMB_SCALE = 3;
 constexpr int MEDIUM_THUMB = 46, MEDIUM_THUMB_SCALE = 2;  // the 4U's taller characters, in the room above the list
 constexpr size_t JPEG_WORK_BYTES = 3100;
 constexpr int NAME_CHARS = 56;
@@ -64,6 +67,7 @@ struct Category {
   const char *label, *folder;
   int store, secondStore;  // the stores it fills: a VDP pierce takes a destination and recipes. No store: Deco Pierces (dlc.h)
   const ItemLayout *layout;
+  bool fridge;  // food: what is marked for the home goes in the fridge instead, one store for meals and snacks (m!x, Meets, On)
 };
 static bool isDeco(const Category &category) {  // .bin files that are plugged in, not installed
   return category.store < 0;
@@ -80,6 +84,8 @@ static const Category PS_CATEGORIES[] = {
     {"Items", "/dlc/Items", DLC_ITEMS, -1, &ITEM_LAYOUT},
     {"Wallpapers", "/dlc/Wallpapers", DLC_WALLPAPERS, -1, &BIG_PICTURE_LAYOUT},
     {"Destinations", "/dlc/Destinations", DLC_DESTINATIONS, -1, &ITEM_LAYOUT},
+    {"Recipes", "/dlc/Recipes", DLC_RECIPES, -1, &ITEM_LAYOUT},  // for cooking with a friend; the parts of a VDP pierce share the store
+    {"Stamp Cards", "/dlc/Stamp Cards", DLC_STAMPS, -1, &ITEM_LAYOUT},
 };
 static const Category IDL_CATEGORIES[] = {
     {"Games", "/dlc_idl/Games", DLC_GAMES, -1, &ITEM_LAYOUT},
@@ -121,10 +127,29 @@ static const Category FOURU_CATEGORIES[] = {
     {"Gashapon", "/dlc_4u/Gashapon", DLC_GASHAPON, -1, &ITEM_LAYOUT},
     {"Characters", "/dlc_4u/Characters", DLC_CHARACTERS, -1, &ITEM_LAYOUT},
 };
-static const Category MIX_CATEGORIES[] = {  // the m!x: only what was proven to show in the game (dlc.cpp)
-    {"Food", "/dlc_mix/Food", DLC_MEALS, -1, &ITEM_LAYOUT},
+// The m!x, the Meets and the On: the folders are where the web page puts them, but every file is listed by its record, wherever it is
+// (lookForOthers). Until 0.9.12 the m!x had a folder Food for all food, and its accessories were in Items.
+static const Category MIX_CATEGORIES[] = {
+    {"Games", "/dlc_mix/Games", DLC_GAMES, -1, &ITEM_LAYOUT},
+    {"Meals", "/dlc_mix/Meals", DLC_MEALS, -1, &ITEM_LAYOUT, true},
+    {"Snacks", "/dlc_mix/Snacks", DLC_SNACKS, -1, &ITEM_LAYOUT, true},
     {"Items", "/dlc_mix/Items", DLC_ITEMS, -1, &ITEM_LAYOUT},
+    {"Accessories", "/dlc_mix/Accessories", DLC_ACCESSORIES, -1, &ITEM_LAYOUT},
+    {"Rooms", "/dlc_mix/Rooms", DLC_WALLPAPERS, -1, &BIG_PICTURE_LAYOUT},
+    {"Destinations", "/dlc_mix/Destinations", DLC_DESTINATIONS, -1, &ITEM_LAYOUT},
 };
+static const Category MEETS_CATEGORIES[] = {
+    {"Games", "/dlc_meets/Games", DLC_GAMES, -1, &ITEM_LAYOUT},
+    {"Meals", "/dlc_meets/Meals", DLC_MEALS, -1, &ITEM_LAYOUT, true},
+    {"Snacks", "/dlc_meets/Snacks", DLC_SNACKS, -1, &ITEM_LAYOUT, true},
+    {"Items", "/dlc_meets/Items", DLC_ITEMS, -1, &ITEM_LAYOUT},
+    {"Accessories", "/dlc_meets/Accessories", DLC_ACCESSORIES, -1, &ITEM_LAYOUT},
+    {"Rooms", "/dlc_meets/Rooms", DLC_WALLPAPERS, -1, &BIG_PICTURE_LAYOUT},
+    {"Destinations", "/dlc_meets/Destinations", DLC_DESTINATIONS, -1, &ITEM_LAYOUT},
+};
+static bool listsByRecord() {
+  return gameIsMix() || game.isMeets;
+}
 static const Category *categories = PS_CATEGORIES;
 static int categoryCount = 0;
 
@@ -148,13 +173,14 @@ void dlcMakeFolders() {
   made = true;
   // The last folders made below there: the card has them all, and looking at each of the ~50 took 2.5 s off the first opening of
   // the game list (20 November). A folder taken away by hand comes back once these two are gone too.
-  if (SD.exists("/pix_camera") && SD.exists("/dlc_4u/Characters") && SD.exists("/dlc_mix/Items"))
+  if (SD.exists("/pix_camera") && SD.exists("/dlc_4u/Characters") && SD.exists("/dlc_meets/Destinations"))
     return;
   makeCategoryFolders("/dlc", PS_CATEGORIES, sizeof PS_CATEGORIES / sizeof PS_CATEGORIES[0]);
   makeCategoryFolders("/dlc_idl", IDL_CATEGORIES, sizeof IDL_CATEGORIES / sizeof IDL_CATEGORIES[0]);
   makeCategoryFolders("/dlc_id", ID_CATEGORIES, sizeof ID_CATEGORIES / sizeof ID_CATEGORIES[0]);
   makeCategoryFolders("/dlc_4u", FOURU_CATEGORIES, sizeof FOURU_CATEGORIES / sizeof FOURU_CATEGORIES[0]);
   makeCategoryFolders("/dlc_mix", MIX_CATEGORIES, sizeof MIX_CATEGORIES / sizeof MIX_CATEGORIES[0]);
+  makeCategoryFolders("/dlc_meets", MEETS_CATEGORIES, sizeof MEETS_CATEGORIES / sizeof MEETS_CATEGORIES[0]);
   makeFolder("/dlc_smart");
   makeFolder("/figures");
   makeFolder("/pix_camera");
@@ -211,7 +237,8 @@ static size_t spriteBytes(const uint8_t *p, size_t n, size_t at) {
   if (at + 8 > n - 2)
     return 0;
   const unsigned w = p[at], h = p[at + 1], top = p[at + 2];
-  if (w < 4 || w > 160 || h < 4 || h > 160 || top < 1 || readBe16(p + at + 4) != 0x01FF)
+  const uint16_t marker = readBe16(p + at + 4);
+  if (w < 4 || w > 160 || h < 4 || h > 160 || top < 1 || !(marker == 0x01FF || (listsByRecord() && marker == 0x00FF)))  // (0x00FF: rooms made by hand)
     return 0;
   const size_t bytes = 4 + 2 * (top + 1) + (top <= 16 ? (w * h + 1) / 2 : w * h);
   return at + bytes <= n - 2 ? bytes : 0;
@@ -297,13 +324,18 @@ static void loadThumb(const char *path) {
   if (!f)
     return;
   const size_t size = f.size(), nameLength = strlen(path);
-  const bool pierceChip = nameLength > 4 && !strcasecmp(path + nameLength - 4, ".bin") && !gameIs4U();
+  uint8_t start[6] = {};
+  f.read(start, sizeof start);
+  f.seek(0);
+  const bool deco = !strncmp(path, "/dlc/Deco Pierces/", 18);  // a whole chip, whatever it starts with
+  const bool recordAlone = !deco && !memcmp(start, "TAMAGO", 6), jpeg = !deco && start[0] == 0xFF && start[1] == 0xD8;
+  const bool pierceChip = nameLength > 4 && !strcasecmp(path + nameLength - 4, ".bin") && !gameIs4U() && !recordAlone && !jpeg;
   uint8_t *data = size && size <= PICTURE_FILE_MAX ? (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM) : NULL;
   uint8_t *work = (uint8_t *)heap_caps_malloc(JPEG_WORK_BYTES, MALLOC_CAP_SPIRAM);
   if (data && pierceChip) {
     if (f.read(data, size) == size)
       decodePierceBanner(data, size);
-  } else if (data && gameIs4U()) {
+  } else if (data && (recordAlone || (gameIs4U() && !jpeg))) {
     if (f.read(data, size) == size)
       decodeSprite(data, size);
   } else if (data && work && f.read(data, size) == size) {
@@ -323,18 +355,22 @@ static void loadThumb(const char *path) {
 static void drawThumb(uint16_t *canvas, const ItemLayout &layout) {
   if (!thumbW)
     return;
-  const int scale = thumbW <= SMALL_THUMB && thumbH <= SMALL_THUMB ? SMALL_THUMB_SCALE
-                    : thumbW <= MEDIUM_THUMB && thumbH <= MEDIUM_THUMB ? MEDIUM_THUMB_SCALE
-                                                                       : layout.pictureScale;
+  const int room = layout.listTop - layout.pictureY;
+  int scale = thumbW <= SMALL_THUMB && thumbH <= SMALL_THUMB ? SMALL_THUMB_SCALE
+              : thumbW <= MEDIUM_THUMB && thumbH <= MEDIUM_THUMB ? MEDIUM_THUMB_SCALE
+                                                                 : layout.pictureScale;
+  while (scale > 1 && thumbH * scale > room * 5 / 4)
+    scale--;
+  const int rows = min(thumbH, room / scale), firstRow = (thumbH - rows) / 2;  // a room of 128 x 128 at twice its size: all but a strip at its top and bottom
   const int x0 = thumbW * scale > MENU_RIGHT - MENU_LEFT ? MENU_SHEET_X + (MENU_SHEET_W - thumbW * scale) / 2 : MENU_LEFT;
 #ifdef TAMA_BOARD_LCD154
-  uiPicture(x0, layout.pictureY, thumbW * scale, thumbH * scale, [scale](int x, int y) { return thumb[(size_t)(y / scale) * THUMB_MAX_W + x / scale]; });
+  uiPicture(x0, layout.pictureY, thumbW * scale, rows * scale, [scale, firstRow](int x, int y) { return thumb[(size_t)(firstRow + y / scale) * THUMB_MAX_W + x / scale]; });
 #else
-  for (int y = 0; y < thumbH * scale; y++) {
+  for (int y = 0; y < rows * scale; y++) {
     if (layout.pictureY + y < uiClipTop() || layout.pictureY + y >= uiClipBottom())
       continue;  // (only the rows being drawn: ui.h)
     uint16_t *row = canvas + (size_t)(layout.pictureY + y) * UI_W + x0;
-    const uint16_t *src = thumb + (size_t)(y / scale) * THUMB_MAX_W;
+    const uint16_t *src = thumb + (size_t)(firstRow + y / scale) * THUMB_MAX_W;
     for (int x = 0; x < thumbW * scale; x++)
       row[x] = src[x / scale];
   }
@@ -418,12 +454,216 @@ static int scanItems(const char *folder, bool pierces, const char *extension, bo
   return seen;
 }
 
+// Downloads also lie together in one folder for each game, folders in it, whatever they are: each is listed with its own kind, by its record.
+// Reading them all takes the card a while (a full set is 950 files), so what each one is is kept on the card, in KINDS_FILE of the game's folder.
+struct OtherItem {
+  char *path;
+  int8_t category;
+  bool listed;  // in the list that is open
+};
+struct OtherKind {
+  uint32_t key;      // the file's path, size and date in one number
+  int32_t category;  // -1: nothing this game takes
+};
+static OtherItem *others = NULL;
+static OtherKind *otherKinds = NULL;  // only while the folder is looked through
+static int otherCount = 0, kindCount = 0, kindsKnown = 0;
+static bool othersLooked = false;  // since the menu was opened
+constexpr int MAX_OTHERS = 1500, OTHERS_DEPTH = 3;
+constexpr const char *KINDS_FILE = "/.kinds";
+constexpr size_t OTHER_FILE_MAX = 128 * 1024;
+
+static const char *otherFolder() {
+  return gameIsMix()    ? "/dlc/MIX"
+         : game.isMeets ? "/dlc/MEETS"
+         : gameIsIdl() ? "/dlc/IDL"
+         : gameIsId()  ? "/dlc/ID"
+         : gameIs4U()  ? (!strcmp(E->dev.name, "4u-plain") ? "/dlc/4U" : "/dlc/4UPLUS")
+                       : "/dlc/PS";
+}
+
+static void kindsPath(char *out, size_t size) {
+  const char *first = categories[0].folder;  // "/dlc_idl/Games"
+  snprintf(out, size, "%.*s%s", (int)(strrchr(first, '/') - first), first, KINDS_FILE);
+}
+
+static uint32_t kindsVersion() {  // another firmware, or the other 4U: looked at again
+  return esp_rom_crc32_le(esp_rom_crc32_le(0, (const uint8_t *)TAMA_EMU32_VERSION, strlen(TAMA_EMU32_VERSION)), (const uint8_t *)otherFolder(), strlen(otherFolder()));
+}
+
+static void readKinds() {
+  char path[40];
+  kindsPath(path, sizeof path);
+  kindCount = kindsKnown = 0;
+  File f = SD.open(path, FILE_READ);
+  uint32_t version = 0;
+  if (f && f.read((uint8_t *)&version, 4) == 4 && version == kindsVersion())
+    kindCount = kindsKnown = (int)(f.read((uint8_t *)otherKinds, MAX_OTHERS * sizeof *otherKinds) / sizeof *otherKinds);
+  if (f)
+    f.close();
+}
+
+static void writeKinds() {
+  char path[40];
+  kindsPath(path, sizeof path);
+  File f = SD.open(path, FILE_WRITE);
+  if (!f)
+    return;
+  const uint32_t version = kindsVersion();
+  const size_t bytes = kindCount * sizeof *otherKinds;
+  const bool ok = f.write((const uint8_t *)&version, 4) == 4 && f.write((const uint8_t *)otherKinds, bytes) == bytes;
+  f.close();
+  if (!ok)
+    SD.remove(path);
+}
+
+static int categoryOfFile(const char *drivePath, uint32_t size) {  // read with one walk along its path, where SD.open takes three
+  if (!size || size > OTHER_FILE_MAX)
+    return -1;
+  FIL *f = (FIL *)heap_caps_malloc(sizeof(FIL), MALLOC_CAP_SPIRAM);
+  uint8_t *data = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+  UINT got = 0;
+  bool later = false;
+  int store = -1, found = -1;
+  if (f && data && f_open(f, drivePath, FA_READ) == FR_OK) {
+    if (f_read(f, data, size, &got) == FR_OK && got == size)
+      store = dlcStoreOf(data, size, &later);
+    f_close(f);
+  }
+  free(data);
+  free(f);
+  for (int c = 0; c < categoryCount && store >= 0; c++) {
+    if ((categories[c].store == store || categories[c].secondStore == store || (categories[c].fridge && store == DLC_FRIDGE)) && (found < 0 || later))
+      found = c;
+  }
+  return found;
+}
+
+static int kindOfOther(const char *drivePath, const FILINFO &e) {
+  uint32_t key = esp_rom_crc32_le(0, (const uint8_t *)drivePath, strlen(drivePath));
+  const uint32_t more[2] = {(uint32_t)e.fsize, (uint32_t)e.fdate << 16 | e.ftime};
+  key = esp_rom_crc32_le(key, (const uint8_t *)more, sizeof more);
+  static int next = 0;  // the folder comes in the same order each time
+  for (int i = 0; i < kindsKnown; i++) {
+    const int k = (next + i) % kindsKnown;
+    if (otherKinds[k].key == key) {
+      next = k + 1;
+      return otherKinds[k].category;
+    }
+  }
+  const int category = categoryOfFile(drivePath, (uint32_t)e.fsize);
+  if (kindCount < MAX_OTHERS)
+    otherKinds[kindCount++] = {key, category};
+  return category;
+}
+
+static void lookThroughOthers(const char *drivePath, int depth, int *seen) {
+  FF_DIR dir;
+  FILINFO *e = (FILINFO *)heap_caps_malloc(sizeof(FILINFO), MALLOC_CAP_SPIRAM);
+  if (!e || f_opendir(&dir, drivePath) != FR_OK) {
+    free(e);
+    return;
+  }
+  char path[BOARD_PATH_BYTES + 2];  // "0:/dlc/PS/..."
+  while (otherCount < MAX_OTHERS && f_readdir(&dir, e) == FR_OK && e->fname[0]) {
+    menuLoadingStep(++*seen, itemCount);
+    if (e->fname[0] == '.' || strlen(drivePath) + 1 + strlen(e->fname) >= sizeof path)
+      continue;
+    snprintf(path, sizeof path, "%s/%s", drivePath, e->fname);
+    if (e->fattrib & AM_DIR) {
+      if (depth < OTHERS_DEPTH)
+        lookThroughOthers(path, depth + 1, seen);
+      continue;
+    }
+    if (!hasExtension(e->fname, ".jpg") && !hasExtension(e->fname, ".bin") && !(listsByRecord() && hasExtension(e->fname, ".txt")))
+      continue;
+    const int category = kindOfOther(path, *e);
+    char *kept = category < 0 ? NULL : (char *)heap_caps_malloc(strlen(path + 2) + 1, MALLOC_CAP_SPIRAM);
+    if (kept) {
+      strcpy(kept, path + 2);
+      others[otherCount++] = {kept, (int8_t)category, false};
+    }
+  }
+  f_closedir(&dir);
+  free(e);
+}
+
+static void forgetOthers() {
+  for (int i = 0; i < otherCount; i++)
+    free(others[i].path);
+  free(others);
+  others = NULL;
+  otherCount = 0;
+  othersLooked = false;
+}
+
+static void lookForOthers(int *seen) {
+  if (othersLooked || !(SD.exists(otherFolder()) || listsByRecord()))
+    return;
+  othersLooked = true;
+  others = (OtherItem *)heap_caps_malloc(MAX_OTHERS * sizeof *others, MALLOC_CAP_SPIRAM);
+  otherKinds = (OtherKind *)heap_caps_malloc(MAX_OTHERS * sizeof *otherKinds, MALLOC_CAP_SPIRAM);
+  if (others && otherKinds) {
+    const uint32_t t0 = millis();
+    readKinds();
+    char path[16];
+    if (listsByRecord()) {  // its own folder too
+      snprintf(path, sizeof path, "0:%s", gameIsMix() ? "/dlc_mix" : "/dlc_meets");
+      lookThroughOthers(path, 0, seen);
+    }
+    snprintf(path, sizeof path, "0:%s", otherFolder());
+    lookThroughOthers(path, 0, seen);
+    if (kindCount > kindsKnown)
+      writeKinds();
+    Serial.printf("[dlc] %s: %d items, %d files read, %u ms\n", otherFolder(), otherCount, kindCount - kindsKnown, (unsigned)(millis() - t0));
+  }
+  free(otherKinds);
+  otherKinds = NULL;
+}
+
+static void otherName(const OtherItem &item, char *out) {  // NAME_CHARS
+  const char *name = strrchr(item.path, '/') + 1;
+  snprintf(out, NAME_CHARS, "%.*s", (int)strlen(name) - 4, name);
+}
+
+// Adds those of this category to its list. One whose name is in the list already is that item once more.
+static void addOthers(int category, int *seen) {
+  lookForOthers(seen);
+  const int before = itemCount;
+  for (int i = 0; i < otherCount; i++) {
+    others[i].listed = false;
+    if (others[i].category != category || itemCount >= MAX_ITEMS)
+      continue;
+    char name[NAME_CHARS];
+    otherName(others[i], name);
+    bool known = false;
+    for (int k = 0; k < itemCount && !known; k++)
+      known = !strcasecmp(itemNames[k], name);
+    if (known)
+      continue;
+    strcpy(itemNames[itemCount++], name);
+    others[i].listed = true;
+  }
+  if (itemCount > before)
+    qsort(itemNames, itemCount, NAME_CHARS, compareNames);
+}
+
 // The files of one item: a pierce's parts in name order, or the one file.
 static char itemPaths[DLC_MAX_PARTS][2 * NAME_CHARS + 24];
 static const char *itemPathList[DLC_MAX_PARTS];
 
 static int itemFiles(const Category &category, const char *item) {
   int count = 0;
+  for (int i = 0; i < otherCount; i++) {
+    char name[NAME_CHARS];
+    if (!others[i].listed || others[i].category != &category - categories)
+      continue;
+    otherName(others[i], name);
+    if (!strcasecmp(name, item)) {
+      itemPathList[0] = others[i].path;
+      return 1;
+    }
+  }
   if (category.secondStore < 0) {
     snprintf(itemPaths[0], sizeof itemPaths[0], "%s/%s%s", category.folder, item, isDeco(category) ? ".bin" : itemExtension());
     count = 1;
@@ -459,6 +699,8 @@ static int itemFiles(const Category &category, const char *item) {
 static void usageText(const Category &category, char *out, size_t size) {
   if (isDeco(category))
     snprintf(out, size, "%s", dlcPierceIsPluggedIn(NULL) ? "Plugged in" : "");
+  else if (category.fridge)
+    snprintf(out, size, "%d/%d + %d/%d", dlcStoreUsed(DLC_FRIDGE), dlcStoreSlots(DLC_FRIDGE), dlcStoreUsed(category.store), dlcStoreSlots(category.store));
   else if (category.secondStore < 0)
     snprintf(out, size, "%d/%d", dlcStoreUsed(category.store), dlcStoreSlots(category.store));
   else
@@ -498,7 +740,10 @@ static void drawItems(uint16_t *canvas, const Category &category, int selected, 
                  : dlcPierceIsPluggedIn(NULL)              ? "Now choose PIERCE in the game."
                                                            : "");
   } else {
-    usageText(category, status, sizeof status);  // how many of this type are in the game, of how many fit: the count alone
+    if (category.fridge)
+      snprintf(status, sizeof status, "Fridge %d/%d, restaurant %d/%d", dlcStoreUsed(DLC_FRIDGE), dlcStoreSlots(DLC_FRIDGE), dlcStoreUsed(category.store), dlcStoreSlots(category.store));
+    else
+      usageText(category, status, sizeof status);  // how many of this type are in the game, of how many fit: the count alone
     menuLookHelp(status);
   }
   menuLookHints(itemCount ? MENU_CHOOSE_WORD : nullptr, itemCount > 0);
@@ -517,7 +762,9 @@ static void runCategory(uint16_t *canvas, const Category &category) {
   const bool deco = isDeco(category);
   if (deco)
     makeFolder(category.folder);  // cards from before this folder existed
-  const int seen = scanItems(category.folder, category.secondStore >= 0, deco ? ".bin" : itemExtension(), !deco);
+  int seen = listsByRecord() ? 0 : scanItems(category.folder, category.secondStore >= 0, deco ? ".bin" : itemExtension(), !deco);
+  if (!deco)
+    addOthers(index, &seen);
   menuLoadingEnd();
   if (remembered)
     lastCounts[index] = (uint16_t)seen;
@@ -646,6 +893,8 @@ static void scanRemoveTypes() {
   for (int c = 0; c < categoryCount; c++) {
     addRemoveType(categories[c].store);
     addRemoveType(categories[c].secondStore);
+    if (categories[c].fridge)
+      addRemoveType(DLC_FRIDGE);
   }
   for (int store = 0; store < DLC_STORE_COUNT; store++)
     addRemoveType(store);
@@ -794,8 +1043,9 @@ bool dlcMenuRun(uint16_t *given) {
   } else {
     audioSilence();
     Serial.println("[dlc] menu open");
-    categories = gameIsMix() ? MIX_CATEGORIES : gameIsIdl() ? IDL_CATEGORIES : gameIsId() ? ID_CATEGORIES : gameIs4U() ? FOURU_CATEGORIES : PS_CATEGORIES;
+    categories = gameIsMix() ? MIX_CATEGORIES : game.isMeets ? MEETS_CATEGORIES : gameIsIdl() ? IDL_CATEGORIES : gameIsId() ? ID_CATEGORIES : gameIs4U() ? FOURU_CATEGORIES : PS_CATEGORIES;
     categoryCount = gameIsMix() ? sizeof MIX_CATEGORIES / sizeof MIX_CATEGORIES[0]
+                    : game.isMeets ? sizeof MEETS_CATEGORIES / sizeof MEETS_CATEGORIES[0]
                     : gameIsIdl() ? sizeof IDL_CATEGORIES / sizeof IDL_CATEGORIES[0]
                     : gameIsId() ? sizeof ID_CATEGORIES / sizeof ID_CATEGORIES[0]
                     : gameIs4U() ? sizeof FOURU_CATEGORIES / sizeof FOURU_CATEGORIES[0]
@@ -831,6 +1081,7 @@ bool dlcMenuRun(uint16_t *given) {
     }
     Serial.println("[dlc] menu closed");
   }
+  forgetOthers();
   free(itemNames);
   itemNames = NULL;
   free(thumb);

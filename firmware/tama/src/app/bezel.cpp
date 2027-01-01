@@ -4,6 +4,7 @@
 #include "romcard.h"
 
 #include <SD.h>
+#include <dirent.h>
 
 // Dimmer than the handheld's picture so the frame does not compete with the game. 20 and 40 since 20 November (the owner).
 const uint8_t BEZEL_LEVELS[BEZEL_LEVEL_COUNT] = {20, 40, 60, 80, 100};
@@ -193,22 +194,17 @@ int bezelCardList(char names[][BEZEL_CARD_NAME], int max) {
   if (!mounted && !cardMount())
     return 0;
   int n = 0;
-  File dir = SD.open("/borders");
-  if (dir && dir.isDirectory()) {
-    for (File f = dir.openNextFile(); f && n < max; f = dir.openNextFile()) {
-      const char *base = strrchr(f.name(), '/');
-      base = base ? base + 1 : f.name();
-      const size_t len = strlen(base);
-      if (!f.isDirectory() && len > 4 && len - 4 < BEZEL_CARD_NAME && !strcasecmp(base + len - 4, ".bdr")) {
-        memcpy(names[n], base, len - 4);
-        names[n][len - 4] = 0;
-        n++;
-      }
-      f.close();
-    }
+  DIR *dir = opendir(BOARD_SD_MOUNT "/borders");  // by name: SD's openNextFile opens every file it lists, and there may be 250
+  for (const struct dirent *e = dir ? readdir(dir) : nullptr; e && n < max; e = readdir(dir)) {
+    const size_t len = strlen(e->d_name);
+    if (e->d_name[0] == '.' || e->d_type == DT_DIR || len <= 4 || len - 4 >= BEZEL_CARD_NAME || strcasecmp(e->d_name + len - 4, ".bdr"))
+      continue;
+    memcpy(names[n], e->d_name, len - 4);
+    names[n][len - 4] = 0;
+    n++;
   }
   if (dir)
-    dir.close();
+    closedir(dir);
   if (!mounted)
     cardUnmount();
   for (int i = 1; i < n; i++)  // by name, so the order does not depend on the card

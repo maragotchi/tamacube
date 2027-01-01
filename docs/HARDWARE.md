@@ -65,7 +65,8 @@ The app draws 480x480 as on the 2.16 and halves the picture for the LCD.
 
 The game's piezo is emulated as a square wave (frequency and pulse width from the game's timer registers), high-passed at 1.5 kHz to imitate a piezo
 disc, and played at 48 kHz stereo through the ES8311 (volume 60). The amplifier is switched off during light sleep (otherwise a ~33 Hz hum).
-The ES7210 microphone ADC is powered down at boot: nothing here listens.
+The ES7210 microphone ADC is powered down at boot by every app. Only the Smart switches it on, while its pet's SPEAK listens (`smart/src/app/sound.cpp`):
+the game is given how loud it is, nothing is kept.
 
 ## USB
 

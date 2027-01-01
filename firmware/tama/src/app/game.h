@@ -46,7 +46,7 @@ bool gameIsPs();         // a P's ROM (downloads can be installed from the card)
 bool gameIsIdl();        // an iD L ROM, the 15th and Princess Spacey too (likewise)
 bool gameIsId();         // an iD or iD Melody ROM (likewise)
 bool gameIs4U();         // a 4U or 4U+ ROM (likewise)
-bool gameIsMix();        // a m!x ROM (likewise: foods and tools so far)
+bool gameIsMix();        // a m!x ROM (likewise)
 
 // ---- per-game settings (NVS, key = name + hash of the ROM path) ---------------------------------------------------------
 enum ScreenMode : uint8_t { SCREEN_TIMER = 0, SCREEN_ALWAYS_ON = 1 };

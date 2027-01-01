@@ -32,7 +32,8 @@ GAMES = {0x024FDFE6: ("ps", "P's", 0x400000, 0x2000000), 0x024CA8FE: ("idl", "iD
          0x024F6256: ("4u", "4U+", 0x400000, 0x2000000), 0x024C680A: ("4u-plain", "4U", 0x400000, 0x2000000),
          0x00C907FA: ("id", "iD", 0, 0xC00000), 0x00C939EA: ("id-melody", "iD Melody", 0, 0xC00000),
          0x00C2F0EC: ("plus-color", "Plus Color", 0, 0xC00000), 0x00C4215E: ("plus-color-hexa", "Hexagontchi", 0, 0xC00000),
-         0x02119334: ("mix", "m!x 20th", 0, 0x2000000), 0x0211C794: ("mix", "m!x Dream", 0, 0x2000000),
+         0x02119334: ("mix", "m!x 20th", 0, 0x2000000), 0x0211C794: ("mix", "m!x Dream V1", 0, 0x2000000),
+         0x0211DC7C: ("mix", "m!x Dream V2", 0, 0x2000000),
          0x02131190: ("mix", "m!x Gift", 0, 0x2000000), 0x02112D94: ("mix", "m!x Melody", 0, 0x2000000),
          0x0211D2D8: ("mix", "m!x Sanrio", 0, 0x2000000), 0x02112D78: ("mix", "m!x Spacy", 0, 0x2000000)}
 MEETS_WORD = 0x49495053

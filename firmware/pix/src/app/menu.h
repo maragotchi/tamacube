@@ -6,6 +6,7 @@
 void consoleInMenu();  // pix.ino's: a command has come over the serial port while the menu is open
 
 void menuBegin();      // applies the saved brightness
+bool menuQuickTaps();   // Speed: Fast menus, not Toy
 void menuRun();        // the toy stands still until it is closed
 int menuBrightness();  // the panel's brightness as chosen in the menu, 1..5
 

@@ -58,3 +58,8 @@ void uiText(UiFontId font, int x, int y, const char *text, uint16_t colour);
 void uiTextCentered(UiFontId font, int centreX, int y, const char *text, uint16_t colour);
 int uiTextWidth(UiFontId font, const char *text);
 void uiTextRight(UiFontId font, int rightX, int y, const char *text, uint16_t colour);
+
+// A wait outside a menu in the menus' loading look (the Smart reading a TamaSma card, over the game's black picture): the sheet's rows from
+// the title down to the bar (menuLookTitle, menuLookLoading), drawn into a band of their own and sent. `whole` false: the bar alone, whose
+// block slides along with elapsedMs. From whichever task owns the panel just then, never while a menu is open. False: no memory for the band.
+bool uiWaitShow(const char *title, const char *line, uint32_t elapsedMs, bool whole);

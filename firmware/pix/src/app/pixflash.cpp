@@ -4,12 +4,12 @@
 #include <SD.h>
 #include <SPI.h>
 #include <TamaBoard.h>
+#include <board_card.h>
 #include <card_pages.h>
 #include <esp_rom_crc.h>
 
 #include "core.h"
 
-constexpr uint32_t CARD_CLOCK_HZ = 20000000;  // as the Smart app
 constexpr int PAGES = PIX_FLASH_PAGES;        // 2048
 constexpr int WINDOW_FIRST = 0x11, WINDOW_LAST = 0x110;  // the core's main code: flash 0x11000..0x110FFF, kept once loaded
 constexpr int SETTINGS_FIRST = 0x7FC, SETTINGS_LAST = 0x7FF;  // the toy's settings, two copies of 0x2000 bytes
@@ -78,8 +78,7 @@ static bool cardRemount(const char *why) {
   SD.end();
   cardSpi.end();
   delay(50);
-  cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-  const bool mounted = SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ);
+  const bool mounted = boardCardStart(cardSpi, true);
   if (mounted)
     romFile = SD.open(PIX_ROM_PATH, "r+");
   if (romFile && romFile.size() == PIX_ROM_BYTES)
@@ -572,13 +571,11 @@ PixRomStatus pixFlashBegin(int slots) {
   for (int i = 0; i < slots; i++)
     pageOfSlot[i] = -1;
 
-  cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-  if (!SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ)) {  // never formats (format_if_empty is false)
+  if (!boardCardStart(cardSpi)) {
     Serial.println("[pix] no microSD card");
-    cardSpi.end();
     return PixRomStatus::NoCard;
   }
-  if (!SD.exists(PIX_ROM_PATH)) {
+  if (!gameLocate(gameIndex())) {
     Serial.printf("[pix] %s is not on the card\n", PIX_ROM_PATH);
     return PixRomStatus::FileMissing;
   }
@@ -616,7 +613,7 @@ const char *pixFlashStatusText(PixRomStatus status) {
       snprintf(line, sizeof line, "%s found", PIX_ROM_PATH);
       return line;
     case PixRomStatus::NoCard:
-      return "No microSD card";
+      return boardCardAnswers() ? "Can't read the microSD card" : "No microSD card";
     case PixRomStatus::FileMissing:
       snprintf(line, sizeof line, "%s is not on the card", PIX_ROM_PATH);
       return line;

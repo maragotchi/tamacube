@@ -11,7 +11,7 @@ extern const uint8_t BEZEL_LEVELS[BEZEL_LEVEL_COUNT];  // brightness steps in pe
 
 constexpr uint8_t BEZEL_CARD = 200;  // bezelTheme of a border from the card (0: none)
 constexpr int BEZEL_CARD_NAME = 32;
-constexpr int BEZEL_CARD_MAX = 40;
+constexpr int BEZEL_CARD_MAX = 250;  // as BOARD_BORDER_MAX of board_frame.h
 
 extern uint8_t bezelTheme;   // 0 = none, BEZEL_CARD = the card border bezelCardName()
 extern uint8_t bezelLevel;   // index into BEZEL_LEVELS

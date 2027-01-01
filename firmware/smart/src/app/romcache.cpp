@@ -3,6 +3,7 @@
 #include <SD.h>
 #include <SPI.h>
 #include <TamaBoard.h>
+#include <board_card.h>
 #include <card_pages.h>
 #include <esp_heap_caps.h>
 #include <Preferences.h>
@@ -17,7 +18,7 @@
 
 extern Preferences prefs;  // smart.ino
 
-constexpr const char *ROM_PATH = "/smart.bin";
+static const char *romPath = "/smart.bin";  // or where boardAppRomFind found it (romCacheBegin)
 constexpr const char *CARRIED_KEY = "smcarry";  // checksum of the flash saves copied into the card's file (present: done, never again)
 constexpr const char *ON_CARD_KEY = "smoncard";  // the game has run from the card: never fall back to the older copy in flash
 constexpr int PAGE_BYTES = 4096;
@@ -179,7 +180,7 @@ static bool readPageThroughFile(uint32_t page, void *out) {
 
 static void mapRomFile() {
   const int64_t t0 = esp_timer_get_time();
-  const int found = cardPages.begin(ROM_PATH, romBase, PAGE_BYTES, PAGE_COUNT);
+  const int found = cardPages.begin(romPath, romBase, PAGE_BYTES, PAGE_COUNT);
   Serial.printf("[card] %d of %d ROM pages found on the card in %u ms (clusters of %u bytes): these are read straight from it\n", found, PAGE_COUNT,
                 (unsigned)((esp_timer_get_time() - t0) / 1000), (unsigned)cardPages.clusterBytes());
 }
@@ -197,10 +198,9 @@ static bool cardRemount(const char *why) {
   SD.end();
   cardSpi.end();
   delay(50);
-  cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-  const bool mounted = SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ);
+  const bool mounted = boardCardStart(cardSpi, true);
   if (mounted)
-    romFile = SD.open(ROM_PATH, "r+");  // one handle for reading pages and saving them: a second, opened per save, cost internal RAM
+    romFile = SD.open(romPath, "r+");  // one handle for reading pages and saving them: a second, opened per save, cost internal RAM
   const bool ok = mounted && romFile;
   if (ok)
     mapRomFile();  // it may be another card, or a copy in another place
@@ -228,6 +228,10 @@ void romCacheRestartCard() {
 
 bool romCacheFailed() {
   return cardFailed;
+}
+
+const char *romCachePath() {
+  return romPath;
 }
 
 bool romCacheOnCard() {
@@ -299,7 +303,7 @@ static void carryFlashSavesToCard() {
     free(page);
     return;
   }
-  File out = SD.open(ROM_PATH, "r+");
+  File out = SD.open(romPath, "r+");
   const uint32_t base = out ? imageBase(out) : 0;
   bool ok = out && out.size() >= base + (size_t)PAGE_COUNT * PAGE_BYTES;
   for (int i = 0; ok && i < used; i++) {
@@ -311,9 +315,9 @@ static void carryFlashSavesToCard() {
   if (ok) {
     SD.remove("/smart.sav");  // a resume state (src/app/resume.cpp) belongs to the card's old pages, not these
     prefs.putUInt(CARRIED_KEY, crc);
-    Serial.printf("[smart] the game saved in flash (%d pages) copied into %s\n", used, ROM_PATH);
+    Serial.printf("[smart] the game saved in flash (%d pages) copied into %s\n", used, romPath);
   } else {
-    Serial.printf("[smart] could not copy the game saved in flash into %s (it must be the whole 16 MB ROM)\n", ROM_PATH);
+    Serial.printf("[smart] could not copy the game saved in flash into %s (it must be the whole 16 MB ROM)\n", romPath);
   }
   free(map);
   free(page);
@@ -798,27 +802,31 @@ RomStatus romCacheBegin() {
     savedCrcKnown = NULL;
     saveCopy = NULL;
   }
-  cardSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-  if (!SD.begin(SD_CS, cardSpi, CARD_CLOCK_HZ)) {
+  if (!boardCardStart(cardSpi)) {
     Serial.println("[smart] no SD card");
-    cardSpi.end();
     if (prefs.getBool(ON_CARD_KEY, false) || prefs.isKey(CARRIED_KEY))
       return RomStatus::NoCard;  // the game lives on the card now: the old copy in flash would be an older pet
     return flashRomBegin() ? RomStatus::Ready : RomStatus::NoCard;
   }
-  if (SD.exists(ROM_PATH))
+  char *place = (char *)heap_caps_malloc(BOARD_PATH_BYTES, MALLOC_CAP_SPIRAM);
+  const bool there = place && boardAppRomFind(BOARD_SMART_ROM, place, BOARD_PATH_BYTES);
+  if (there)
+    romPath = place;  // (kept: the card may have to be started again)
+  else
+    free(place);
+  if (there)
     carryFlashSavesToCard();  // before the file is opened for reading: nothing of it is buffered yet
-  romFile = SD.open(ROM_PATH, "r+");  // one handle for reading pages and saving them: a second, opened per save, cost internal RAM
+  romFile = SD.open(romPath, "r+");  // one handle for reading pages and saving them: a second, opened per save, cost internal RAM
   if (!romFile) {
     if (!prefs.getBool(ON_CARD_KEY, false) && !prefs.isKey(CARRIED_KEY) && flashRomBegin())
       return RomStatus::Ready;
-    Serial.printf("[smart] %s not found (card free %llu MB): send it with tools/sdput.py\n", ROM_PATH,
+    Serial.printf("[smart] %s not found (card free %llu MB): send it with tools/sdput.py\n", romPath,
                   (unsigned long long)((SD.totalBytes() - SD.usedBytes()) >> 20));
     return RomStatus::FileMissing;
   }
   romSize = romFile.size();
   romBase = imageBase(romFile);
-  Serial.printf("[smart] %s: %u bytes\n", ROM_PATH, (unsigned)romSize);
+  Serial.printf("[smart] %s: %u bytes\n", romPath, (unsigned)romSize);
   mapRomFile();
   if (!prefs.getBool(ON_CARD_KEY, false))
     prefs.putBool(ON_CARD_KEY, true);

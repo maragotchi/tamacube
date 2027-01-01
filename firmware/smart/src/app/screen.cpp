@@ -11,6 +11,7 @@
 #include "../core/smart_if.h"
 #include "input.h"
 #include "motion.h"
+#include "ui.h"
 
 extern Preferences prefs;  // smart.ino
 
@@ -265,10 +266,30 @@ static bool cardReadGoingOn(bool black) {
   return black && lastReadMs && sm_card_in() && ms - lastReadMs < CARD_READ_SHOWN_MS;
 }
 
+// The game reads a TamaSma card, its picture black: the menus' loading look over it, the title, the line and the bar in the Menu colour
+// (the owner, 1 January: "Reading the card..." stood there in the panel library's own letters). `first`: all of it; after that the bar
+// alone, its block sliding. Not inlined: the renderer's own code is to stay as it is.
+static __attribute__((noinline)) void showCardRead(bool first) {
+  constexpr uint32_t EVERY_MS = 50;  // as the menus' own loading screens
+  static uint32_t since = 0, drawn = 0;
+  const uint32_t ms = millis();
+  if (first)
+    since = ms;
+  else if (ms - drawn < EVERY_MS)
+    return;
+  drawn = ms;
+  if (!uiWaitShow("TamaSma Card", "Reading the card", ms - since, first) && first) {  // no memory for the band: the plain words
+    gfx->setTextSize(3);
+    gfx->setTextColor(0xFFFF);
+    gfx->setCursor(LCD_X0 + 21, LCD_Y0 + LCD_PX / 2 - 12);
+    gfx->print("Reading the card...");
+  }
+}
+
 static void rendererTask(void *) {
   bool current = false;       // the panel shows the last picture and the frame round it
   uint32_t again = 0;         // the picture's bands that have to be sent whether they changed or not
-  bool captionShown = false;  // "Reading the card" is on the panel, over the black picture
+  bool captionShown = false;  // "Reading the card" is on the panel, over the black picture (showCardRead)
   uint32_t meterShown = 0;    // what the battery icon on the panel looks like (boardMeterLooks)
   int whiteShown = -1;        // how white the frame on the panel is (boardFlashWhite)
   for (;;) {
@@ -325,15 +346,10 @@ static void rendererTask(void *) {
       drawn++;
     }
     const bool caption = cardReadGoingOn(shown.black) && !menuOpen;
-    if (caption && !captionShown) {
-      gfx->setTextSize(3);
-      gfx->setTextColor(0xFFFF);
-      gfx->setCursor(LCD_X0 + 21, LCD_Y0 + LCD_PX / 2 - 12);
-      gfx->print("Reading the card...");
-    } else if (!caption && captionShown) {
-      gfx->fillRect(LCD_X0, LCD_Y0 + LCD_PX / 2 - 16, LCD_PX, 36, RGB565_BLACK);
-      current = false;  // the picture is drawn whole
-    }
+    if (caption)
+      showCardRead(!captionShown);
+    else if (captionShown)
+      current = false;  // the picture is drawn whole, and the frame round it: they take the words away
     captionShown = caption;
     if (captureOut) {
       memcpy(captureOut, picture, PICTURE_SIZE * PICTURE_SIZE * 2);

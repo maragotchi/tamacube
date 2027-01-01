@@ -50,21 +50,21 @@ HOST = '''
 struct BatteryStatus { int v; };
 extern "C" uint32_t host_ms = 1000;
 HostSerial Serial;
-static int fingers = 0, fx[2], fy[2]; static unsigned keys = 0; static bool menuOpen = false, dots = false, stretched = false;
+static int fingers = 0, fx[2], fy[2]; static unsigned keys = 0; static bool menuOpen = false, dots = false, stretched = false, hidden = false;
 RawKeys boardReadKeys() { return RawKeys{(keys & 1) != 0, (keys & 2) != 0, (keys & 4) != 0}; }
 bool boardRotationFlipped() { return true; }  // (keys a, b, c are A, B, C)
 int touchReadAll(int *xs, int *ys, int n) { for (int i = 0; i < fingers && i < n; i++) xs[i] = fx[i], ys[i] = fy[i]; const int k = fingers; fingers = 0; return k; }
 void touchWake() {} void touchSleep() {} uint8_t menuSerialKeys() { return 0; }
-bool screenMenuOpen() { return menuOpen; } bool screenColourDots() { return dots; } bool screenStretched() { return stretched; }
+bool screenMenuOpen() { return menuOpen; } bool screenColourDots() { return dots; } bool screenStretched() { return stretched; } bool screenShutterShown() { return !hidden; }
 %s
 static bool cameraShutterHeld() { return false; } static bool downloadPressC() { return false; }
 %s
 extern "C" __declspec(dllexport) void host_report(int n, int x0, int y0, int x1, int y1) { fingers = n; fx[0] = x0; fx[1] = x1; fy[0] = y0; fy[1] = y1; }
 static const bool begun = (inputBegin(), true);
 extern "C" __declspec(dllexport) void host_photo(int photo) { inputSetPhoto(photo); }
-extern "C" __declspec(dllexport) void host_screen(int colourDots, int stretch) { dots = colourDots != 0; stretched = stretch != 0; }
+extern "C" __declspec(dllexport) void host_screen(int colourDots, int stretch, int hide) { dots = colourDots != 0; stretched = stretch != 0; hidden = hide != 0; }
 extern "C" __declspec(dllexport) int host_colour(void) { return inputTakeColourTap(); }
-extern "C" __declspec(dllexport) int host_labels(void) { const PhotoKeys k = inputPhotoKeys(); return k.onB | k.backOnC << 1 | k.button << 2 | inputBackKept() << 3; }
+extern "C" __declspec(dllexport) int host_labels(void) { const PhotoKeys k = inputPhotoKeys(); return k.onB | k.backOnC << 1 | (!hidden && !stretched) << 2 | inputBackKept() << 3; }
 extern "C" __declspec(dllexport) void host_keys(unsigned k) { keys = k; }
 extern "C" __declspec(dllexport) void host_menu(int open) { menuOpen = open != 0; }
 extern "C" __declspec(dllexport) unsigned host_poll(unsigned ms) { host_ms = ms; inputPoll(); return inputMask(); }
@@ -89,7 +89,7 @@ def build(app=APP, name='touch', out=None):
     places = 'constexpr int PICTURE_SIZE = 128, BOARD_FRAME_PICTURE = 384;\n' + '\n'.join(re.findall(r'^constexpr int (?:PHOTO_BUTTON_W|DOT_BELOW).*$', code, re.M)) + '\n' + ''.join(
         function(code, f) for f in ('int screenDotAt(', 'bool screenPhotoButtonAt(', 'bool screenCameraIconAt('))
     open(out + '/host.cpp', 'w', encoding='utf-8').write(HOST % (app.replace('\\', '/'), places, tap + '\n' + body))
-    screen = '#pragma once\nbool screenMenuOpen(); bool screenColourDots(); bool screenStretched(); int screenDotAt(int x, int y);\n' \
+    screen = '#pragma once\nbool screenMenuOpen(); bool screenColourDots(); bool screenStretched(); bool screenShutterShown(); int screenDotAt(int x, int y);\n' \
              'bool screenPhotoButtonAt(int x, int y); bool screenCameraIconAt(int x, int y);\n' \
              + re.search(r'^constexpr int DOT_COUNT.*$', head, re.M).group(0) + '\n' + function(head, 'constexpr int screenDotX(')
     # screen.h is found beside input.cpp: a copy of input.cpp among the stubs takes ours instead
@@ -165,15 +165,15 @@ def shutter(dll):
     """What the keys and the glass are. Each case: the toy's state, what is done, what the toy must see."""
     bad = 0; MID, TOP, ICON, LEFT, RIGHT = (240, 250), (240, 24), (75, 400), (80, 250), (400, 250)
     def tap(at, ms=80): return lambda t: at if 100 <= t <= 100 + ms else None
-    def case(name, want, photo, finger=lambda t: None, keys=(), then=None, dots=0, stretch=0, ms=1500, colour=-1):
+    def case(name, want, photo, finger=lambda t: None, keys=(), then=None, dots=0, stretch=0, hide=0, ms=1500, colour=-1):
         """keys: (from ms, to ms, mask); then: {ms: the toy's state from there on}"""
         nonlocal bad
-        t = Touch(dll); d = t.d; d.host_photo(PHOTO[photo]); d.host_screen(dots, stretch); d.host_colour(); out = []
+        t = Touch(dll); d = t.d; d.host_photo(PHOTO[photo]); d.host_screen(dots, stretch, hide); d.host_colour(); out = []
         for now in range(5, ms, 5):
             if then and now in then: d.host_photo(PHOTO[then[now]])
             d.host_keys(sum(k for a, b, k in keys if a <= now < b)); out += t.run(now, finger)
         got = presses(out); took = d.host_colour(); good = got == want and took == colour; bad += not good
-        d.host_photo(0); d.host_screen(0, 0); d.host_keys(0); t.run(ms + 300, lambda t: None)
+        d.host_photo(0); d.host_screen(0, 0, 0); d.host_keys(0); t.run(ms + 300, lambda t: None)
         print('  %-62s %-6s%s' % (name, got, '' if good else '  WRONG, wanted %s%s' % (want, '' if took == colour else ' and colour %d, not %d' % (colour, took))))
     for stretch in (0, 1):
         o = dict(stretch=stretch); print('the shutter, %s' % ('the picture over the whole panel' if stretch else 'the picture with its frame'))
@@ -202,10 +202,16 @@ def shutter(dll):
         case('room: the "Photo" button' if not stretch else 'room: no button there', 'B' if stretch else 'S', 'icon', tap(TOP), **o)
         case("room: the toy's little camera", 'S', 'icon', tap(ICON), **o)
         case('room: a slide that begins on it', 'A B C', 'icon', lambda t: (75 + 365 * (t - 100) / 250, 400 - (t - 100) / 5) if 100 <= t <= 350 else None, **o)
-        case('no photo now: the same place is A', 'A', 'no', tap(ICON), **o); case('no photo now: the top is B', 'B', 'no', tap(TOP), **o)
+        case('no photo now: the same place is A', 'A', 'no', tap(ICON), **o); case('no photo now: the "Photo" button is there all the same' if not stretch else 'no photo now: the top is B', 'B' if stretch else 'S', 'no', tap(TOP), **o)
+        case('camera: the top is the shutter' if not stretch else 'saving, the dots away: above them is nothing', '-' if stretch else 'S', 'view', tap(TOP), **o)
         case('another Pix: the top is the shutter', 'S', 'unknown', tap(TOP), **o); case('another Pix: key B is B', 'B', 'unknown', keys=[(100, 180, 2)], **o)
         case('a camera view with work for B: key B is B', 'B', 'keys', keys=[(100, 180, 2)], **o); case('a camera view with work for B: the top', 'S', 'keys', tap(TOP), **o)
         case('all three keys', 'ABC', 'no', keys=[(100, 400, 7)], **o)
+    print('the shutter button hidden')
+    o = dict(hide=1)
+    case('no photo now: the top is B', 'B', 'no', tap(TOP), **o); case('room: the top is B', 'B', 'icon', tap(TOP), **o); case("room: the toy's little camera", 'S', 'icon', tap(ICON), **o)
+    case('camera: key B', 'S', 'view', keys=[(100, 180, 2)], **o); case('camera: above the dots is theirs', '-', 'view', tap(TOP), dots=1, colour=2, **o)
+    case('another Pix: the top is the shutter', 'S', 'unknown', tap(TOP), **o); case('another Pix: above the dots is theirs', '-', 'unknown', tap(TOP), dots=1, colour=2, **o)
     return bad
 
 

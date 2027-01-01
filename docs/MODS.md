@@ -79,7 +79,7 @@ it with everything else the next time it saves. It is never more than the game's
 | iD L Princess Spacy | `84200` | +14h | 99,999 |
 | P's (Japanese and English) | `12A8` | +18h | 99,999 |
 | 4U+ / 4U | `119C` / `12A4` | +18h | 99,999 |
-| m!x Melody, Dream, Spacy / Sanrio | `1504` / `150C` | +20h | 99,999 |
+| m!x Melody, Dream V1, Dream V2, Spacy / Sanrio | `1504` / `150C` | +20h | 99,999 |
 | m!x 20th Anniversary / Gift | `1760` / `175C` | +20h | 99,999 |
 | Meets, On, Some: v057, v058, v063 | `F800D864` | +20h | 99,999 |
 | Meets, On, Some: v030, v031 / v056 / v047, v055, v062 | `F800D8B0` / `D8B4` / `D834` | +20h | 99,999 |

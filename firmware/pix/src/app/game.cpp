@@ -1,11 +1,13 @@
 #include "game.h"
 
 #include <Preferences.h>
+#include <board_games.h>
+#include <esp_heap_caps.h>
 
 constexpr const char *GAME_KEY = "pxgame";
-static const PixGame GAMES[] = {
-    {"Pix Party", "/pix_party.bin", "/pix.sav", ""},
-    {"Pix", "/pix_v3.bin", "/pix_v3.sav", "3"},
+static PixGame GAMES[] = {
+    {"Pix Party", "/pix_party.bin", "pix_party", "/pix.sav", ""},
+    {"Pix", "/pix_v3.bin", "pix_v3", "/pix_v3.sav", "3"},
 };
 constexpr int GAME_COUNT = sizeof GAMES / sizeof GAMES[0];
 static int chosen = 0;
@@ -22,6 +24,15 @@ void gameBegin() {
 
 const PixGame &game() {
   return GAMES[chosen];
+}
+bool gameLocate(int index) {
+  static char *places[GAME_COUNT] = {};
+  if (!places[index])
+    places[index] = (char *)heap_caps_malloc(BOARD_PATH_BYTES, MALLOC_CAP_SPIRAM);
+  if (!places[index] || !boardAppRomFind(index ? BOARD_PIX_V3 : BOARD_PIX_PARTY, places[index], BOARD_PATH_BYTES))
+    return false;
+  GAMES[index].romPath = places[index];
+  return true;
 }
 int gameIndex() {
   return chosen;

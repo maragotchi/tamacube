@@ -69,10 +69,28 @@ void boardGameFill(BoardGame *g, const char *title, const char *path, uint8_t gr
 // Which of the Pix app's game files and the Smart's ROM are on the card (BOARD_PIX_* bits, BOARD_SMART_ROM): as the last boardScanCard saw
 // them, so call it right after one. The card must be mounted as SD.
 uint8_t boardPixFiles();
-// The bit of the ROM at `path` where it is one of those, 0 for any other file. The Tamagotchi app plays none of them: a scan leaves them closed.
+// The bit of the ROM at `path` where it is one of those by its name in the card's top folder, 0 for any other file. The Tamagotchi app plays
+// none of them: a scan leaves them closed.
 uint8_t boardAppRom(const char *path);
+// The same ROMs under any other name or in a folder of /roms (31 December; before, only the three names were looked for): what the file is, from
+// what is in it; 0: none of them. Opens the file, and only one of their sizes: whoever scans keeps the answer where it can.
+uint8_t boardAppRomLook(const char *path, uint32_t size);
+// What was found that way stays until the next boardAppRomsForget, which goes before a scan that looks for them (other scans do not).
+void boardAppRomsForget();
+// Told by the scan's onFile: the ROM of that bit is at `path`. The file under the known name goes first, then the first one passed.
+void boardAppRomSeen(uint8_t bit, const char *path);
+// For the web page, which knows these ROMs by their known names alone: "[app] /roms/My Pix.bin = pix-party", of the `index`th kind of them
+// (0 to 2). False: that kind is under its known name, or not on the card.
+bool boardAppRomLine(int index, char *out, size_t size);
+// Where the last scan saw that ROM.
+const char *boardAppRomPath(uint8_t bit);
+// For the Smart and the Pix app: where that ROM is on the card, the known name first, then the file the list started last, else by a scan.
+// False: it is not on the card. The card must be mounted as SD.
+bool boardAppRomFind(uint8_t bit, char *out, size_t size);
+// A Smart's or Pix's row was picked: its file is the one to start (boardAppRomFind).
+void boardAppRomChoose(const BoardGame &g, Preferences &prefs);
 // Appends the Smart and the Pix app's games where those apps are installed and `pixFiles` (boardPixFiles) says the card has the ROM:
-// one row per Pix file, the Smart's row for /smart.bin. An app without its ROM has no row, like any other game (the owner, 30 November).
+// one row per Pix file, the Smart's row for its ROM. An app without its ROM has no row, like any other game (the owner, 30 November).
 void boardGamesAddApps(BoardGame *out, int *count, int max, uint8_t pixFiles);
 // Puts the games of each family in the order of its versions (iD L, iD L E, Spacey, 15th; Fairy, Magic, Pastel ...); games whose
 // version has no name keep the card's order, after the others. Call once the list is complete, before boardGamesView.
@@ -113,7 +131,7 @@ int boardRomsFound(BoardRom *out, int max);
 // A view is what the list shows: 0 the top level, a BoardGroup a family's games, BOARD_VIEW_FOLDER + n card folder n. A row
 // is a game's index, or -view for a family's or folder's row. boardGamesView and its friends take each game's view
 // (boardGameView) where they took its group.
-constexpr int BOARD_FOLDERS_MAX = 16;   // more folders than this: the games of the others count as their parent's
+constexpr int BOARD_FOLDERS_MAX = 67;   // more folders than this are not looked into (16 until 31 December, then 64; 67: the owner, 1 January)
 constexpr int BOARD_FOLDER_DEPTH = 3;   // /roms/a/b/c; anything deeper is not looked into
 constexpr uint8_t BOARD_VIEW_FOLDER = 0x40;
 

@@ -37,7 +37,7 @@ to get the list for the running game (this file is the same list). Some commands
 | `X` `H` `%` | * | polling-loop skipping on/off, native renderer on/off, `%<percent>` redraw cost |
 | `p` `k` | * | `p AAAAAA=VV` poke a byte; `k FFFFFF:AA` call a ROM function when the CPU is idle |
 | `N` `w` `M` `D` | * | the game's clock, LCD registers, disassemble the IR helpers, CPU state |
-| `&` `=` | * | P's, iD L, iD and 4U downloads: `&/path` installs the download in that file on the card; `=` lists the stores |
+| `&` `=` | * | P's, iD L, iD, 4U and m!x downloads: `&/path` installs the download in that file on the card; `=` lists the stores |
 | `d` `g` | * | iD L downloads: dump the store / write a page (`tools/dev/dlc`) |
 | `E` | * | P's, 4U and 4U+: record search native / verify (the real code runs and is compared) / off, until the next restart |
 | `@` | * | iD, iD L, P's, 4U: the firmware's flash writes native / verify / off, until the next restart |

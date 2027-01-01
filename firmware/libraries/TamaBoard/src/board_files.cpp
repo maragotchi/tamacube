@@ -159,6 +159,11 @@ static void listGames(const BoardFilesHost &host) {
       reads = say("[family] %s = %s\n", roms[i].path, roms[i].folder);
   }
   free(roms);
+  char app[BOARD_PATH_BYTES + 24];
+  for (int i = 0; i < 3 && reads && SD.cardType() != CARD_NONE; i++) {
+    if (boardAppRomLine(i, app, sizeof app))
+      reads = say("%s", app);
+  }
   if (reads && SD.cardType() != CARD_NONE)
     boardScanCard([](const BoardFile &f, void *) { return say("[card]   %s %u\n", f.path, (unsigned)f.size); }, nullptr);
 }

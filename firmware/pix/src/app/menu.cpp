@@ -23,10 +23,20 @@ void clocksSave();  // pix.ino
 // Every page it changed goes into its flash image, then its state into /pix.sav (it goes on from there next time), and the clocks into NVS.
 // Without the state (a card error) the toy starts again from its flash next time: what it had not saved to its own flash yet is lost, as when
 // the real toy's batteries come out.
+//
+// Another game, the other Pix and a power off leave no state on purpose: the toy comes back restarted, from its own save, as the games of the
+// Tamagotchi app do (the owner, 5 and 31 December). It saves itself after nearly everything done with it, so a minute or two is lost at most.
+// The USB drive and an update from the web page still go on from the same moment.
 static bool savedWhole;  // the last saveToy left nothing behind
+static bool restartNext = false;
+static void comeBackRestarted() {
+  restartNext = true;
+}
 static void saveToy() {
   screenshotFinish();
-  savedWhole = resumeSave();
+  if (restartNext)
+    resumeDrop();
+  savedWhole = !restartNext && resumeSave();
   if (!savedWhole)
     savedWhole = pixFlashWriteBack(-1) <= 0 && !pixFlashFailed();
   clocksSave();
@@ -39,6 +49,7 @@ static void beforeRestart() {
 [[noreturn]] static void powerOff() {
   Serial.println("[pix] power off");
   beforeRestart();
+  comeBackRestarted();
   saveToy();
   gfx->setBrightness(0);
   delay(100);
@@ -55,23 +66,35 @@ static void beforeRestart() {
 }
 
 // ---- the Pix's own rows ------------------------------------------------------------------------------------------------------------------------
-static void versionValue(char *out, size_t size) {
-  strlcpy(out, game().name, size);
+// Speed. Fast menus: a tap acts after 0.05 s; the toy itself waits 0.16 s and for the button to be let go (pix_quick_taps). Toy: as on the toy.
+constexpr const char *TOY_SPEED_KEY = "pxtoyspeed";
+static volatile bool quickTaps = true;
+
+bool menuQuickTaps() {
+  return quickTaps;
 }
-// The other Pix (game.h): this app starts again and opens that game's file.
-static const char *switchVersion() {
-  const PixGame &other = gameAt((gameIndex() + 1) % gameCount());
-  pixFlashLock();
-  const bool there = SD.exists(other.romPath);
-  pixFlashUnlock();
-  if (!there) {
-    static char missing[40];
-    snprintf(missing, sizeof missing, "%s is not on the card.", other.romPath);
-    return missing;
-  }
-  Serial.printf("[pix] switching to %s\n", other.name);
-  gameChoose((gameIndex() + 1) % gameCount());
-  leaveFor(other.name);
+static void speedValue(char *out, size_t size) {
+  strlcpy(out, quickTaps ? "Fast menus" : "Original", size);  // ("Toy" until 1 January: the owner)
+}
+static const char *nextSpeed() {
+  quickTaps = !quickTaps;
+  prefs.putBool(TOY_SPEED_KEY, !quickTaps);
+  return nullptr;
+}
+
+// What is drawn on the border: "Photo", and A, B and C (the owner, 31 December 2026). Their places on the glass work either way.
+static void shutterValue(char *out, size_t size) {
+  strlcpy(out, screenShutterShown() ? "On" : "Off", size);
+}
+static const char *nextShutter() {
+  screenShowShutter(!screenShutterShown());
+  return nullptr;
+}
+static void keysValue(char *out, size_t size) {
+  strlcpy(out, screenKeysShown() ? "On" : "Off", size);
+}
+static const char *nextKeys() {
+  screenShowKeys(!screenKeysShown());
   return nullptr;
 }
 
@@ -114,8 +137,10 @@ static bool takeCard() {
   return true;
 }
 static const AppMenuRow ROWS[] = {
-    {"Pix version", versionValue, switchVersion},
     {"Camera picture", cameraValue, nextCamera},
+    {"Speed", speedValue, nextSpeed},
+    {"Shutter button", shutterValue, nextShutter},
+    {"Buttons", keysValue, nextKeys},
 #if PIX_USB_CAMERA
     {"USB camera", usbCameraValue, lookForUsbCamera},
 #endif
@@ -125,13 +150,14 @@ static const AppMenu MENU = {
     .rows = ROWS,
     .rowCount = sizeof ROWS / sizeof ROWS[0],
     .brightnessKey = "pxbrt",
-    .volumeName = soundVolumeName,
-    .nextVolume = soundNextVolume,
+    .volume = soundVolume,
+    .setVolume = soundSetVolume,
     .takeCard = takeCard,
     .giveCard = pixFlashUnlock,
     .isPlaying = [](const BoardGame &g) { return g.app == BOARD_APP_PIX && (g.version == BOARD_PIX_AS_LEFT || g.version == gameIndex()); },
     .romPath = [] { return game().romPath; },
     .save = saveToy,
+    .forGame = comeBackRestarted,
     .beforeRestart = beforeRestart,
     .powerOff = powerOff,
     .usbFrom = BOARD_USB_FROM_PIX,
@@ -139,6 +165,7 @@ static const AppMenu MENU = {
 };
 
 void menuBegin() {
+  quickTaps = !prefs.getBool(TOY_SPEED_KEY, false);
   appMenuBegin(MENU);
 }
 int menuBrightness() {

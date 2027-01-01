@@ -22,6 +22,11 @@ bool meetsPersistStep();
 bool meetsConsole(int command);
 // The 128x128 picture as the firmware drew it (for the 'L' capture).
 void meetsCopyPicture(uint16_t *image128);
+// For downloads (dlc.cpp): the flash image at `offset`, up to the end of its 4 KB page, to read and to write (then the page is marked for
+// saving; NULL: no memory), and the byte of the SRAM at `address` (NULL: not in the SRAM).
+const uint8_t *meetsRomAt(uint32_t offset);
+uint8_t *meetsRomToWrite(uint32_t offset);
+uint8_t *meetsRamAt(uint32_t address);
 // For Ezgotchi (mods.cpp): where in the SRAM the Gotchi Points are, and the most there can be. False: they can't be told yet.
 bool meetsFindPoints(uint32_t *at, uint32_t *most);
 uint32_t meetsPoints(uint32_t at);
@@ -35,6 +40,9 @@ static inline bool meetsPersistStep() { return false; }
 static inline bool meetsConsole(int) { return false; }
 static inline void meetsCopyPicture(uint16_t *) {}
 static inline void meetsSaveClock() {}
+static inline const uint8_t *meetsRomAt(uint32_t) { return nullptr; }
+static inline uint8_t *meetsRomToWrite(uint32_t) { return nullptr; }
+static inline uint8_t *meetsRamAt(uint32_t) { return nullptr; }
 static inline bool meetsFindPoints(uint32_t *, uint32_t *) { return false; }
 static inline uint32_t meetsPoints(uint32_t) { return 0; }
 static inline void meetsSetPoints(uint32_t, uint32_t) {}

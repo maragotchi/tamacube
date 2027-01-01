@@ -38,6 +38,8 @@ double sm_cpu_hz(void);
 uint64_t sm_frame_cycles(void);   /* emulated cycles per frame: the game takes one step a frame */
 void sm_set_frame_hz(double hz);   /* frames (game steps) a second: 34.6 like the toy, 60 for the menu's "Fast" */
 void sm_set_fast_menus(int on);    /* the game's own menus and changes of screen: the same steps, sooner; everything else keeps its pace */
+int sm_mic_wanted(void);            /* is the game listening to its microphone (the pet's SPEAK)? From any task */
+void sm_mic_level(int level);      /* how loud it is there, 0 .. 0x7fff: above 0x3fff the game hears a voice. From any task */
 int sm_sleeping(void);             /* the game has gone to sleep (screen off); it still checks on the pet twice a second, and wakes for an alert or the button */
 uint64_t sm_cycles_to_tick(void);  /* emulated cycles to that next check */
 double sm_chip_counter(void);

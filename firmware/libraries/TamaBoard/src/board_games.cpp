@@ -4,6 +4,7 @@
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
+#include <esp_rom_crc.h>
 #include <ff.h>
 
 constexpr const char *CARD_DRIVE = "0:";  // the card to the file system: its only drive
@@ -59,7 +60,8 @@ static const KnownRom KNOWN_ROMS[] = {
     {"Hexagontchi", "plus-color-hexa", 0x00C4215Eu, 0},
     {"Meets", "meets", 0x49495053u, 0},
     {"m!x 20th", "mix", 0x02119334u, 0},
-    {"m!x Dream", "mix", 0x0211C794u, 0},
+    {"m!x Dream V1", "mix", 0x0211C794u, 0},
+    {"m!x Dream V2", "mix", 0x0211DC7Cu, 0},
     {"m!x Gift", "mix", 0x02131190u, 0},
     {"m!x Melody", "mix", 0x02112D94u, 0},
     {"m!x Sanrio", "mix", 0x0211D2D8u, 0},
@@ -141,7 +143,8 @@ static const Version VERSIONS[] = {
     {"Hexagontchi", BOARD_GROUP_PLUS_COLOR, "Hexagontchi", "Hexagontchi"},
     {"P's", BOARD_GROUP_PS, "P's", "P's"},
     {"m!x 20th", BOARD_GROUP_MIX, "20th", "m!x 20th"},
-    {"m!x Dream", BOARD_GROUP_MIX, "Dream", "m!x Dream"},
+    {"m!x Dream V1", BOARD_GROUP_MIX, "Dream V1", "m!x Dream V1"},
+    {"m!x Dream V2", BOARD_GROUP_MIX, "Dream V2", "m!x Dream V2"},
     {"m!x Gift", BOARD_GROUP_MIX, "Gift", "m!x Gift"},
     {"m!x Melody", BOARD_GROUP_MIX, "Melody", "m!x Melody"},
     {"m!x Sanrio", BOARD_GROUP_MIX, "Sanrio", "m!x Sanrio"},
@@ -303,8 +306,10 @@ static uint8_t noteFolder(uint8_t parent, const char *name, size_t length) {
     if (folders[i].parent == parent && strlen(folders[i].name) == length && !strncasecmp(folders[i].name, name, length))
       return (uint8_t)(i + 1);
   }
-  if (folderCount >= BOARD_FOLDERS_MAX)
+  if (folderCount >= BOARD_FOLDERS_MAX) {
+    Serial.printf("[roms] more than %d folders in /roms: %.*s is not looked into\n", BOARD_FOLDERS_MAX, (int)length, name);
     return 0;
+  }
   BoardFolder &f = folders[folderCount++];
   memcpy(f.name, name, length);
   f.name[length] = 0;
@@ -359,7 +364,10 @@ bool boardViewHolds(uint8_t view, uint8_t gameView) {
   return false;
 }
 
-static uint8_t appRomsSeen = 0;    // boardAppRom's bits of the files the last boardScanCard passed in the card's top folder
+static uint8_t appRomsSeen = 0;    // boardAppRom's bits of the files the last boardScanCard passed
+static uint8_t appRomsPlaced = 0;  // the bits of those found by what is in them, under other names (boardAppRomSeen)
+constexpr int APP_ROMS = 3;
+static char (*appRomPlaces)[BOARD_PATH_BYTES] = nullptr;  // where the others are (in PSRAM, with the folder table)
 static bool appRomsKnown = false;  // ... and it read that folder to its end
 static bool scanAnswered = true;   // the card gave every folder so far
 
@@ -431,7 +439,8 @@ static bool scanFolder(const char *dir, uint8_t folder, bool noteInner, bool (*o
     }
     snprintf(path, sizeof path, "%s/%s", strcmp(dir, "/") ? dir : "", name);
     notePreview(path);
-    appRomsSeen |= boardAppRom(path);
+    const uint8_t named = boardAppRom(path);
+    appRomsSeen |= named;
     if (onlyEnding && !endsWith(name, onlyEnding) && !(boardRomEnding(name) == 8 && !strcasecmp(onlyEnding, ".bin")))
       continue;  // (a list of games takes the tamaemu saves too: board_games.h)
     going = onFile({path, strrchr(path, '/') + 1, (uint32_t)e.fsize, (uint32_t)e.fdate << 16 | e.ftime}, context);
@@ -455,6 +464,11 @@ bool boardScanCard(bool (*onFile)(const BoardFile &f, void *context), void *cont
     strayPreviews = (char (*)[STRAY_PATH_BYTES])heap_caps_malloc(STRAY_PREVIEWS_MAX * STRAY_PATH_BYTES, MALLOC_CAP_SPIRAM);
     if (!strayPreviews)
       strayPreviews = (char (*)[STRAY_PATH_BYTES])malloc(STRAY_PREVIEWS_MAX * STRAY_PATH_BYTES);
+  }
+  if (!appRomPlaces) {
+    appRomPlaces = (char (*)[BOARD_PATH_BYTES])heap_caps_malloc(APP_ROMS * BOARD_PATH_BYTES, MALLOC_CAP_SPIRAM);
+    if (!appRomPlaces)
+      appRomPlaces = (char (*)[BOARD_PATH_BYTES])malloc(APP_ROMS * BOARD_PATH_BYTES);
   }
   folderCount = 0;
   knownPreviewCount = 0;
@@ -743,6 +757,10 @@ static const KnownRom *romOfFile(const BoardFile &f, uint32_t *head, uint32_t *b
     rom = smallRom(bytes, f.size);
   if (!rom && isSecondPs(bytes, f.size))
     rom = &SECOND_PS;
+  if (!rom && ending == 4) {
+    if (const uint8_t bit = boardAppRomLook(f.path, f.size))
+      boardAppRomSeen(bit, f.path);  // (none of the Tamagotchi app's: boardGamesAddApps lists it)
+  }
   if (rom && !strcmp(rom->title, "Meets"))
     bytes.read(BOARD_MEETS_BUILD_OFFSET, build, 4);
   return rom;
@@ -804,6 +822,7 @@ int boardRomsFound(BoardRom *out, int max) {
   const KnownRom *inChip = romInChip(&head);
   if (inChip && found.max)
     found.add(FLASH_ROM_PATH, *inChip, head, 0);
+  boardAppRomsForget();
   boardScanCard([](const BoardFile &f, void *context) {
     Found &t = *(Found *)context;
     uint32_t start, build;
@@ -823,6 +842,7 @@ int boardGamesList(BoardGame *out, int max, void (*progress)(int filesSeen, int 
   if (inChip && count < romsMax)
     add(out, &count, FLASH_ROM_PATH, inChip->title, (const uint8_t *)&head, 0);
   ScanTarget target = {out, &count, romsMax, progress, 0};
+  boardAppRomsForget();
   if (count < romsMax)
     boardScanCard(listRomFile, &target, ".bin");
   boardGamesAddApps(out, &count, max, boardPixFiles());
@@ -839,7 +859,7 @@ constexpr const char *PIX_GAME_KEY = "pxgame";
 constexpr const char *SMART_ROM_PATH = "/smart.bin";  // the Smart app's ROM (its romcache.cpp)
 
 static bool onCard(const char *path) {  // (SD.exists opens the file)
-  char full[40];
+  char full[BOARD_PATH_BYTES + 4];
   snprintf(full, sizeof full, "%s%s", CARD_DRIVE, path);
   return f_stat(full, nullptr) == FR_OK;
 }
@@ -854,10 +874,113 @@ uint8_t boardAppRom(const char *path) {
   return 0;
 }
 
+// What tells them (the web page's files.js knows the same): the Smart's flash header, which the dump of a patch card has 0x400 bytes in; the Pix's
+// chip name and the checksum of the start of its program, the core's own rom_id (pix_machine.h).
+uint8_t boardAppRomLook(const char *path, uint32_t size) {
+  constexpr uint32_t PIX_BYTES = 0x800000, SMART_BYTES = 0x1000000, PIECE = 4096;
+  static const char SMART_START[] = "GP-SPIF-HEADER--", PIX_START[] = "SNC7320A";
+  if (size != PIX_BYTES && size != SMART_BYTES)
+    return 0;
+  CardBytes file(path);
+  char start[16];
+  if (size == SMART_BYTES) {
+    for (uint32_t at : {0u, 0x400u}) {
+      if (file.read(at, start, 16) && !memcmp(start, SMART_START, 16))
+        return BOARD_SMART_ROM;
+    }
+    return 0;
+  }
+  if (!file.read(0, start, 8) || memcmp(start, PIX_START, 8))
+    return 0;
+  uint8_t *piece = (uint8_t *)heap_caps_malloc(PIECE, MALLOC_CAP_SPIRAM);
+  uint32_t crc = 0;
+  bool whole = piece != nullptr;
+  for (uint32_t at = 0x1000; whole && at < 0x21000; at += PIECE) {
+    whole = file.read(at, piece, PIECE);
+    crc = esp_rom_crc32_le(crc, piece, PIECE);
+  }
+  free(piece);
+  return !whole ? 0 : crc == 0x58dbbbd0u ? BOARD_PIX_PARTY : crc == 0x81450a54u ? BOARD_PIX_V3 : 0;
+}
+
+static int appRomIndex(uint8_t bit) {
+  return bit == BOARD_SMART_ROM ? 2 : bit == BOARD_PIX_V3 ? 1 : 0;
+}
+
+static const char *appRomName(uint8_t bit) {
+  return bit == BOARD_SMART_ROM ? SMART_ROM_PATH : PIX_VERSIONS[appRomIndex(bit)].path;
+}
+
+void boardAppRomSeen(uint8_t bit, const char *path) {
+  if (!bit || !appRomPlaces || strlen(path) >= BOARD_PATH_BYTES || (appRomsPlaced & bit) || boardAppRom(path))
+    return;
+  strcpy(appRomPlaces[appRomIndex(bit)], path);
+  appRomsPlaced |= bit;
+}
+
+void boardAppRomsForget() {
+  appRomsPlaced = 0;
+}
+
+const char *boardAppRomPath(uint8_t bit) {
+  return (appRomsPlaced & bit) && !(appRomsSeen & bit) ? appRomPlaces[appRomIndex(bit)] : appRomName(bit);
+}
+
+bool boardAppRomLine(int index, char *out, size_t size) {
+  static const char *const KINDS[APP_ROMS] = {"pix-party", "pix", "smart"};
+  for (const uint8_t bit : {BOARD_PIX_PARTY, BOARD_PIX_V3, BOARD_SMART_ROM}) {
+    if (appRomIndex(bit) == index && (appRomsPlaced & bit) && !(appRomsSeen & bit)) {
+      snprintf(out, size, "[app] %s = %s\n", appRomPlaces[index], KINDS[index]);
+      return true;
+    }
+  }
+  return false;
+}
+
+static const char *const APP_ROM_KEYS[APP_ROMS] = {"pxpath0", "pxpath1", "smpath"};  // where a ROM that is not under its known name was started last
+
+bool boardAppRomFind(uint8_t bit, char *out, size_t size) {
+  strlcpy(out, appRomName(bit), size);
+  if (onCard(out))
+    return true;
+  const char *key = APP_ROM_KEYS[appRomIndex(bit)];
+  Preferences p;  // (its own handle: the Pix opens the shared one later)
+  const bool noted = p.begin("tama", true) && p.isKey(key);
+  if (noted)
+    p.getString(key, out, size);
+  p.end();
+  if (noted && onCard(out))
+    return true;
+  boardAppRomsForget();
+  boardScanCard([](const BoardFile &f, void *wanted) {
+    if (boardAppRomLook(f.path, f.size) == *(uint8_t *)wanted)
+      boardAppRomSeen(*(uint8_t *)wanted, f.path);
+    return !(appRomsPlaced & *(uint8_t *)wanted);
+  }, &bit, ".bin");
+  if (!(appRomsPlaced & bit)) {
+    strlcpy(out, appRomName(bit), size);
+    return false;
+  }
+  strlcpy(out, appRomPlaces[appRomIndex(bit)], size);
+  Serial.printf("[roms] %s is at %s\n", appRomName(bit), out);
+  if (p.begin("tama", false))
+    p.putString(key, out);
+  p.end();
+  return true;
+}
+
+void boardAppRomChoose(const BoardGame &g, Preferences &prefs) {
+  if (g.app == BOARD_APP_TAMA || !g.path[0])
+    return;
+  const uint8_t bit = g.app == BOARD_APP_SMART ? BOARD_SMART_ROM : g.version == 1 ? BOARD_PIX_V3 : BOARD_PIX_PARTY;
+  if (strcasecmp(g.path, appRomName(bit)))
+    prefs.putString(APP_ROM_KEYS[appRomIndex(bit)], g.path);
+}
+
 uint8_t boardPixFiles() {
   if (appRomsKnown)
-    return appRomsSeen;
-  uint8_t files = 0;
+    return appRomsSeen | appRomsPlaced;
+  uint8_t files = appRomsPlaced;
   for (int i = 0; i < 2; i++) {
     if (onCard(PIX_VERSIONS[i].path))
       files |= (uint8_t)(1 << i);
@@ -878,18 +1001,19 @@ static void addApp(BoardGame *out, int *count, BoardApp app, const char *name, u
   g.group = app == BOARD_APP_SMART ? BOARD_GROUP_SMART : BOARD_GROUP_PIX;
   g.version = version;
   g.order = version;  // Pix Party before Pix
+  g.folder = boardFolderOf(path);
 }
 
 void boardGamesAddApps(BoardGame *out, int *count, int max, uint8_t pixFiles) {
   // An app is listed for its ROM on the card, as every other game is: installed but without the file it has no row. (The Pix had a
   // plain "Pix" row then and the Smart its row whatever the card held: both only led to the app's "no ROM" screen. The owner, 30 November.)
   if ((pixFiles & BOARD_SMART_ROM) && *count < max && appPartition(BOARD_APP_SMART))
-    addApp(out, count, BOARD_APP_SMART, "Smart", BOARD_PIX_AS_LEFT, "");
+    addApp(out, count, BOARD_APP_SMART, "Smart", BOARD_PIX_AS_LEFT, boardAppRomPath(BOARD_SMART_ROM));
   if (!(pixFiles & (BOARD_PIX_PARTY | BOARD_PIX_V3)) || !appPartition(BOARD_APP_PIX))
     return;
   for (int i = 0; i < 2; i++) {
     if ((pixFiles & (1 << i)) && *count < max)
-      addApp(out, count, BOARD_APP_PIX, PIX_VERSIONS[i].name, (uint8_t)i, PIX_VERSIONS[i].path);
+      addApp(out, count, BOARD_APP_PIX, PIX_VERSIONS[i].name, (uint8_t)i, boardAppRomPath((uint8_t)(1 << i)));
   }
 }
 
@@ -927,6 +1051,7 @@ bool boardGamesStart(const BoardGame &game, Preferences &prefs) {
   prefs.putBool("pickgame", false);  // straight into the game: the list has been shown here
   prefs.putBool("fromsmart", false);
   prefs.putBool("frompix", false);
+  boardAppRomChoose(game, prefs);
   if (game.app == BOARD_APP_PIX && game.version != BOARD_PIX_AS_LEFT)
     prefs.putUChar(PIX_GAME_KEY, game.version);  // which of its games the Pix app starts (its game.cpp reads this)
   // A ROM other than the one the Tamagotchi app played last starts with a reset-button press, as when that app switches games

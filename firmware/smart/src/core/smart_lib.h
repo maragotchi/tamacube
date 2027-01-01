@@ -878,6 +878,8 @@ EXPORT uint64_t sm_frame_cycles(void) { return cyc_frame; }
 EXPORT void sm_set_frame_hz(double hz) { frame_hz = hz; set_steps(); }   /* takes effect from the next frame; kept across chip restarts */
 EXPORT void sm_set_fast_menus(int on) { fast_menus = on; fast_left = fade_was = touch_new = 0; }   /* where the game is (serial 'q' trace) */
 EXPORT int sm_sleeping(void) { return sleeping; }
+EXPORT int sm_mic_wanted(void) { return (uint32_t)adc_period != 0; }
+EXPORT void sm_mic_level(int level) { mic_level = (uint16_t)(level < 0 ? 0 : level > 0x7fff ? 0x7fff : level); }
 EXPORT uint64_t sm_cycles_to_tick(void) { return half_next > LC.cycles ? half_next - LC.cycles : 0; }
 
 EXPORT void sm_ver_stats(uint64_t *o) { o[0] = ver_ok; o[1] = ver_bad; }

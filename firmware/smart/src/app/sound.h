@@ -15,7 +15,7 @@ bool soundBegin();  // false when the codec does not come up (the game then runs
 void soundMute(bool muted);
 void soundSetAsleep(bool asleep);  // amplifier off and the task resting while the game sleeps
 bool soundMuted();
-const char *soundVolumeName();  // the volume chosen in the menu: Off, Low, Medium or High; kept across restarts
-void soundNextVolume();         // the next level, saved, with a short beep at it: the game is paused while the menu is open
+int soundVolume();                // chosen in the menu, 0 to 10 (board_volume.h); kept across restarts
+void soundSetVolume(int steps);   // saved, with a short beep at it
 void soundCaptureStart(uint32_t samples);  // testing: record this many samples of the sound (mono 16-bit, SOUND_RATE)
 void soundCapturePoll();                   // sends a finished recording over serial; holds up the emulation while it does

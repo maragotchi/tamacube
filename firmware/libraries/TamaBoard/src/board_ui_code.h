@@ -474,3 +474,35 @@ bool boardLoadingDrawWords(const char *text) {
   free(band);
   return true;
 }
+
+bool uiWaitShow(const char *title, const char *line, uint32_t elapsedMs, bool whole) {
+  constexpr int TITLE_TOP = MENU_TITLE_Y - 36;  // above the title's tallest letter
+  const int top = whole ? TITLE_TOP : MENU_LOADING_BAND_TOP, bottom = MENU_LOADING_BAND_BOTTOM;
+  if (!screenBand())
+    return false;
+  uint16_t *const targetBefore = target;
+  const int heightBefore = targetHeight, clipTopBefore = clipTop, clipBottomBefore = clipBottom;
+  uiSetTarget(nullptr, UI_H);  // the menus' own places (on the 1.54: their larger ones)
+  int rowTop = top, rowBottom = bottom;  // on the canvas
+#ifdef TAMA_BOARD_LCD154
+  rowTop = place(top);
+  rowBottom = place(bottom);
+#endif
+  uint16_t *band = (uint16_t *)heap_caps_calloc((size_t)UI_W * (rowBottom - rowTop), 2, MALLOC_CAP_SPIRAM);  // (zeroed: the sheet's black)
+  if (band) {
+    target = band - (ptrdiff_t)rowTop * UI_W;  // where the band's first row would be that row of a whole canvas
+    uiClipRows(top, bottom);
+    if (whole)
+      menuLookTitle(title);
+    menuLookLoading(line, 0, 0, elapsedMs, nullptr);
+    uiPush(target, top, bottom - top);
+  }
+  uiSetTarget(targetBefore, heightBefore);
+#ifdef TAMA_BOARD_LCD154
+  uiClipCanvasRows(clipTopBefore, clipBottomBefore);
+#else
+  uiClipRows(clipTopBefore, clipBottomBefore);
+#endif
+  free(band);
+  return band != nullptr;
+}

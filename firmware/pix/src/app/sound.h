@@ -10,8 +10,8 @@
 
 bool soundBegin();                           // false when the codec does not come up (the app then runs silent)
 void soundPush(const int16_t *mono, int n);  // from the loop task
-const char *soundVolumeName();               // Off, Low, Medium or High; kept across restarts (NVS "pxvol")
-void soundNextVolume();                      // the next level, saved, with a short beep at it
+int soundVolume();                // chosen in the menu, 0 to 10 (board_volume.h); kept across restarts
+void soundSetVolume(int steps);   // saved, with a short beep at it
 // Why samples may run short, as the loop task sees it: none come (the toy is off, the menu is open), the toy runs slower than real
 // time (fewer come than play: a sound longer than the buffer then runs dry, as expected), or the toy keeps real time (then a sound
 // running dry is a fault of the sound path, not of the speed).

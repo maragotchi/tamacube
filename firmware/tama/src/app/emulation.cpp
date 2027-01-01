@@ -5,6 +5,7 @@
 
 #include "../core/idle.h"
 #include "../core/linkff.h"
+#include "../core/loadwatch.h"
 #include "../core/psspin.h"
 #include "../core/nfcspin.h"
 #include "../core/recsearch.h"
@@ -17,6 +18,7 @@
 #include "display.h"
 #include "dlc_menu.h"
 #include "game.h"
+#include "lifecycle.h"
 #include "link.h"
 #include "meets.h"
 #include "fouru_link.h"
@@ -349,9 +351,49 @@ static inline uint32_t tickLength(uint32_t normal) {
   return flatOut ? max(normal, TICK_CYCLES_FLAT_OUT) : normal;
 }
 
+// The toy's own start menu, after the reset-button press on a game that was left: watched from its picture (core/loadwatch.h). While it
+// is watched the keys go through it: none before the menu stands, and a B on its first entry (the toy's LOAD) never reaches the toy.
+static LoadWatch startMenu;
+
+void emulationWatchStartMenu(bool ownSave) {
+  loadwatch_begin(&startMenu, E);
+  startMenu.own = ownSave;
+  Serial.println(ownSave ? "[load] reset device: the start menu is the toy's own, its LOAD brings its own save"
+                         : "[load] the game is as it was left: its start menu is watched");
+}
+
+bool emulationStartMenuUp() {
+  return startMenu.state != LW_OFF || startMenu.verdict == LW_PUT_BACK;
+}
+
+static void startMenuPutBack();
+
+// Once a pass of the main loop: what the watch has found.
+static void startMenuVerdict() {
+  if (startMenu.verdict == LW_NOTHING)
+    return;
+  const int why = startMenu.why;
+  if (startMenu.verdict == LW_OWN) {  // the toy's RESET, or nothing this can tell: the toy's own game from here on, saved as any other
+    loadwatch_done(&startMenu);
+    Serial.printf("[load] the toy goes its own way (%s)\n", why == LW_WHY_FLASH ? "it wrote its flash"
+                                                            : why == LW_WHY_MENUS_GONE ? "its menus are gone" : "no start menu to tell from");
+    return;
+  }
+  Serial.printf("[load] %s: the game goes on as it was left\n",
+                why == LW_WHY_FIRST_ENTRY ? "the start menu's first entry was picked" : "no start menu came, the toy has no save of its own");
+  startMenuPutBack();
+}
+
+static __attribute__((noinline)) uint8_t startMenuKeys(uint8_t keys) {  // (not part of the tick's own code: it runs for a few seconds a start)
+  return loadwatch_step(&startMenu, E, keys);
+}
+
 // What follows the timers in a tick: keys, idle detection, polling-loop skipping. `ticks`: for how many ticks that passed together.
 static void afterTick(uint32_t ticks) {
-  periph_buttons(E, buttonsForGame());  // latched taps are held for at least one tick
+  uint8_t keys = buttonsForGame();  // latched taps are held for at least one tick
+  if (startMenu.state | startMenu.verdict)
+    keys = startMenuKeys(keys);
+  periph_buttons(E, keys);
   const bool idleLoops = idleDetectorOn();
   if (idleLoops) {
     if (idleDetector.mode) {  // in an idle loop every one of them is the same
@@ -1133,6 +1175,8 @@ static void saveWhenDue(uint32_t ms) {
       snapshotStep();
       lastPieceMs = millis();
     }
+  } else if (emulationStartMenuUp()) {
+    lastSnapshotMs = ms;  // the toy's start menu is up: the saved game stays the one that was left
   } else if (since > SNAPSHOT_INTERVAL_MS && (quiet || since > SNAPSHOT_INTERVAL_MS + CARD_WRITE_GIVE_UP_MS)) {
     lastSnapshotMs = ms;
     snapshotBegin();
@@ -1327,6 +1371,7 @@ void emulationLoop() {
   storePointPoll();
   const uint32_t ms = millis();
   saveWhenDue(ms);
+  startMenuVerdict();
   printStats(ms, nowUs);
   findFlashRoutines(ms);
 
@@ -1399,6 +1444,49 @@ static void applyBoardTime() {
   E->rtc_sec_frac = 0;
   E->l27.rtc_sec_frac = 0;
   Serial.printf("[rtc] game calendar set to the board time %04d-%02d-%02d %02d:%02d:%02d\n", t.year, t.month, t.day, t.hour, t.minute, t.second);
+}
+
+// The toy's LOAD: the game as it was left is put back where it runs, between two of its turns. What the start does after it has read the
+// saved game (tama.ino startEmulator, emulationBegin below) is done again, without the toy's reset; the sound task and the panel task
+// are kept from the memory meanwhile. Nothing the toy did since its reset is kept: it wrote no flash (core/loadwatch.h), and the links
+// and the speed helpers begin as at a start.
+static void startMenuPutBack() {
+  const uint32_t t0 = millis();
+  static DeviceProfile device;
+  device = E->dev;
+  while (displayPushBusy())  // the panel task reads the picture
+    delay(1);
+  audioGameSwap(true);
+  if (!snapshotLoad()) {  // (it was read at this start: the flash would have to fail between)
+    Serial.println("[load] the saved game could not be read again: restart");
+    lifecyclePutBack();   // the start reads it, or lets the toy begin by itself
+  }
+  E->dev = device;
+  E->auto_link = true;
+  E->link = NULL;
+  link_reset(&E->auto_link_storage);
+  mixLinkAttach();
+  fouruLinkAttach();
+  gameApplyConfig();
+  hle_big_cyc = 0;
+  nfcspin.at = 0;
+  nfcspin.armed = 0;
+  nfcspin.in_irq = 0;
+  memset(&idleDetector, 0, sizeof idleDetector);
+  lw = LinkWindow();  // (the game's time went back: an infrared pulse of the toy's start would count as one just now)
+  ir_data_emu = -100.0;
+  inWaitLoop = false;
+  flatOut = false;
+  flashVerify.active = false;
+  loopVerify.active = false;
+  applyBoardTime();
+  loadwatch_done(&startMenu);
+  buttonsClear();
+  buttonsSwallowUntilReleased(KEY_A | KEY_B | KEY_C);  // the B that picked LOAD is still down: the game's only after it is let go
+  audioGameSwap(false);
+  emuReanchorClock();
+  renderLcd(true);
+  Serial.printf("[load] the game is back as it was left, %u ms, pc=%08x\n", (unsigned)(millis() - t0), (unsigned)E->pc);
 }
 
 void emulationBegin() {

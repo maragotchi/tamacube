@@ -60,10 +60,11 @@ static uint64_t half_next = 24000000, half_n = 0; static int shake_on = 0; stati
 static uint64_t tb_next = 0, tb_period = 0, last_cycles = 0;
 /* The microphone: the pet's SPEAK mode (0x090e70) has timer 0x7a20 start a conversion 8,000 times a second (reload 0x7a25 = -6000 counts of
  * 48 MHz, 0x7a21 bit 13 = running) and takes each sample in IRQ1 (0x9060: 0x78a1 bit 0, the sample from 0x79b4, the flag in 0x79b3 bit 15
- * written back to clear it; bit 14 = interrupt on). Without that interrupt the mode never ended: not by the button, not by waiting. There
- * is no microphone here, so every sample is 0, which is silence (the game calls a sample loud above 0x3fff either way from 0). Not in the
- * saved state: adc_set() works it out from the registers again. (Not inlined: io_write is in the board's instruction RAM, which is full.) */
-static uint64_t adc_period = 0, adc_next = 0;
+ * written back to clear it; bit 14 = interrupt on). Without that interrupt the mode never ended: not by the button, not by waiting. All the
+ * game asks of a sample is whether it is loud, above 0x3fff either way from 0, once a step: so it is given the loudness the app measured
+ * (sm_mic_level), 0 = silence. Not in the saved state: adc_set() works the timing out from the registers again. (Not inlined: io_write is
+ * in the board's instruction RAM, which is full.) */
+static uint64_t adc_period = 0, adc_next = 0; static volatile uint16_t mic_level = 0;
 static __attribute__((noinline)) void adc_set(void)
 {
     uint64_t p = ((io[0xa21] & 0x2000) && (io[0x9b3] & 0x4000)) ? (uint64_t)(cpu_hz * (double)(0x10000u - io[0xa25]) / 48e6) : 0;
@@ -225,7 +226,7 @@ static UNSP_HOT uint16_t io_read(UnspCore *c, uint32_t a)
     case 0x786e: if (touch_now(cur_instr) & 16) v &= ~4u; else v |= 4u; break;        /* the same button as 0x7868: going to sleep, the game waits here (0x3f832) for it to be let go, then halts */
     case 0x7868: if (touch_now(cur_instr) & 16) v &= ~4u; else v |= 4u; break;        /* the one real button (middle, under the screen): bit 2, active low (TOUCHES mask 16) */
     case 0x78a1: v = (uint16_t)((v & ~0x403) | ((io[0xb2] & 0x8000) ? 0x400 : 0) | ((sbus_reg[0x40] & 0x0f) ? 0x02 : 0) | ((io[0x9b3] & 0x8000) ? 0x01 : 0)); break;
-    case 0x79b4: v = 0; break;                             /* the microphone's sample: silence */
+    case 0x79b4: v = mic_level; break;                     /* the microphone's sample */
     case 0x78c3: if (i2c.started && i2c.mode == 2) { v = motion_read(i2c.reg++); io[i] = v; } break;
     case 0x78b2: v = io[0xb2]; break;                      /* TimeBase C with its bit-15 tick flag (kept in io[0xb2]): the interrupt routine at 0x911c reads it here */
     case 0x78ec: v = (io[0x8e8] & 7) ? (uint16_t)(c->cycles / 8) : (uint16_t)(uint64_t)((double)c->cycles * (48e6 / cpu_hz)); break;

@@ -3,16 +3,15 @@
 #include <ESP_I2S.h>
 #include <Preferences.h>
 #include <TamaBoard.h>
+#include <board_volume.h>
 
 #include "core.h"
 
 extern Preferences prefs;  // pix.ino
 
 // The Smart app's levels: each step about 10 dB.
-constexpr int VOLUME_LEVELS = 4, VOLUME_DEFAULT = 2;
-constexpr const char *VOLUME_NAMES[VOLUME_LEVELS] = {"Off", "Low", "Medium", "High"};
-constexpr uint8_t CODEC_VOLUMES[VOLUME_LEVELS] = {54, 54, 62, 70};
-constexpr const char *VOLUME_KEY = "pxvol";
+constexpr int CODEC_LOUDEST = 70;  // at 100 percent (board_volume.h)
+constexpr const char *VOLUME_BEFORE_KEY = "pxvol";  // the setting of before 31 December
 constexpr int BEEP_SAMPLES = PIX_SOUND_RATE / 8, BEEP_HALF_PERIOD = PIX_SOUND_RATE / 1332 / 2, BEEP_LEVEL = 16000;  // the volume row's beep
 
 // The ring between the loop task and the sound task (one writer, one reader).
@@ -90,7 +89,7 @@ static int16_t voice(int16_t sample) {
 static I2SClass i2s;
 static int16_t *ring;
 static volatile uint32_t ringWritten = 0, ringRead = 0;
-static int volumeLevel = VOLUME_DEFAULT;
+static int volumeLevel = 6;
 static volatile bool volumeOff = false;
 static volatile int beepLeft = 0;
 static volatile uint32_t underruns[3] = {0, 0, 0}, dropped = 0;
@@ -122,8 +121,8 @@ static int ringPop(int16_t *out, int max) {
   return n;
 }
 
-const char *soundVolumeName() {
-  return VOLUME_NAMES[volumeLevel];
+int soundVolume() {
+  return volumeLevel;
 }
 void soundSetSupply(SoundSupply s) {
   supply = (uint8_t)s;
@@ -143,13 +142,13 @@ int soundTakeLeastFill() {
   return least == INT32_MAX ? -1 : least;
 }
 
-void soundNextVolume() {
-  volumeLevel = (volumeLevel + 1) % VOLUME_LEVELS;
+void soundSetVolume(int steps) {
+  volumeLevel = steps;
   volumeOff = volumeLevel == 0;
-  const int codecNow = boardAudioSetVolume(CODEC_VOLUMES[volumeLevel]);
-  prefs.putUChar(VOLUME_KEY, (uint8_t)volumeLevel);
+  const int codecNow = boardAudioSetVolume(boardVolumeCodec(volumeLevel, CODEC_LOUDEST));
+  boardVolumeWrite(prefs, volumeLevel);
   beepLeft = BEEP_SAMPLES;
-  Serial.printf("[pix] volume %s (codec %d)\n", VOLUME_NAMES[volumeLevel], codecNow);
+  Serial.printf("[pix] volume %d%% (codec %d)\n", volumeLevel * 10, codecNow);
 }
 
 // ---- the stretcher (the Smart's stretchNext, reading from the ring) --------------------------------------------------------------
@@ -273,15 +272,13 @@ bool soundBegin() {
     return false;
   tail = input + INPUT_SAMPLES;
   window = tail + OVERLAP_SAMPLES;
-  volumeLevel = prefs.getUChar(VOLUME_KEY, VOLUME_DEFAULT);
-  if (volumeLevel >= VOLUME_LEVELS)
-    volumeLevel = VOLUME_DEFAULT;
+  volumeLevel = boardVolumeRead(prefs, VOLUME_BEFORE_KEY);
   volumeOff = volumeLevel == 0;
   voiceHigh.highPass(2000, 0.7f);
   voiceCut.peak(3300, -4, 4);
   voiceBandA.bandPass(5000, 4);
   voiceBandB.bandPass(5000, 4);
-  if (!boardAudioBegin(i2s, PIX_SOUND_RATE, CODEC_VOLUMES[volumeLevel], "pix"))  // codec first, then the amplifier
+  if (!boardAudioBegin(i2s, PIX_SOUND_RATE, boardVolumeCodec(volumeLevel, CODEC_LOUDEST), "pix"))  // codec first, then the amplifier
     return false;
   xTaskCreatePinnedToCore(soundTask, "audio", 4096, NULL, 2, NULL, 0);
   return true;

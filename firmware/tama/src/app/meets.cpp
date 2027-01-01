@@ -436,6 +436,24 @@ bool meetsPersistStep() {
   return persistStep(false);
 }
 
+const uint8_t *meetsRomAt(uint32_t offset) {
+  const uint8_t *granule = core->rom[(offset >> MEETS_GRAN_SHIFT) & (MEETS_NGRAN - 1)];
+  if (granule)
+    return granule + (offset & (MEETS_GRAN_SIZE - 1));
+  const uint8_t *page = meets_rom_page(core, offset);
+  return (page ? page : rom_ff_page) + (offset & 0xFFF);
+}
+
+uint8_t *meetsRomToWrite(uint32_t offset) {
+  core->inval = 1;  // the program may be reading there
+  core->win_len = 0;
+  return meets_rom_wptr(core, offset, nullptr);
+}
+
+uint8_t *meetsRamAt(uint32_t address) {
+  return address >= MEETS_SRAM_BASE && address - MEETS_SRAM_BASE < MEETS_SRAM_SIZE ? core->sram + (address - MEETS_SRAM_BASE) : nullptr;
+}
+
 // ---- main loop ----------------------------------------------------------------------------------------------------------------
 
 struct MeetsStats {

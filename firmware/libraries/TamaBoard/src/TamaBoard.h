@@ -74,5 +74,7 @@ bool boardAudioResume();
 int boardAudioReadRegisters(uint8_t *out, int count);
 // Sets the codec's volume (0..100) while playing; returns what it reads back as, -1 without a codec.
 int boardAudioSetVolume(uint8_t volume);
-// Powers the ES7210 microphone ADC down: nothing in this project listens.
+// The ES7210 microphone ADC: powered down at start by every app; the Smart alone switches it on, while its pet's SPEAK listens. On: both
+// microphones on the I2S input at the rate the sound plays at (boardAudioBegin first). False when a write to it failed.
 void boardMicOff();
+bool boardMicOn();

@@ -3,18 +3,17 @@
 #include <ESP_I2S.h>
 #include <Preferences.h>
 #include <TamaBoard.h>
+#include <board_volume.h>
 #include <board_serial.h>
 
 #include "../core/smart_if.h"
 #include "pacer.h"
+#include "screen.h"
 
 extern Preferences prefs;  // smart.ino
 
-// Each step is about 10 dB, which sounds about half as loud. 70 is how loud the app always was before it had a volume setting.
-constexpr int VOLUME_LEVELS = 4, VOLUME_DEFAULT = 2;
-constexpr const char *VOLUME_NAMES[VOLUME_LEVELS] = {"Off", "Low", "Medium", "High"};
-constexpr uint8_t CODEC_VOLUMES[VOLUME_LEVELS] = {54, 54, 62, 70};
-constexpr const char *VOLUME_KEY = "smvol";
+constexpr int CODEC_LOUDEST = 70;  // at 100 percent (board_volume.h)
+constexpr const char *VOLUME_BEFORE_KEY = "smvol";  // the setting of before 31 December
 constexpr int BEEP_SAMPLES = SOUND_RATE / 8, BEEP_HALF_PERIOD = SOUND_RATE / 1332 / 2, BEEP_LEVEL = 16000;  // like the game's own menu sound
 constexpr int BLOCK_SAMPLES = 256;
 constexpr int INPUT_SAMPLES = 16384;
@@ -35,7 +34,7 @@ constexpr int LONG_PAUSE_WINDOWS = 22;  // about 250 ms of silence
 
 static I2SClass i2s;
 static volatile bool muted = false;
-static int volumeLevel = VOLUME_DEFAULT;
+static int volumeLevel = 6;
 static volatile bool volumeOff = false;
 static volatile int beepLeft = 0;
 static volatile bool asleep = false;
@@ -53,17 +52,17 @@ void soundSetAsleep(bool now) {
   digitalWrite(PA, now ? LOW : HIGH);  // the amplifier's input floats when the I2S clock stops in light sleep: a hum
 }
 
-const char *soundVolumeName() {
-  return VOLUME_NAMES[volumeLevel];
+int soundVolume() {
+  return volumeLevel;
 }
 
-void soundNextVolume() {
-  volumeLevel = (volumeLevel + 1) % VOLUME_LEVELS;
+void soundSetVolume(int steps) {
+  volumeLevel = steps;
   volumeOff = volumeLevel == 0;
-  const int codecNow = boardAudioSetVolume(CODEC_VOLUMES[volumeLevel]);
-  prefs.putUChar(VOLUME_KEY, (uint8_t)volumeLevel);
+  const int codecNow = boardAudioSetVolume(boardVolumeCodec(volumeLevel, CODEC_LOUDEST));
+  boardVolumeWrite(prefs, volumeLevel);
   beepLeft = BEEP_SAMPLES;
-  Serial.printf("[smart] volume %s (codec %d)\n", VOLUME_NAMES[volumeLevel], codecNow);
+  Serial.printf("[smart] volume %d%% (codec %d)\n", volumeLevel * 10, codecNow);
 }
 
 static volatile uint32_t playedWindows = 0, stretchedWindows = 0, dryWindows = 0, lowestFill = UINT32_MAX;
@@ -206,6 +205,80 @@ static void stretchNext(int16_t *out) {
   inputStart = start;
 }
 
+// ---- the microphone ----------------------------------------------------------------------------------------------------------------
+// On only while the pet's SPEAK listens, and off again with it, in a menu and when the game sleeps. Nothing it hears is kept or sent: every
+// MIC_WINDOW samples give one number, how loud it was, and the game only asks whether that is a voice.
+constexpr int MIC_WINDOW = SOUND_RATE / 28;       // about 35 ms: a game step, and more than a wave of the lowest voice
+constexpr int MIC_SETTLE = SOUND_RATE * 3 / 20;   // 150 ms after it is switched on: its own thump
+constexpr int MIC_GAIN = 8;                       // a peak of 2048 (-24 dB of full scale) is a voice to the game
+constexpr int MIC_REPORT_WINDOWS = 28;            // a line about once a second
+
+static bool micOn = false;
+static int micSkip = 0, micCount = 0, micWindows = 0, micLoudest = 0, micQuietest = 0;
+static int micLow[2], micHigh[2];
+
+static void micForget() {
+  micCount = 0;
+  for (int side = 0; side < 2; side++) {
+    micLow[side] = INT16_MAX;
+    micHigh[side] = INT16_MIN;
+  }
+}
+
+static void micForgetReport() {
+  micWindows = micLoudest = 0;
+  micQuietest = INT16_MAX;
+}
+
+static void micSwitch(bool on) {
+  sm_mic_level(0);
+  if (on) {
+    const bool ok = boardMicOn();
+    Serial.printf("[mic] on for SPEAK%s\n", ok ? "" : ": the microphone chip did not take its set-up");
+  } else {
+    boardMicOff();
+  }
+  micOn = on;
+  micSkip = MIC_SETTLE;
+  micForget();
+  micForgetReport();
+}
+
+static void micWindowDone() {
+  const int peak = max(micHigh[0] - micLow[0], micHigh[1] - micLow[1]) / 2;  // (half of low to high: a steady offset is no sound)
+  sm_mic_level(peak * MIC_GAIN);
+  micForget();
+  micLoudest = max(micLoudest, peak);
+  micQuietest = min(micQuietest, peak);
+  if (++micWindows == MIC_REPORT_WINDOWS) {
+    Serial.printf("[mic] quietest %d, loudest %d (a voice from %d)\n", micQuietest, micLoudest, 0x4000 / MIC_GAIN);
+    micForgetReport();
+  }
+}
+
+// Everything that has come in since the last time, through `block` (free to use). It comes in the driver's own pieces, smaller than a block:
+// a read that does not fill the block still brought what it says it did.
+static void micListen(int16_t *block, size_t bytes) {
+  size_t got;
+  do {
+    got = 0;
+    i2s_channel_read(i2s.rxChan(), block, bytes, &got, 0);
+    const int samples = got / (2 * sizeof(int16_t));
+    for (int i = 0; i < samples; i++) {
+      if (micSkip > 0) {
+        micSkip--;
+        continue;
+      }
+      for (int side = 0; side < 2; side++) {
+        micLow[side] = min<int>(micLow[side], block[2 * i + side]);
+        micHigh[side] = max<int>(micHigh[side], block[2 * i + side]);
+      }
+      if (++micCount == MIC_WINDOW)
+        micWindowDone();
+    }
+  } while (got == bytes);
+}
+
 static void soundTask(void *) {
   // In PSRAM beside the app's other sound buffers: internal RAM is full, and as a static this 1 KB block no longer linked (the I2S driver
   // copies what it is given into its own buffers).
@@ -216,6 +289,8 @@ static void soundTask(void *) {
     vTaskDelete(NULL);
   }
   for (;;) {
+    if (micOn != (sm_mic_wanted() && !asleep && !screenMenuOpen()))
+      micSwitch(!micOn);
     if (asleep) {
       vTaskDelay(pdMS_TO_TICKS(ASLEEP_POLL_MS));
       continue;
@@ -237,6 +312,8 @@ static void soundTask(void *) {
           captureT1 = millis();
       }
       i2s.write((uint8_t *)stereo, STEREO_BYTES);
+      if (micOn)
+        micListen(stereo, STEREO_BYTES);
     }
   }
 }
@@ -247,11 +324,9 @@ bool soundBegin() {
     return false;
   tail = input + INPUT_SAMPLES;
   window = tail + OVERLAP_SAMPLES;
-  volumeLevel = prefs.getUChar(VOLUME_KEY, VOLUME_DEFAULT);
-  if (volumeLevel >= VOLUME_LEVELS)
-    volumeLevel = VOLUME_DEFAULT;
+  volumeLevel = boardVolumeRead(prefs, VOLUME_BEFORE_KEY);
   volumeOff = volumeLevel == 0;
-  if (!boardAudioBegin(i2s, SOUND_RATE, CODEC_VOLUMES[volumeLevel], "smart"))
+  if (!boardAudioBegin(i2s, SOUND_RATE, boardVolumeCodec(volumeLevel, CODEC_LOUDEST), "smart"))
     return false;
   xTaskCreatePinnedToCore(soundTask, "audio", 4096, NULL, 2, NULL, 0);
   return true;

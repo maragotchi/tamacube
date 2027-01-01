@@ -41,6 +41,13 @@ void lifecycleResume();
 // Saves and restarts into the same game. Does not return.
 [[noreturn]] void lifecycleRestart();
 
+// "Reset device" on a colour game: the toy's reset button. Saves as for a switch and restarts into the same game; its start menu is then
+// the toy's own, LOAD brings the toy's own last save (tama.ino, core/loadwatch.h). Does not return.
+[[noreturn]] void lifecycleResetButton();
+
+// The toy's LOAD was picked at its start menu (emulation.cpp): restarts into the same game as it was left, saving nothing. Does not return.
+[[noreturn]] void lifecyclePutBack();
+
 // Saves, then the power chip cuts all power; a short press of B wakes the board and the game resumes. With USB plugged in
 // the chip may stay powered; it then deep-sleeps and A or C wake it. Does not return.
 [[noreturn]] void lifecyclePowerOff();

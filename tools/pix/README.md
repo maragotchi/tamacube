@@ -336,10 +336,13 @@ gives it the keys:
 | `VIEW` | a camera view waits for the shutter or for C; A and B do nothing | key B and the middle third of the glass are the shutter, C goes back; the labels say "B Photo" and "C Back" |
 | `BUSY` | that view starts, or saves a photo: no button is looked at | the same labels. A C pressed now is kept, and given to the toy as soon as it waits again |
 | `FIRST` | set-up, the picture of the owner: only the shutter does something | as `VIEW`, without the way back |
-| `KEYS` | a view in which A and B do something too (read in the code, not met in play) | a "Photo" button above the picture |
+| `KEYS` | a view in which A and B do something too (read in the code, not met in play) | the "Photo" button |
 | `ICON` | the toy shows its little camera at the bottom left: a photo of the screen (the room, EXPLORE, a party) | the "Photo" button, or a tap on the little camera itself |
-| `NO` | nothing (or the album is full) | no shutter |
-| `UNKNOWN` | not the Pix Party: the earlier Pix's scenes are not known | the "Photo" button, always |
+| `NO` | nothing (or the album is full) | the "Photo" button is there and does nothing, as on the toy |
+| `UNKNOWN` | not the Pix Party: the earlier Pix's scenes are not known | the "Photo" button |
+
+The "Photo" button above the picture is there in every scene of both versions (31 December: until then the Party had it only where the shutter does
+something, and it looked as if it was missing); *Shutter button* in the settings hides it. The picture over the whole panel leaves no room for it.
 
 How it knows: every scene of the Party keeps the address of its object at a fixed place, the object's +2 is the part of the scene that runs and
 its +6 that part's step. Each camera view has one step in which it waits (the table `views` in `pix_machine.c`: OUTSIDE, INSIDE, a party's

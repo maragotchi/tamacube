@@ -6,7 +6,7 @@
 // its RAM comes from a block of PSRAM (src/app/toyram); the camera sees a picture from /pix_camera (src/app/camera).
 //
 // On the board: the 128 x 128 picture 3x in the middle of the panel; the touch screen is the toy's three buttons A B C (left, middle,
-// right thirds), keys A and B are A and B too, key C is C; the shutter comes where the toy takes photos; hold C alone 1.5 s for the menu (src/app/input.h, menu.h).
+// right thirds), keys A and B are A and B too, key C is C; the shutter is above the picture; hold C alone 1.5 s for the menu (src/app/input.h, menu.h).
 // The toy switches itself off about 25 s after the last press: the panel goes dark and any key or touch wakes it, or its clock chip does.
 //
 // Tasks, as in the Smart app: the core runs in the loop task (core 1), one toy frame per 1/75 s while it keeps up; the renderer, which
@@ -46,6 +46,7 @@
 #include "hal/usb_serial_jtag_ll.h"
 #include "src/app/batlog.h"
 #include "src/app/survey.h"
+#include "src/app/taps.h"
 #include "src/app/camera.h"
 #include "src/app/core.h"
 #include "src/app/download.h"
@@ -266,8 +267,13 @@ static const char *startCore() {
   pix_drop_cache_ram(1);  // the copy of the main code the firmware makes in RAM: the core never reads it (1.2 MB peak instead of 2.2)
   pix_camera_fps(PIX_CAMERA_FPS);  // kept across pix_init()
   pix_qr_host(1);  // the toy's code reader is answered by the board's download list (src/app/download.h); kept across pix_init() too
-  const int resumed = resumeLoad();
-  if (resumed < 0) {  // broke half-way: start afresh
+  int resumed = resumeLoad();
+  int64_t sinceSave = 0;
+  if (resumed > 0 && pix_since_save(&sinceSave) && sinceSave < 0) {
+    Serial.println("[pix] that state has a clock before the toy's save, which it never gets past: started from the save instead");
+    resumed = -1;
+  }
+  if (resumed < 0) {  // broke half-way, or of no use: start afresh
     if (pix_init(&host, bootRam, (clock + passed) / PIX_TICKS_PER_SECOND) != 0)
       return "The Pix core did not start";
     pix_drop_cache_ram(1);
@@ -283,6 +289,14 @@ static const char *startCore() {
     uint8_t regs[16];
     if (prefs.getBytes(gameKey("pxrtcr"), regs, sizeof regs) == sizeof regs)
       pix_rtc_set(regs, prefs.getLong64(gameKey("pxrtco"), 0));
+    // A save made elsewhere, with no clock kept here or one from before it: the toy goes on at the time of its save, as after any other
+    // time away. (The earlier Pix never left its loading screen on a clock before its save, and lived through every day since on a late one.)
+    if (pix_since_save(&sinceSave) && (sinceSave < 0 || !haveClock)) {
+      Serial.printf("[pix] the toy's clock was %lld s from its save: set to the save's time\n", (long long)(sinceSave / (int64_t)PIX_TICKS_PER_SECOND));
+      pix_set_clock(pix_clock() - sinceSave);
+      if (prefs.getBytes(gameKey("pxrtcr"), regs, sizeof regs) == sizeof regs)  // (again: its countdown runs from the clock)
+        pix_rtc_set(regs, prefs.getLong64(gameKey("pxrtco"), 0));
+    }
   }
   pix_buttons(0);
   return nullptr;
@@ -561,9 +575,29 @@ static void noteViewLeft(int photo) {
   before = photo;
 }
 
+// Whether the presses go to the toy one by one (taps.h). Not a slide, all three at once, the shutter, the camera's views (there C is kept and
+// pressed for the owner, input.cpp) or a press the app makes itself, or a toy that is off; and after one of those only once all is let go.
+static bool tapsUsable(unsigned mask) {
+  static bool other = false, waking = false;
+  const int photo = pix_photo();
+  const unsigned down = inputDown(), abc = PIX_KEY_A | PIX_KEY_B | PIX_KEY_C;
+  if (!menuQuickTaps() || inputSliding() || down == abc || (mask & ~abc) || downloadPressC() ||
+      photo == PIX_PHOTO_VIEW || photo == PIX_PHOTO_BUSY || photo == PIX_PHOTO_FIRST)
+    other = true;
+  else if (!down)
+    other = false;
+  if (!pix_power())
+    waking = true;  // the press that wakes the toy does nothing else, and is as long as it always was
+  else if (!down && !(mask & abc))
+    waking = false;
+  return !other && !waking;
+}
+
 // One frame of the toy while it is on: buttons in, picture and sound out. dueUs is this frame's due time.
 static void runFrame() {
-  pix_buttons(toyButtons());
+  const unsigned mask = toyButtons();
+  pix_buttons(tapsStep(mask, tapsUsable(mask)));
+  pix_quick_taps(!menuQuickTaps() ? PIX_TAPS_TOY : inputSliding() ? PIX_TAPS_SLIDING : tapsHow());
   int64_t t = esp_timer_get_time();
   const int why = pix_frame();
   tFrame.add(usSince(t));
@@ -748,7 +782,7 @@ static void powerRest() {
 // to just before its clock chip wakes it (pix_wake_frames), unless a key or touch wakes it first. The time that slipped while it was
 // busy is paid back here too, so its clock keeps up with the real one.
 static void runOffFrames(int64_t owed) {
-  const unsigned buttons = toyButtons();
+  const unsigned pressed = toyButtons(), buttons = tapsStep(pressed, tapsUsable(pressed));  // (off: just what is pressed, nothing waits)
   if (!buttons && owed > 1) {
     const int64_t wake = pix_wake_frames();  // 1 = the next frame wakes it; -1 = nothing will
     int64_t jump = owed - 1;

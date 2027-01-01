@@ -3,6 +3,7 @@
 #include <ESP_I2S.h>
 #include <esp_heap_caps.h>
 #include <TamaBoard.h>
+#include <board_volume.h>
 
 #include "app.h"
 #include "display.h"
@@ -13,13 +14,10 @@ constexpr float PIEZO_HIGH_PASS_HZ =
     1500.0f;  // a piezo disc barely moves air below ~1 kHz: this low-cut makes low notes thin
 constexpr float PIEZO_GAIN = 2.25f;
 constexpr float AMPLITUDE = 4200;  // a plain 50% square wave, like tamaemu (which uses 4500 of 32767 at full volume)
-// Volume: the Smart and Pix apps' steps (each about 10 dB, about half as loud). Medium is how loud this app always was. "Off" silences
-// the samples and leaves the codec running, so turning it back on is instant.
-constexpr int VOLUME_LEVELS = 4, VOLUME_DEFAULT = 2;
-constexpr const char *VOLUME_NAMES[VOLUME_LEVELS] = {"Off", "Low", "Medium", "High"};
-constexpr uint8_t CODEC_VOLUMES[VOLUME_LEVELS] = {52, 52, 60, 68};
-constexpr const char *VOLUME_KEY = "vol";
-static int volumeLevel = VOLUME_DEFAULT;
+// Volume: board_volume.h. 60 percent is how loud this app always was. "Off" silences the samples: the chip at its lowest still plays.
+constexpr int CODEC_LOUDEST = 68;  // at 100 percent
+constexpr const char *VOLUME_BEFORE_KEY = "vol";  // the setting of before 31 December
+static int volumeLevel = 6;
 static volatile bool volumeOff = false;
 constexpr int BLOCK_SAMPLES = 256;  // samples per I2S write: 5.3 ms
 constexpr float MIN_AUDIBLE_HZ = 20.0f, MAX_AUDIBLE_HZ = 20000.0f;
@@ -71,18 +69,18 @@ void audioPlayJingle(const JingleNote *notes, int count, bool force) {
   jingleRequested = true;
 }
 
-const char *audioVolumeName() {
-  return VOLUME_NAMES[volumeLevel];
+int audioVolume() {
+  return volumeLevel;
 }
 
-void audioNextVolume() {
-  volumeLevel = (volumeLevel + 1) % VOLUME_LEVELS;
+void audioSetVolume(int steps) {
+  volumeLevel = steps;
   volumeOff = volumeLevel == 0;
-  const int codecNow = codecOk ? boardAudioSetVolume(CODEC_VOLUMES[volumeLevel]) : -1;
-  prefs.putUChar(VOLUME_KEY, (uint8_t)volumeLevel);
+  const int codecNow = codecOk ? boardAudioSetVolume(boardVolumeCodec(volumeLevel, CODEC_LOUDEST)) : -1;
+  boardVolumeWrite(prefs, volumeLevel);
   static const JingleNote beep[] = {{2048.0f, 90}};  // how loud it is now
   audioPlayJingle(beep, 1, true);
-  Serial.printf("[audio] volume %s (codec %d)\n", VOLUME_NAMES[volumeLevel], codecNow);
+  Serial.printf("[audio] volume %d%% (codec %d)\n", volumeLevel * 10, codecNow);
 }
 
 void audioSetClock(double (*clock)()) {
@@ -91,6 +89,23 @@ void audioSetClock(double (*clock)()) {
 
 void audioSilence() {
   toneOn = false;
+}
+
+static volatile bool gameSwapping = false, gameSwapSeen = false, taskRuns = false;
+
+void audioGameSwap(bool swapping) {
+  if (swapping) {
+    gameSwapSeen = false;
+    gameSwapping = true;
+    for (int i = 0; taskRuns && !gameSwapSeen && i < 200; i++)  // the task is at most one block (5 ms) from seeing it
+      delay(1);
+    return;
+  }
+  nextEvent = E->tone_ev_w;  // (the task stands still: these are its own)
+  toneOn = false;
+  clockSeconds = 0;  // takes up the game's time anew
+  keyBeepExpected = false;
+  gameSwapping = false;
 }
 bool audioStarted() {
   return codecOk;
@@ -269,6 +284,18 @@ static void audioTask(void *) {
   float hpOut = 0, hpIn = 0;
   uint64_t lastWriteUs = 0;
   for (;;) {
+    while (gameSwapping) {  // the game is being replaced (audioGameSwap): silence, and nothing of it is read
+      gameSwapSeen = true;
+      toneOn = false;
+      hpOut = hpIn = 0;
+      memset(stereo, 0, sizeof stereo);
+#ifdef TAMA_BOARD_DEVKIT
+      vTaskDelay(pdMS_TO_TICKS(5));
+#else
+      i2s.write((uint8_t *)stereo, sizeof stereo);
+#endif
+      lastWriteUs = 0;
+    }
     double target;
     const double now = syncClock(&target);
     (void)now;
@@ -365,13 +392,11 @@ static void audioTask(void *) {
 
 bool audioBegin() {
   eventLog = (LogEntry *)heap_caps_calloc(LOG_SIZE, sizeof(LogEntry), MALLOC_CAP_SPIRAM);
-  volumeLevel = prefs.getUChar(VOLUME_KEY, VOLUME_DEFAULT);
-  if (volumeLevel >= VOLUME_LEVELS)
-    volumeLevel = VOLUME_DEFAULT;
+  volumeLevel = boardVolumeRead(prefs, VOLUME_BEFORE_KEY);
   volumeOff = volumeLevel == 0;
-  codecOk = boardAudioBegin(i2s, AUDIO_RATE, CODEC_VOLUMES[volumeLevel], "audio");
+  codecOk = boardAudioBegin(i2s, AUDIO_RATE, boardVolumeCodec(volumeLevel, CODEC_LOUDEST), "audio");
   if (!codecOk)
     return false;
-  xTaskCreatePinnedToCore(audioTask, "audio", 4096, NULL, 2, NULL, 0);
+  taskRuns = xTaskCreatePinnedToCore(audioTask, "audio", 4096, NULL, 2, NULL, 0) == pdPASS;
   return true;
 }

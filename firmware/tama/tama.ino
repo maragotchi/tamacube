@@ -104,6 +104,10 @@ static void startEmulator(const DeviceProfile *device) {
 
   const bool pressResetAfterSwitch = prefs.getBool("rst", false) || cardModsChanged();
   prefs.putBool("rst", false);
+  // "Reset device" on a colour game (lifecycleResetButton): this start of that game is the toy's reset button, with the toy's own LOAD.
+  const bool resetButton = prefs.isKey("rstown") && prefs.getString("rstown", "") == game.path;
+  if (prefs.isKey("rstown"))
+    prefs.remove("rstown");
   if (game.isMeets) {
     meetsStart();
   } else if (game.isTamago) {
@@ -114,6 +118,12 @@ static void startEmulator(const DeviceProfile *device) {
     E->dev = *device;  // the saved copy's name pointers are from the firmware that saved it
     Serial.printf("[emu] resumed, pc=%08x cycles=%llu\n", (unsigned)E->pc, (unsigned long long)E->cycles);
     if (pressResetAfterSwitch) {  // just switched ROMs: press the reset button on the restored game (RAM is kept)
+      // The restored game is the one that was left, and its ROM is as it was then (not replaced, patched or modded since): the toy's own
+      // LOAD brings this game back, not the toy's older save (emulation.h). Anything else: the toy's own LOAD, as it always was.
+      const uint32_t checkStart = millis();
+      const bool asLeft = !cardModsChanged() && snapshotLeftAsMarked(romImageCrc());
+      Serial.printf("[load] the saved game %s (checked in %u ms)\n", asLeft ? "is the game as it was left" : "is not marked as left with this ROM",
+                    (unsigned)(millis() - checkStart));
       E->pending_irq = 0;
       E->pending_level = 0;
       E->wake_req = false;
@@ -121,6 +131,8 @@ static void startEmulator(const DeviceProfile *device) {
       memset(E->lcd.gram, 0,
              sizeof E->lcd.gram);  // the restored picture would show while the firmware draws its own "WAIT"
       Serial.printf("[emu] reset button pressed after the switch, pc=%08x\n", (unsigned)E->pc);
+      if (asLeft)
+        emulationWatchStartMenu(resetButton);
     }
   } else {
     E->dev = *device;

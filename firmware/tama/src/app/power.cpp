@@ -284,6 +284,22 @@ void powerSaveTick() {
     windowStart = nowUs;  // the load measured at the slow clock no longer says anything
     windowIdleStart = totalIdleUs;
   }
+  // The toy asleep: its screen off and nothing going on for LOW_LOAD_BEFORE_SLEEP_MS. The slow clock and (on battery) the light sleep
+  // follow that, as in the Meets' and the monochrome games' steps (powerIdleStep, powerMonoStep), and no longer the measured load. The
+  // passes' own bookkeeping had grown to 22-24 % of a second at 240 MHz on the 2.16 with 0.9.12, above both limits (20 % for the slow
+  // clock, 15 % for the sleep): a colour game with its screen off stayed at 240 MHz and never slept. The second 2.16's own totals: 94 %
+  // of its battery time asleep up to 28 December, 1 % in the night after, a cell from 79 % to empty (found 1 January). With the screen
+  // on nothing changes: the load decides the clock there, as before.
+  static uint32_t darkSince = 0, behindAt = 0;
+  if (behindS > FAST_WHEN_BEHIND_S)
+    behindAt = ms ? ms : 1;
+  const bool behindRecent = behindAt && ms - behindAt < KEY_KEEPS_FAST_MS;  // fell behind: full speed for a few seconds (powerMonoStep)
+  const bool toyQuiet = !panelOn() && !keyRecent && !audioBusy() && !linkBusy && !displayWebSession() && ms - bootMs > NO_SLEEP_AFTER_BOOT_MS;
+  if (!toyQuiet)
+    darkSince = 0;
+  else if (!darkSince)
+    darkSince = ms ? ms : 1;
+  const bool settled = darkSince && ms - darkSince > LOW_LOAD_BEFORE_SLEEP_MS;
 
   if (ms - batteryCheckedAt > BATTERY_CHECK_MS) {  // a battery is fitted and USB power is absent
     batteryCheckedAt = ms;
@@ -304,7 +320,7 @@ void powerSaveTick() {
   const bool caughtUp = behindS <= 0.001;
   if (caughtUp && !linkBusy) {
     const bool canSleep =
-        lowLoadSince && ms - lowLoadSince > LOW_LOAD_BEFORE_SLEEP_MS && !panelOn() && !displayWebSession() && !audioBusy() && buttonsIdle() &&
+        settled && !panelOn() && !displayWebSession() && !audioBusy() && buttonsIdle() &&
         !buttonsInjecting() && ms - bootMs > NO_SLEEP_AFTER_BOOT_MS && (onBattery || ms < forceSleepUntilMs) &&
         ms - consoleLastInputMs() > NO_SLEEP_AFTER_SERIAL_MS && digitalRead(PIN_BTN_A) && digitalRead(PIN_BTN_C) && keyBUp();
     setSleepHardware(canSleep || ampHeld, canSleep);
@@ -344,10 +360,10 @@ void powerSaveTick() {
     const double busy = 1.0 - (double)(totalIdleUs - windowIdleStart) / (double)(nowUs - windowStart);
     windowIdleStart = totalIdleUs;
     windowStart = nowUs;
-    if (!slow && busy < GO_SLOW_BELOW_LOAD && !linkBusy && !audioBusy() && !keyRecent) {
+    if (!slow && (busy < GO_SLOW_BELOW_LOAD || (settled && !behindRecent)) && !linkBusy && !audioBusy() && !keyRecent) {
       setCpuFrequencyMhz(SLOW_CPU_MHZ);
       slow = true;
-    } else if (slow && (busy > GO_FAST_ABOVE_LOAD || linkBusy)) {
+    } else if (slow && ((busy > GO_FAST_ABOVE_LOAD && !settled) || linkBusy)) {  // (asleep, falling behind is what says "faster")
       setCpuFrequencyMhz(FAST_CPU_MHZ);
       slow = false;
     }
@@ -363,10 +379,10 @@ void powerSaveTick() {
     const double span = (double)(nowUs - reportStart);
     Serial.printf(
         "[pwr] cpu %u MHz  nap %lu (%.0f%%)  light sleeps %lu (%.0f%% of wall)  link %d panel %d onBatt %d low-load "
-        "for %lu ms\n",
+        "for %lu ms  toy asleep %d\n",
         (unsigned)getCpuFrequencyMhz(), (unsigned long)naps, 100.0 * napUs / span, (unsigned long)sleeps,
         100.0 * sleepUs / span, (int)linkBusy, (int)panelOn(), (int)onBattery,
-        lowLoadSince ? (unsigned long)(ms - lowLoadSince) : 0UL);
+        lowLoadSince ? (unsigned long)(ms - lowLoadSince) : 0UL, (int)settled);
     if (onBattery) {
       powerLog.battSecs += 5;
       powerLog.sleeps += sleeps;
