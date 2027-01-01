@@ -5,6 +5,8 @@ import { PATH_BYTES, PATH_BYTES_EARLIER, FIRST_VERSION_WITH_LONG_NAMES } from ".
 const CHUNK = 4096;
 const UPLOAD_TRIES = 3;
 const CREDITS_IN_FLIGHT = 3;
+export const BORDERS_MOST = 250, BORDERS_EARLIER = 40;
+const FIRST_VERSION_WITH_MANY_BORDERS = "0.9.13";
 const FIRST_VERSION_THAT_STOPS = "0.9.12";   // sending a file, when the page asks for something else
 const FIRST_VERSION_WITH_FILE_COMMANDS = "1.1.0";   // (of the numbers before Tamacube's own, see fromBeforeOwnNumbers)
 
@@ -203,6 +205,11 @@ export class Board {
     return fromBeforeOwnNumbers(this) || compareVersions(this.version, FIRST_VERSION_WITH_LONG_NAMES) < 0 ? PATH_BYTES_EARLIER : PATH_BYTES;
   }
 
+  // How many borders this device lists (BOARD_BORDER_MAX in firmware/libraries/TamaBoard/src/board_frame.h).
+  get borderLimit() {
+    return fromBeforeOwnNumbers(this) || compareVersions(this.version, FIRST_VERSION_WITH_MANY_BORDERS) < 0 ? BORDERS_EARLIER : BORDERS_MOST;
+  }
+
   // What the page calls this firmware: its number, or for a build from before Tamacube's own numbers (it says 1.2.0 or less) what it is.
   get versionText() {
     return fromBeforeOwnNumbers(this) ? "from before version 0.9" : this.version;
@@ -219,6 +226,7 @@ export class Board {
     return link.exclusive(async () => {
       const games = new Map();
       const families = new Map();   // the folder of /roms each game belongs in, where the firmware says (30 November on)
+      const apps = new Map();       // a Smart or a Pix under a name of its own, and which it is (firmware 0.9.13 on)
       const files = [];
       let nowPlaying = null, nowPlayingPath = null, answered = false, counted = null;
       const record = requestRecord(link, "J (asked again until every game is named, 6 times at most)", "the game list");
@@ -244,6 +252,7 @@ export class Board {
           else if ((m = line.match(/^\[roms\] microSD: (\d+) /))) counted = Number(m[1]);
           else if ((m = line.match(/^\[roms\]\s+(\S.*?) -> (.*?)(?: \[([a-z0-9-]+)\])?$/))) games.set(m[1], { title: m[2], device: m[3] || null });
           else if ((m = line.match(/^\[family\]\s+(.+) = (.+)$/))) families.set(m[1].toLowerCase(), m[2]);
+          else if ((m = line.match(/^\[app\]\s+(.+) = (smart|pix-party|pix)$/))) apps.set(m[1].toLowerCase(), m[2]);
           else if ((m = line.match(/^\[card\]\s+(\S.*) (\d+)$/))) {
             if (!files.some((f) => f.path.toLowerCase() === m[1].toLowerCase())) files.push({ path: m[1], size: Number(m[2]) });
           }
@@ -268,6 +277,7 @@ export class Board {
         const known = entry && !/not a ROM/i.test(entry[1].title);
         f.game = known ? entry[1].title : null;      // the name the board gives it ("iD L E"), for showing
         f.device = known ? entry[1].device : null;   // what it is (the board's emulator profile, from the file's content): "idl"
+        f.app = apps.get(f.path.toLowerCase()) || null;   // "smart", "pix-party", "pix"
         f.family = (known && families.get(f.path.toLowerCase())) || null;   // "iD L", "ON": its folder of /roms, or null (not told)
       });
       files.sort((a, b) => a.path.localeCompare(b.path));

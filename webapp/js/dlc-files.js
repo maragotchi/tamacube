@@ -22,22 +22,35 @@ function find(data, needle, from = 0) {
   return -1;
 }
 const TAMAGO = [0x54, 0x41, 0x4d, 0x41, 0x47, 0x4f];
+// Whether a file is a record from its first byte on, as the .bin and .txt ones are.
+export const isRecord = (data) => find(data.subarray(0, 6), TAMAGO) === 0;
 // The record inside a download, or null.
+export function declaredLength(r) {
+  const n = r.length >= 0x4c ? ((r[0x48] << 24) | (r[0x49] << 16) | (r[0x4a] << 8) | r[0x4b]) >>> 0 : 0;
+  return n >= 0x60 && n <= r.length ? n : 0;
+}
+// A P's stamp card, by its three stamps: most cards that go round were put into English without a new sum (firmware dlc.cpp stampCardOk).
+function stampCardOk(r) {
+  if (r[0x4e] !== 0x81 || r[0x50] !== 0x52 || r[0x51] !== 0x03) return false;
+  for (let i = 0, from = 0x60; i < 3; i++) {
+    const at = find(r, TAMAGO, from);
+    const stamp = at < 0 ? null : r.subarray(at), n = stamp ? declaredLength(stamp) : 0;
+    if (!n || !checksumOk(stamp, n)) return false;
+    from = at + n;
+  }
+  return true;
+}
 export function extract(data) {
   let blob;
-  if (find(data.subarray(0, 6), TAMAGO) === 0) blob = data;
+  if (isRecord(data)) blob = data;
   else {
     const eoi = find(data, [0xff, 0xd9]);
     const at = find(data, TAMAGO, eoi >= 0 ? eoi + 2 : 0);
     if (at < 0) return null;
     blob = data.subarray(at);
   }
-  let declared = 0;
-  if (blob.length >= 0x4c) {
-    const n = ((blob[0x48] << 24) | (blob[0x49] << 16) | (blob[0x4a] << 8) | blob[0x4b]) >>> 0;
-    if (n >= 0x60 && n <= blob.length) declared = n;
-  }
-  if (declared && checksumOk(blob, declared)) return blob.subarray(0, declared);
+  const declared = declaredLength(blob);
+  if (declared && (checksumOk(blob, declared) || stampCardOk(blob.subarray(0, declared)))) return blob.subarray(0, declared);
   for (let slack = 0; slack <= 16; slack++) {
     const c = blob.length - slack;
     if (c >= 0x60 && c >= declared && checksumOk(blob, c)) return blob.subarray(0, c);
@@ -66,6 +79,10 @@ async function isFigure(file) {
 const RECORD_MAX = 0x100000;   // (a download is far smaller; a game is not searched through)
 export async function dlcKind(file) {
   if (/\.(jpe?g|png)$/i.test(file.name)) return file.size <= RECORD_MAX && extract(new Uint8Array(await file.arrayBuffer())) ? "DLC" : null;
+  if (/\.txt$/i.test(file.name)) {   // the Meets and On's
+    const data = file.size <= RECORD_MAX ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array();
+    return isRecord(data) && extract(data) ? "DLC" : null;
+  }
   if (!/\.bin$/i.test(file.name)) return null;
   if (await isSmartCard(file)) return "a TamaSma Card";
   if (await isFigure(file)) return "a Tama-Go figure";

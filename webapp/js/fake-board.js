@@ -1,3 +1,4 @@
+import { compareVersions, BORDERS_MOST, BORDERS_EARLIER } from "./board.js";
 import { modSha, readMod } from "./mod-file.js";
 import { pathFits, PATH_BYTES, PATH_BYTES_EARLIER } from "./rom-names.js";
 
@@ -73,6 +74,12 @@ export class FakeBoard {
     add("/roms/Meets/ON Magic.bin", 8388608);
     add("/roms/not_a_game.bin", 4096);
     add("/roms/iD L/idl.bin.sav", 8388608);   // a tamaemu save: a game's flash under another name, a game to the board (board_games.h)
+    this.finds = new URLSearchParams(location.search).has("folders");   // ?fake&folders: a 0.9.13 device, its Smart and Pix Party in folders
+    if (this.finds) {
+      this.version = "0.9.13";
+      for (const [from, to] of [["/smart.bin", "/roms/Smart/My Smart.bin"], ["/pix_party.bin", "/roms/Pix/party.bin"]]) { add(to, this.files.get(from)); this.files.delete(from); }
+    }
+    this.borderLimit = compareVersions(this.version, "0.9.13") < 0 ? BORDERS_EARLIER : BORDERS_MOST;
     this.data = new Map();   // file contents where the page reads them back (the borders)
     const borderCount = Number(new URLSearchParams(location.search).get("borders") ?? 5);   // ?fake&borders=9: that many borders
     const names = ["Egg Yellow", "Egg Pink", "Blue Meets", "cherry blossoms", "Melon Soda", "rainbow", "Wonder Garden", "Red Hexa", "4U Classic", "Cow", "TMGCC White", "Some Purple"];
@@ -119,9 +126,14 @@ export class FakeBoard {
     const files = [];
     for (const [path, size] of this.files) {
       const known = pathFits(path, this.longestPath) ? this.kinds.get(path) || null : null;   // (the real device skips a longer path: board_games.h)
-      if (/\.bin(\.sav)?$/i.test(path)) files.push({ path, size, game: known ? known[0] : null, device: known ? known[1] : null });
+      if (/\.bin(\.sav)?$/i.test(path)) files.push({ path, size, game: known ? known[0] : null, device: known ? known[1] : null, app: this.finds && this.appOf(path) });
     }
     return { nowPlaying: this.playing.split("/").pop().replace(/\.bin$/i, ""), nowPlayingPath: this.playing, files, answered: true };
+  }
+
+  appOf(path) {
+    if (!path.startsWith("/roms/")) return null;
+    return /smart/i.test(path) && !this.files.has("/smart.bin") ? "smart" : /party/i.test(path) && !this.files.has("/pix_party.bin") ? "pix-party" : null;
   }
 
   async mods(command = "") {
@@ -166,7 +178,7 @@ export class FakeBoard {
     for (let i = 1; i <= 4; i++) { await new Promise((r) => setTimeout(r, 120)); if (progress) progress(i * data.length / 4, data.length); }
     this.files.set(path, data.length);
     this.data.set(path, data);
-    if (/\.bin(\.sav)?$/i.test(path) && !["/smart.bin", "/pix_party.bin", "/pix_v3.bin"].includes(path)) this.kinds.set(path, ["Plus Color", "plus-color"]);   // pretend every uploaded ROM is recognised
+    if (/\.bin(\.sav)?$/i.test(path) && !["/smart.bin", "/pix_party.bin", "/pix_v3.bin"].includes(path) && !(this.finds && this.appOf(path))) this.kinds.set(path, ["Plus Color", "plus-color"]);   // pretend every uploaded ROM is recognised
   }
 
   async fileStart(path, bytes, progress) {

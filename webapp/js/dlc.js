@@ -4,7 +4,7 @@
 // /figures. A file already on the card with the same size is not sent again.
 import { page, cardEntries, refreshCard, runJob, setProgress } from "./files.js";
 import { crc32 } from "./checksums.js";
-import { extract, isPierceChip, isSmartCard } from "./dlc-files.js";
+import { declaredLength, extract, isPierceChip, isRecord, isSmartCard } from "./dlc-files.js";
 
 const $ = (id) => document.getElementById(id);
 const state = { listing: null, game: null, playing: null, picked: false, plan: null, version: null };   // picked: the owner chose the Tamagotchi by hand; version: of the P's, for its English patch ("F1" / "F2")
@@ -12,12 +12,14 @@ const state = { listing: null, game: null, playing: null, picked: false, plan: n
 // ---- which game, and where its downloads go -------------------------------------------------------------------------------------------
 // By the board's profile of the running ROM (the "[device]" of its game list), as the firmware picks the folder (game.cpp gameIsIdl ...).
 // what: the files it takes, for the page; asIs: copied as they are (no record inside to sort by); also: pictures with a download inside,
-// where the board takes the download alone (the 4U's): only that goes to the card.
+// where the board takes the download alone (the 4U's): only that goes to the card; text: records that go round as .txt.
 const GAMES = {
   ps: { name: "P's", folder: "/dlc", ext: ".jpg", chip: ".bin", what: "P's downloads and VDP pierces (.jpg), Deco Pierces (.bin)" },
   idl: { name: "iD L", folder: "/dlc_idl", ext: ".jpg", what: "iD L downloads (.jpg)" },
   id: { name: "iD", folder: "/dlc_id", ext: ".jpg", what: "iD downloads (.jpg)" },
   "4u": { name: "4U", folder: "/dlc_4u", ext: ".bin", also: [".jpg", ".png"], what: "4U and 4U+ downloads (.jpg or .bin)" },
+  mix: { name: "m!x", folder: "/dlc_mix", ext: ".jpg", text: ".txt", what: "m!x downloads (.jpg or .txt)" },
+  meets: { name: "Meets, On and Some", folder: "/dlc_meets", ext: ".jpg", text: ".txt", what: "Meets, On and Some downloads (.txt or .jpg)" },
   figures: { name: "Tama-Go", folder: "/figures", ext: ".bin", what: "Tama-Go figures (.bin)", asIs: true },
   smart: { name: "Smart", folder: "/dlc_smart", ext: ".bin", what: "TamaSma Cards (.bin)", asIs: true },
 };
@@ -27,6 +29,7 @@ function gameOf(device) {
   if (device.startsWith("idl")) return "idl";
   if (device === "id" || device === "id-melody") return "id";
   if (device.startsWith("4u")) return "4u";
+  if (device === "mix" || device === "meets") return device;
   if (device === "tamago") return "figures";
   return null;
 }
@@ -48,6 +51,10 @@ const ID_CATEGORY = { "01,01,1": "Meals", "01,01,3": "Snacks", "01,04,1": "Toys"
   "02,03,1": "Outfits", "02,03,2": "Backdrops" };
 const FOURU_CATEGORY = { "81,01,1": "Meals", "81,02,1": "Meals", "81,01,2": "Snacks", "81,0d,2": "Snacks", "81,1f,0": "Interior", "81,33,0": "Clothes",
   "81,34,0": "Accessories", "81,35,0": "Accessories", "94,5b,1": "Game Center", "94,5b,2": "Door Icon", "94,47,2": "Door Icon", "94,48,3": "Characters" };
+// The m!x, the Meets, the On and the Some: the second byte of the type says what it is; which foods are sold and which go in the fridge is
+// the board's to tell (firmware dlc.cpp shopStoreFor).
+const SHOP_CATEGORY = { "81,02": "Accessories", "81,07": "Rooms", "81,08": "Destinations" };
+const hasShops = (game) => game === "mix" || game === "meets";
 const FOURU_RECORD_NAME = { "ローラっちコーデ": "Rolatchi Coordinate", "ティータイム": "Tea Time", "ハロウィンナイト": "Halloween Night",
   "ポップコーン": "Popcorn", "はいチーズ★": "Say Cheese", "ゆめのマイホーム": "Dream My Home" };
 
@@ -89,8 +96,18 @@ function kindOf(r, game) {
     if (typ === 0x81 && cat === 0x29 && flag === 0) return within >= 301 && within <= 449 ? "Bingo" : within >= 601 && within <= 749 ? "Gashapon" : null;
     return FOURU_CATEGORY[key3(typ, cat, flag)] || null;
   }
+  if (hasShops(game)) {
+    if (typ === 0x94 && r[0x4f] === 0x02) return flag === 1 ? "Games" : flag === 2 ? "Destinations" : null;
+    if (typ === 0x81 && r[0x4f] === 0x01) {
+      if (cat === 0x01) return flag === 2 ? "Snacks" : "Meals";
+      return cat === 0x02 && flag === 1 ? "Meals" : cat === 0x0d && flag === 2 ? "Snacks" : null;
+    }
+    if (typ === 0x81 && r[0x4f] === 0x04) return flag === 1 ? "Items" : null;
+    return SHOP_CATEGORY[key2(typ, r[0x4f])] || null;
+  }
   if (typ === 0x94 && cat === 0x5b) return flag === 1 ? "Games" : "pierce";
-  if (typ === 0x81 && cat === 0x29) return recordId(r).startsWith("idn_rec") ? null : "pierce";
+  if (typ === 0x81 && cat === 0x29) return recordId(r).startsWith("idn_rec") ? "Recipes" : "pierce";
+  if (typ === 0x81 && cat === 0x52) return flag === 3 ? "Stamp Cards" : null;
   return CATEGORY[key2(typ, cat)] || null;
 }
 // 'Anniversary_Change!.bin' -> 'Anniversary Change!': the device's list shows plain letters only, and names of up to 55 with the ".bin".
@@ -113,8 +130,8 @@ function patchVersion(r) {
 // foods, toys and pictures work on both, but a program of the one stops the other's game, because it calls its own firmware's routines by
 // address. Games made over for the P's by hand still have the iD L's number, so there the calls decide: a P's program never calls
 // the iD L's routines, an iD L program may call further up as well, and one that calls neither runs on both.
-const MODEL = { "2d,c0": "idl", "8d,c0": "ps", "01,01": "4u", "02,01": "mix" };
-const MODEL_NAME = { idl: "for the iD L", ps: "for the P's", "4u": "for the 4U", mix: "for the m!x" };
+const MODEL = { "2d,c0": "idl", "8d,c0": "ps", "01,01": "4u", "02,01": "mix", "03,01": "meets" };
+const MODEL_NAME = { idl: "for the iD L", ps: "for the P's", "4u": "for the 4U", mix: "for the m!x", meets: "for the Meets and On" };
 function routinesCalled(r) {   // "idl", "ps", or null for neither
   const word = (at) => r[at] | (r[at + 1] << 8);
   let maker = r[0x50] === 0x5b && r[0x51] === 0x02 ? "ps" : null;   // a Deco Pierce: the P's alone has one
@@ -132,8 +149,13 @@ function madeForAnother(r, game) {
   const model = MODEL[key2(r[0x4c], r[0x4d])];
   if (!model) return null;
   if (game === "4u") return model === "4u" ? null : MODEL_NAME[model];
+  if (hasShops(game)) {   // each other's things, but not each other's programs
+    if (!hasShops(model)) return MODEL_NAME[model];
+    return model !== game && (r[0x4e] === 0x94 || r[0x4f] === 0x08) ? MODEL_NAME[model] : null;
+  }
   if (game !== "ps" && game !== "idl") return null;
-  if (model === "4u" || model === "mix") return MODEL_NAME[model];
+  if (model === "4u" || hasShops(model)) return MODEL_NAME[model];
+  if (game === "idl" && model === "ps" && r[0x4e] === 0x81 && r[0x50] === 0x29) return MODEL_NAME.ps;   // a recipe: seeds have the same numbers
   if (r[0x4e] !== 0x94) return null;
   const maker = routinesCalled(r);
   return !maker || maker === game ? null : MODEL_NAME[maker];
@@ -142,6 +164,12 @@ function madeForAnother(r, game) {
 function pictureLabel(stem) {
   const name = stem.replace(/^[a-z]{2}\d{4,}_\d+[- _]*/i, "").replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim() || stem;
   return safe(name.replace(/(^|[ (])([a-z])/g, (all, before, letter) => before + letter.toUpperCase())).slice(0, 46).trim();
+}
+// These go round under numbers ("tg18_gh15020_1.txt"): their English names by the record's id, made for this page (dlc-names.json).
+let shopNames = null;
+async function readShopNames() {
+  if (!shopNames) shopNames = await fetch(new URL("./dlc-names.json", import.meta.url)).then((r) => (r.ok ? r.json() : {})).catch(() => null);
+  return shopNames || {};
 }
 const isDestination = (r) => r[0x4e] === 0x94 && r[0x50] === 0x5b && r[0x51] !== 1;   // a P's door-icon download
 const sameRecord = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -152,6 +180,7 @@ async function plan(files, game) {
   const out = [], seen = new Map(), taken = new Set(), items = [];
   const leftOut = { "no known store": 0, damaged: 0, duplicate: 0 };
   const rel = (f) => f.webkitRelativePath || f.name;
+  const english = hasShops(game) ? await readShopNames() : {};
   const sorted = [...files].sort((a, b) => rel(a).localeCompare(rel(b)));
   for (let i = 0; i < sorted.length; i++) {
     const file = sorted[i];
@@ -159,7 +188,8 @@ async function plan(files, game) {
     const entry = parts[parts.length - 1];
     const isChip = !!g.chip && entry.toLowerCase().endsWith(g.chip);
     const isPicture = !!g.also && g.also.some((ext) => entry.toLowerCase().endsWith(ext));
-    if ((!entry.toLowerCase().endsWith(g.ext) && !isChip && !isPicture) || entry.startsWith("_")) continue;
+    const isText = !!g.text && entry.toLowerCase().endsWith(g.text);
+    if ((!entry.toLowerCase().endsWith(g.ext) && !isChip && !isPicture && !isText) || entry.startsWith("_")) continue;
     if (isChip) {   // a Deco Pierce's chip is copied as it is
       if (await isPierceChip(file)) {
         const stem = pierceChipName(entry);
@@ -181,7 +211,9 @@ async function plan(files, game) {
       continue;
     }
     const folder = parts.slice(0, -1).join("/");   // the folder it is in ("" for files picked one by one)
-    const record = extract(new Uint8Array(await file.arrayBuffer()));
+    const data = new Uint8Array(await file.arrayBuffer());
+    if (isText && !isRecord(data)) continue;   // just a text, or a character's
+    const record = extract(data);
     if (!record) {
       if (!isPicture) leftOut.damaged++;   // (a picture without a download in it is just a picture)
       continue;
@@ -193,7 +225,7 @@ async function plan(files, game) {
     const version = game === "ps" ? patchVersion(record) : null;
     const kind = version ? "Destinations" : kindOf(record, game);
     if (!kind) { leftOut["no known store"]++; continue; }
-    const crc = crc32(record) >>> 0;
+    const crc = crc32(record.subarray(0, declaredLength(record) || record.length)) >>> 0;   // over the length it states, as the device does (a few homemade ones state 2 bytes too few)
     // (a pierce is a duplicate only as a whole, below: two of them may share a recipe)
     if ((seen.get(crc) || []).some((it) => sameRecord(it.record, record) && (kind !== "pierce" || it.folder === folder))) { leftOut.duplicate++; continue; }
     seen.set(crc, (seen.get(crc) || []).concat([{ record, folder }]));
@@ -232,6 +264,7 @@ async function plan(files, game) {
     if (!kind) continue;
     let stem = safe(entry.slice(0, -4));
     if (it.picture) stem = pictureLabel(stem);
+    else if (hasShops(game)) stem = english[recordId(record)] || stem;
     else if (game === "4u") stem = safe(fouruLabel(record, stem));
     let card, label;
     if (kind === "pierce") {
@@ -307,7 +340,7 @@ function show() {
   $("dlc-game").textContent = state.playing ? "" : playing ? `Your device is playing ${playing}, which has no downloads. You can still add them for another game.` : "";
   $("dlc-pick").disabled = !g;
   $("dlc-what").textContent = g ? `Takes ${g.what}. In a folder, the folders inside it are looked through too.` : "Choose a Tamagotchi first.";
-  $("dlc-files").accept = g ? [g.ext, g.chip, ...(g.also || [])].filter(Boolean).join(",") : "";
+  $("dlc-files").accept = g ? [g.ext, g.text, g.chip, ...(g.also || [])].filter(Boolean).join(",") : "";
 }
 
 function showPlan() {
@@ -393,7 +426,7 @@ window.addEventListener("tamacube:listing", (event) => {
   state.listing = event.detail;
   const path = (state.listing && state.listing.nowPlayingPath || "").toLowerCase();
   const file = path && state.listing.files.find((f) => f.path.toLowerCase() === path);
-  state.playing = path === "/smart.bin" ? "smart" : gameOf(file && file.device);   // (the Smart is not a game of the main app's: it is known by its name)
+  state.playing = path === "/smart.bin" || (file && file.app === "smart") ? "smart" : gameOf(file && file.device);   // (the Smart is not a game of the main app's: it is known by its name)
   // The game being played is the one picked, until the owner picks one by hand: that choice stays while the board is connected.
   pick(state.picked ? state.game : state.playing || state.game, false);
 });

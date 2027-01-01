@@ -1,1 +1,1 @@
-Mod support, Pix addition, Smart addition and various performance improvements. [Click here for the release notes!](https://github.com/maragotchi/tamacube/releases/tag/0.9.12)
+Battery fix, bug fixes, more DLC and a faster Pix. [Click here for the release notes!](https://github.com/maragotchi/tamacube/releases/tag/0.9.13)

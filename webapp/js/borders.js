@@ -3,6 +3,7 @@
 // the game's 384 x 384 square is the border. The file: "TBDR", width 480 and frame 48 (16-bit, little-endian), then the frame's strips in
 // RGB565 (little-endian): top 480x48, bottom 480x48, left 48x384, right 48x384 (firmware/tama/src/app/bezel.h).
 import { page, cardEntries, refreshCard, runJob, connectBoard, setProgress, setBarLabel, NO_SERIAL, noSerial } from "./files.js";
+import { BORDERS_MOST } from "./board.js";
 
 const $ = (id) => document.getElementById(id);
 const SIZE = 480, FRAME = 48, CORNER = 40;
@@ -568,7 +569,7 @@ function render() {
 // ---- Browse borders: the borders that come with the web app (borders/list.json beside the page, and one .bdr file for each name in
 // it), shown as pictures with a tick under each; the ticked ones are put on the device. Looking needs no device: it is
 // asked for when something is added. The ones the device already has (by name) say so and cannot be added again.
-const BORDER_LIMIT = 40;   // the device lists this many (BEZEL_CARD_MAX in firmware/tama/src/app/bezel.h)
+const borderLimit = () => page.board ? page.board.borderLimit : BORDERS_MOST;   // how many borders the device lists
 const gallery = { list: null, files: new Map(), pictures: new Map(), noPicture: new Set(), chosen: new Set() };
 
 function gallerySay(text, kind = "") {
@@ -621,7 +622,7 @@ const galleryWatch = new IntersectionObserver((seen) => {
 }, { root: $("gallery-grid"), rootMargin: "160px" });
 
 // How many borders the device still has room for in its list (all of it while no device is connected).
-const galleryRoom = () => Math.max(0, BORDER_LIMIT - currentBorders().length);
+const galleryRoom = () => Math.max(0, borderLimit() - currentBorders().length);
 
 // Select all ticks as many as the device can list: the ones ticked already stay, then the others from the top. With that many ticked it
 // takes the ticks away again (the owner, 30 December: it was "Add all", and there are more borders to come than the device lists).
@@ -629,8 +630,8 @@ function selectAll() {
   const names = galleryBorders().map((b) => b.name), room = galleryRoom(), most = Math.min(names.length, room);
   const ticked = names.filter((name) => gallery.chosen.has(name));
   gallery.chosen = new Set(ticked.length === most ? [] : [...ticked, ...names.filter((name) => !gallery.chosen.has(name))].slice(0, most));
-  gallerySay(!room ? `Your device shows up to ${BORDER_LIMIT} borders and has ${currentBorders().length}. Delete some first.`
-    : gallery.chosen.size && names.length > room ? `Your device shows up to ${BORDER_LIMIT} borders, so ${room} are selected.` : "", room ? "" : "error");
+  gallerySay(!room ? `Your device shows up to ${borderLimit()} borders and has ${currentBorders().length}. Delete some first.`
+    : gallery.chosen.size && names.length > room ? `Your device shows up to ${borderLimit()} borders, so ${room} are selected.` : "", room ? "" : "error");
   renderGallery();
 }
 
@@ -761,7 +762,7 @@ async function addThese(names) {
   if (!names.length) { renderGallery(); return; }
   const room = galleryRoom();
   if (names.length > room) {
-    gallerySay(`Your device shows up to ${BORDER_LIMIT} borders and has ${have.length}. ${room > 0 ? `Pick ${room} or fewer.` : "Delete some first."}`, "error");
+    gallerySay(`Your device shows up to ${borderLimit()} borders and has ${have.length}. ${room > 0 ? `Pick ${room} or fewer.` : "Delete some first."}`, "error");
     return;
   }
   let added = 0, problem = "";

@@ -253,12 +253,14 @@ async function work(startText, job, where = "games") {
 
 // The games of the other apps on the chip, by the names they load (firmware/smart romcache.cpp, TamaBoard board_games.cpp).
 const onCard = (path) => state.entries.find((e) => e.type === "file" && e.path.toLowerCase() === path);
+const appFile = (own) => onCard(own) || state.roms.find((rom) => rom.app === own);   // the one its app plays, wherever it lies
 const appGame = (path) => APP_GAMES.find(([own]) => own === path)[1];
-const APP_GAMES = [["/smart.bin", "Smart", "smart"], ["/pix_party.bin", "Pix Party", "pix"], ["/pix_v3.bin", "Pix", "pix"]];
+// The name each app looks for, the game, its kind, what the device calls it where it found the file under another name, and its save.
+const APP_GAMES = [["/smart.bin", "Smart", "smart", "smart", "/smart.sav"], ["/pix_party.bin", "Pix Party", "pix", "pix-party", "/pix.sav"], ["/pix_v3.bin", "Pix", "pix", "pix", "/pix_v3.sav"]];
 // The order of the list (the owner, 26 November): Classic, Tama-Go, Plus Color, iD L, P's, then Meets / On, Smart, Pix; each family by name.
 const FAMILIES = [/^e0c6$/, /^tamago$/, /^friends$/, /^plus-color/, /^(idl|id)/, /^ps$/, /^4u/, /^meets$/, /^smart$/, /^pix$/];
 function familyOrder(rom) {
-  if (rom.own && !onCard(rom.own)) return -1;   // it waits for "Add to device": first
+  if (rom.own && !appFile(rom.own)) return -1;   // it waits for "Add to device": first
   if (!rom.game) return FAMILIES.length + 1;   // a file the board does not know as a game: after the games
   const i = FAMILIES.findIndex((re) => re.test(rom.device || ""));
   return i < 0 ? FAMILIES.length : i;
@@ -355,9 +357,10 @@ async function refresh(afterPlacing = false) {
     const key = file.path.toLowerCase();
     const is = known.get(key);
     // The Smart and Pix apps' games: the main app does not list them (it cannot play them); they are found by the names those apps load.
-    const app = APP_GAMES.find(([path]) => path === key);
+    const said = listing.files.find((f) => f.app && f.path.toLowerCase() === key);   // (firmware 0.9.13 on finds them under any name, in any folder of /roms)
+    const app = APP_GAMES.find(([path, , , kind]) => path === key || (said && said.app === kind));
     if (is) state.roms.push({ path: file.path, game: is.game, device: is.device, family: is.family, size: sizeOf(file) });
-    else if (app) state.roms.push({ path: file.path, game: app[1], device: app[2], size: sizeOf(file), app: true });
+    else if (app) state.roms.push({ path: file.path, game: app[1], device: app[2], size: sizeOf(file), app: app[0] });
     else state.roms.push({ path: file.path, game: null, device: null, size: sizeOf(file) });
     known.delete(key);
   }
@@ -402,7 +405,7 @@ async function lookAtUnknown() {
         if (!start) return;   // an older firmware
         const begins = (word) => String.fromCharCode(...start.subarray(0, word.length)) === word;
         let is = {};
-        if (rom.size === SMART_SIZE && begins(SMART_HEADER)) is = { own: SMART_PATH };
+        if (rom.size === SMART_SIZE && smartStart(start) >= 0) is = { own: SMART_PATH };
         else if (rom.size === PIX_SIZE && begins(PIX_OTHER_CHIP[0])) is = { unsupported: true };
         else if (rom.size === PIX_SIZE && begins(PIX_HEADER)) {
           start = await state.board.fileStart(rom.path, PIX_CODE[1]);
@@ -425,11 +428,11 @@ async function placeByItself() {
   const placed = [];
   for (const [own, name] of APP_GAMES) {
     const found = state.roms.filter((rom) => rom.own === own && !rom.game);
-    if (found.length !== 1 || onCard(own)) continue;
+    if (found.length !== 1 || appFile(own)) continue;
     const [rom] = found, seen = looked.get(`${rom.path} ${rom.size}`);
     if (seen.kept) continue;   // it did not work before: the button is there
     try {
-      if (own === SMART_PATH && !isKnownSmart(await state.board.fileStart(rom.path, SMART_CODE[1]))) { seen.kept = true; continue; }
+      if (own === SMART_PATH && !isKnownSmart(await smartBeginning(rom.path))) { seen.kept = true; continue; }
       await state.board.move(rom.path, own);
       looked.delete(`${rom.path} ${rom.size}`);
       placed.push(name);
@@ -693,7 +696,24 @@ async function sortIntoFolders(roms) {
 // The Smart's dump: its app looks for one name, in the card's top folder.
 const SMART_PATH = "/smart.bin", SMART_SIZE = 0x1000000, SMART_HEADER = "GP-SPIF-HEADER--";
 const SMART_CODE = [0x30000, 0xA0000], SMART_KNOWN = ["904a18b4", "8f4e666d"];   // a stretch of the program, and its checksum: English; Japanese (Mint and Niziu)
-const isSmart = (bytes) => bytes.length === SMART_SIZE && String.fromCharCode(...bytes.subarray(0, SMART_HEADER.length)) === SMART_HEADER;
+// The community's English patch card is the whole game with a card's 1,024 bytes in front of it.
+const SMART_PATCH_CARD = 0x400;
+const smartStart = (bytes) => [0, SMART_PATCH_CARD].find((at) => String.fromCharCode(...bytes.subarray(at, at + SMART_HEADER.length)) === SMART_HEADER) ?? -1;
+// The Smart's flash out of such a file, as long as the chip; null: not a Smart.
+function smartOf(bytes) {
+  if (bytes.length !== SMART_SIZE && bytes.length !== SMART_SIZE + SMART_PATCH_CARD) return null;
+  const at = smartStart(bytes);
+  if (at < 0) return null;
+  if (!at) return bytes.length === SMART_SIZE ? bytes : null;
+  const flash = new Uint8Array(SMART_SIZE).fill(0xff);
+  flash.set(bytes.subarray(at, at + SMART_SIZE));
+  return flash;
+}
+// The first part of a Smart on the card, up to the end of what isKnownSmart reads.
+async function smartBeginning(path, progress) {
+  const start = await state.board.fileStart(path, SMART_CODE[1] + SMART_PATCH_CARD, progress);
+  return start.subarray(Math.max(smartStart(start), 0));
+}
 const isKnownSmart = (bytes) => SMART_KNOWN.includes(hex32(crc32(bytes.subarray(...SMART_CODE))));
 // A reader that lost bytes on the way ran over the chip's end and began again: the header is there a second time, near the end.
 const isTornSmart = (bytes) => new TextDecoder("latin1").decode(bytes.subarray(-0x20000)).includes(SMART_HEADER);
@@ -753,14 +773,15 @@ async function uploadFiles(fileList) {
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       // The same game file anywhere the board looks for games is the one to replace: a second copy would show twice in its list.
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const smart = isSmart(bytes);
+      let bytes = new Uint8Array(await file.arrayBuffer());
+      const smart = smartOf(bytes);
+      if (smart) bytes = smart;
       if (smart && isTornSmart(bytes)) { notes.push("This Smart ROM is damaged, pieces of it are missing. Dump it again."); before += file.size; continue; }
       const pix = smart ? null : pixOf(bytes);
       if (pix && pix.problem) { notes.push(pix.problem); before += file.size; continue; }
       const own = smart ? SMART_PATH : pix ? pix.path : null;   // the one place its app looks in
-      const there = state.entries.find((e) => e.type === "file" && (own ? e.path.toLowerCase() === own
-        : isGameFile(e.path) && baseName(e.path).toLowerCase() === file.name.toLowerCase()));
+      const there = own ? appFile(own)   // (the device may play it from a folder: replaced there)
+        : state.entries.find((e) => e.type === "file" && isGameFile(e.path) && baseName(e.path).toLowerCase() === file.name.toLowerCase());
       const path = there ? there.path : own || join("/roms", file.name);
       if (!pathFits(path, state.board.longestPath)) {
         notes.push(`The name "${file.name}" is too long for the device. Shorten it to ${nameRoom("/roms", romEnding(file.name), state.board.longestPath)} characters or less and try again.`);
@@ -805,11 +826,11 @@ const replaceQuestion = (own) => `The ${appGame(own)} is already on the card. Re
 
 // A Pix or a Smart that lies elsewhere on the card goes to the one place its app looks in (lookAtUnknown).
 async function addToGames(rom) {
-  const there = onCard(rom.own), name = appGame(rom.own);
+  const there = appFile(rom.own), name = appGame(rom.own);
   if (there && !confirm(replaceQuestion(rom.own))) return;
   await work("Adding to your device", async () => {
     if (rom.own === SMART_PATH) {
-      const start = await state.board.fileStart(rom.path, SMART_CODE[1], (done, all) => stepBar(done / all * 0.7, 0.7));
+      const start = await smartBeginning(rom.path, (done, all) => stepBar(done / all * 0.7, 0.7));
       if (!isKnownSmart(start)) {   // damaged, or another version: only the whole file tells
         say("This Smart ROM may be damaged. Press Upload ROM and choose it on your computer, so all of it gets checked.", "error");
         return false;
@@ -847,6 +868,8 @@ async function renameGame(rom) {
 
 async function removeGame(rom) {
   const companions = companionsOf(rom.path);
+  const app = APP_GAMES.find(([own]) => own === rom.app), save = app && !companions.some((path) => path.toLowerCase() === app[4]) && onCard(app[4]);
+  if (save) companions.push(save.path);
   // (its save files and picture go with it, without being listed: the owner, 26 November)
   if (!confirm(`Delete ${baseName(withoutBin(rom.path))}\n\nYour save will also be lost\n\nThis cannot be undone.`)) return;
   await work("Removing", async () => {
@@ -920,15 +943,16 @@ function drawGames(body) {
     size.textContent = megabytes(rom.size);
     const actions = tr.insertCell();
     actions.className = "actions";
-    const rename = button("Rename", () => renameGame(rom), locked() || playing || !!rom.app);
+    const fixed = !!rom.app && rom.path.toLowerCase() === rom.app;
+    const rename = button("Rename", () => renameGame(rom), locked() || playing || fixed);
     const del = button("Delete", () => removeGame(rom), locked() || playing);
     for (const b of [rename, del]) b.setAttribute("aria-label", `${b.textContent} ${name.firstChild.textContent}`);   // read aloud, each says which game it is for
     if (playing) rename.title = del.title = "The device is playing this game";
-    else if (rom.app) rename.title = `The ${rom.device === "smart" ? "Smart" : "Pix"} app looks for this exact name`;
+    else if (fixed) rename.title = `The ${rom.device === "smart" ? "Smart" : "Pix"} app looks for this exact name`;
     for (const b of [rename, del]) if (b.title) b.setAttribute("aria-description", b.title);
     actions.append(rename, " ", del);
     if (rom.own && !rom.game) {
-      const there = onCard(rom.own);
+      const there = appFile(rom.own);
       const add = button("Add to device", () => addToGames(rom), locked() || (!!there && isPlaying(there)));
       add.classList.toggle("main", !there);   // (yellow while the device has none)
       add.setAttribute("aria-label", `Add ${name.firstChild.textContent} to device`);
